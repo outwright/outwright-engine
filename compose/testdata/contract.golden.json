@@ -1,0 +1,3049 @@
+{
+  "commands": [
+    {
+      "name": "about",
+      "class": "read",
+      "params": []
+    },
+    {
+      "name": "accounts.add",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "email",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "password",
+          "kind": "string"
+        },
+        {
+          "name": "sender_name",
+          "kind": "string"
+        },
+        {
+          "name": "user",
+          "kind": "string"
+        },
+        {
+          "name": "imap",
+          "kind": "string"
+        },
+        {
+          "name": "smtp",
+          "kind": "string"
+        },
+        {
+          "name": "caldav",
+          "kind": "string"
+        },
+        {
+          "name": "carddav",
+          "kind": "string"
+        },
+        {
+          "name": "calendars",
+          "kind": "bool"
+        },
+        {
+          "name": "provider",
+          "kind": "string"
+        },
+        {
+          "name": "contacts",
+          "kind": "bool"
+        },
+        {
+          "name": "use_jmap",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "accounts.addresses",
+      "class": "read",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "accounts.addresses.add",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "address",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "name",
+          "kind": "string"
+        },
+        {
+          "name": "from_server",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "accounts.addresses.remove",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "address",
+          "kind": "string",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "accounts.addresses.suggest",
+      "class": "read",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "accounts.addresses.update",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "address",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "name",
+          "kind": "string"
+        },
+        {
+          "name": "signature",
+          "kind": "string"
+        },
+        {
+          "name": "own_signature",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "accounts.check",
+      "class": "read",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "accounts.dav_confirm",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "kind",
+          "kind": "string",
+          "required": true,
+          "choices": [
+            "calendars",
+            "contacts"
+          ]
+        },
+        {
+          "name": "yes",
+          "kind": "bool",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "accounts.dav_lookup",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "accounts.discover",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "email",
+          "kind": "string",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "accounts.forget",
+      "class": "accounts",
+      "params": []
+    },
+    {
+      "name": "accounts.get",
+      "class": "read",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "accounts.list",
+      "class": "read",
+      "params": []
+    },
+    {
+      "name": "accounts.provider",
+      "class": "read",
+      "params": [
+        {
+          "name": "email",
+          "kind": "string",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "accounts.remove",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "accounts.set",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "name",
+          "kind": "string"
+        },
+        {
+          "name": "sender_name",
+          "kind": "string"
+        },
+        {
+          "name": "initials",
+          "kind": "string"
+        },
+        {
+          "name": "user",
+          "kind": "string"
+        },
+        {
+          "name": "imap",
+          "kind": "string"
+        },
+        {
+          "name": "smtp",
+          "kind": "string"
+        },
+        {
+          "name": "caldav",
+          "kind": "string"
+        },
+        {
+          "name": "carddav",
+          "kind": "string"
+        },
+        {
+          "name": "password",
+          "kind": "string"
+        },
+        {
+          "name": "use_jmap",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "accounts.signin",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "email",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "provider",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "accounts.software",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "calendar.cancel_meeting",
+      "class": "send",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "occurrence",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "calendar.conflicts",
+      "class": "read",
+      "params": []
+    },
+    {
+      "name": "calendar.create",
+      "class": "change",
+      "params": [
+        {
+          "name": "calendar",
+          "kind": "id"
+        },
+        {
+          "name": "title",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "start",
+          "kind": "date",
+          "required": true
+        },
+        {
+          "name": "end",
+          "kind": "date"
+        },
+        {
+          "name": "place",
+          "kind": "string"
+        },
+        {
+          "name": "notes",
+          "kind": "string"
+        },
+        {
+          "name": "reminder",
+          "kind": "int"
+        },
+        {
+          "name": "zone",
+          "kind": "string"
+        },
+        {
+          "name": "repeat",
+          "kind": "string"
+        },
+        {
+          "name": "guests",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "calendar.create_meeting",
+      "class": "send",
+      "params": [
+        {
+          "name": "calendar",
+          "kind": "id"
+        },
+        {
+          "name": "title",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "start",
+          "kind": "date",
+          "required": true
+        },
+        {
+          "name": "end",
+          "kind": "date"
+        },
+        {
+          "name": "place",
+          "kind": "string"
+        },
+        {
+          "name": "notes",
+          "kind": "string"
+        },
+        {
+          "name": "reminder",
+          "kind": "int"
+        },
+        {
+          "name": "zone",
+          "kind": "string"
+        },
+        {
+          "name": "repeat",
+          "kind": "string"
+        },
+        {
+          "name": "guests",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "from",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "calendar.default",
+      "class": "change",
+      "params": [
+        {
+          "name": "calendar",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "calendar.delete",
+      "class": "delete",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "occurrence",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "calendar.discard_failed",
+      "class": "delete",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "calendar.edit",
+      "class": "read",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "occurrence",
+          "kind": "string"
+        },
+        {
+          "name": "scope",
+          "kind": "string",
+          "choices": [
+            "occurrence",
+            "event"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "calendar.event",
+      "class": "read",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "occurrence",
+          "kind": "string"
+        },
+        {
+          "name": "attendees",
+          "kind": "string",
+          "choices": [
+            "first",
+            "all"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "calendar.events",
+      "class": "read",
+      "params": [
+        {
+          "name": "from",
+          "kind": "date"
+        },
+        {
+          "name": "to",
+          "kind": "date"
+        },
+        {
+          "name": "calendar",
+          "kind": "id"
+        },
+        {
+          "name": "calendars",
+          "kind": "ids"
+        },
+        {
+          "name": "people",
+          "kind": "string"
+        },
+        {
+          "name": "query",
+          "kind": "string"
+        },
+        {
+          "name": "limit",
+          "kind": "int"
+        }
+      ]
+    },
+    {
+      "name": "calendar.find",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "account",
+          "kind": "id"
+        },
+        {
+          "name": "href",
+          "kind": "string",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "calendar.invitation",
+      "class": "read",
+      "params": [
+        {
+          "name": "message",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "calendar.list",
+      "class": "read",
+      "params": []
+    },
+    {
+      "name": "calendar.pending",
+      "class": "read",
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "calendar.reminder",
+      "class": "change",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "occurrence",
+          "kind": "string"
+        },
+        {
+          "name": "minutes",
+          "kind": "int"
+        }
+      ]
+    },
+    {
+      "name": "calendar.remove_cancelled",
+      "class": "delete",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "calendar.resolve",
+      "class": "change",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "keep",
+          "kind": "string",
+          "required": true,
+          "choices": [
+            "mine",
+            "theirs"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "calendar.resolve_meeting",
+      "class": "send",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "calendar.respond",
+      "class": "send",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "occurrence",
+          "kind": "string"
+        },
+        {
+          "name": "answer",
+          "kind": "string",
+          "required": true,
+          "choices": [
+            "accept",
+            "tentative",
+            "decline"
+          ]
+        },
+        {
+          "name": "comment",
+          "kind": "string"
+        },
+        {
+          "name": "send",
+          "kind": "bool"
+        },
+        {
+          "name": "remove",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "calendar.retry_reply",
+      "class": "send",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "calendar.rule_check",
+      "class": "read",
+      "params": [
+        {
+          "name": "calendar",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "rule",
+          "kind": "string"
+        },
+        {
+          "name": "rule_parts",
+          "kind": "string"
+        },
+        {
+          "name": "start",
+          "kind": "string",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "calendar.save",
+      "class": "send",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id"
+        },
+        {
+          "name": "occurrence",
+          "kind": "string"
+        },
+        {
+          "name": "scope",
+          "kind": "string",
+          "choices": [
+            "occurrence",
+            "event"
+          ]
+        },
+        {
+          "name": "calendar",
+          "kind": "id"
+        },
+        {
+          "name": "title",
+          "kind": "string"
+        },
+        {
+          "name": "place",
+          "kind": "string"
+        },
+        {
+          "name": "notes",
+          "kind": "string"
+        },
+        {
+          "name": "start",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "end",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "reminder",
+          "kind": "int"
+        },
+        {
+          "name": "show_as",
+          "kind": "string",
+          "choices": [
+            "busy",
+            "free",
+            "tentative",
+            "away"
+          ]
+        },
+        {
+          "name": "private",
+          "kind": "bool"
+        },
+        {
+          "name": "guests",
+          "kind": "string"
+        },
+        {
+          "name": "invite",
+          "kind": "string"
+        },
+        {
+          "name": "uninvite",
+          "kind": "string"
+        },
+        {
+          "name": "rule",
+          "kind": "string"
+        },
+        {
+          "name": "rule_parts",
+          "kind": "string"
+        },
+        {
+          "name": "from",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "calendar.search",
+      "class": "read",
+      "params": [
+        {
+          "name": "query",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "calendars",
+          "kind": "ids"
+        },
+        {
+          "name": "limit",
+          "kind": "int"
+        }
+      ]
+    },
+    {
+      "name": "calendar.update",
+      "class": "change",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "occurrence",
+          "kind": "string"
+        },
+        {
+          "name": "title",
+          "kind": "string"
+        },
+        {
+          "name": "start",
+          "kind": "date"
+        },
+        {
+          "name": "end",
+          "kind": "date"
+        },
+        {
+          "name": "place",
+          "kind": "string"
+        },
+        {
+          "name": "notes",
+          "kind": "string"
+        },
+        {
+          "name": "reminder",
+          "kind": "int"
+        },
+        {
+          "name": "zone",
+          "kind": "string"
+        },
+        {
+          "name": "repeat",
+          "kind": "string"
+        },
+        {
+          "name": "drop_changes",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "calendar.update_meeting",
+      "class": "send",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "occurrence",
+          "kind": "string"
+        },
+        {
+          "name": "title",
+          "kind": "string"
+        },
+        {
+          "name": "start",
+          "kind": "date"
+        },
+        {
+          "name": "end",
+          "kind": "date"
+        },
+        {
+          "name": "place",
+          "kind": "string"
+        },
+        {
+          "name": "notes",
+          "kind": "string"
+        },
+        {
+          "name": "reminder",
+          "kind": "int"
+        },
+        {
+          "name": "zone",
+          "kind": "string"
+        },
+        {
+          "name": "repeat",
+          "kind": "string"
+        },
+        {
+          "name": "drop_changes",
+          "kind": "bool"
+        },
+        {
+          "name": "invite",
+          "kind": "string"
+        },
+        {
+          "name": "uninvite",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "commands",
+      "class": "read",
+      "params": []
+    },
+    {
+      "name": "configure.change",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "kind",
+          "kind": "string",
+          "required": true,
+          "choices": [
+            "setting",
+            "default_calendar",
+            "subscription"
+          ]
+        },
+        {
+          "name": "key",
+          "kind": "string"
+        },
+        {
+          "name": "value",
+          "kind": "string"
+        },
+        {
+          "name": "calendar",
+          "kind": "id"
+        },
+        {
+          "name": "name",
+          "kind": "string"
+        },
+        {
+          "name": "color",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "contacts.books",
+      "class": "read",
+      "params": []
+    },
+    {
+      "name": "contacts.conflicts",
+      "class": "read",
+      "params": []
+    },
+    {
+      "name": "contacts.create",
+      "class": "change",
+      "params": [
+        {
+          "name": "book",
+          "kind": "id"
+        },
+        {
+          "name": "given_name",
+          "kind": "string"
+        },
+        {
+          "name": "family_name",
+          "kind": "string"
+        },
+        {
+          "name": "display_name",
+          "kind": "string"
+        },
+        {
+          "name": "organization",
+          "kind": "string"
+        },
+        {
+          "name": "title",
+          "kind": "string"
+        },
+        {
+          "name": "note",
+          "kind": "string"
+        },
+        {
+          "name": "emails",
+          "kind": "string"
+        },
+        {
+          "name": "phones",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "contacts.delete",
+      "class": "delete",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "contacts.discard_failed",
+      "class": "delete",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "contacts.get",
+      "class": "read",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "contacts.list",
+      "class": "read",
+      "params": [
+        {
+          "name": "books",
+          "kind": "ids"
+        },
+        {
+          "name": "query",
+          "kind": "string"
+        },
+        {
+          "name": "email",
+          "kind": "string"
+        },
+        {
+          "name": "limit",
+          "kind": "int"
+        }
+      ]
+    },
+    {
+      "name": "contacts.pending",
+      "class": "read",
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "contacts.photo",
+      "class": "read",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "fetch",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "contacts.resolve",
+      "class": "change",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "keep",
+          "kind": "string",
+          "required": true,
+          "choices": [
+            "mine",
+            "theirs"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "contacts.retry_photo",
+      "class": "change",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "contacts.save",
+      "class": "change",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id"
+        },
+        {
+          "name": "book",
+          "kind": "id"
+        },
+        {
+          "name": "version",
+          "kind": "string"
+        },
+        {
+          "name": "given_name",
+          "kind": "string"
+        },
+        {
+          "name": "family_name",
+          "kind": "string"
+        },
+        {
+          "name": "display_name",
+          "kind": "string"
+        },
+        {
+          "name": "organization",
+          "kind": "string"
+        },
+        {
+          "name": "title",
+          "kind": "string"
+        },
+        {
+          "name": "note",
+          "kind": "string"
+        },
+        {
+          "name": "emails",
+          "kind": "objects"
+        },
+        {
+          "name": "phones",
+          "kind": "objects"
+        },
+        {
+          "name": "addresses",
+          "kind": "objects"
+        },
+        {
+          "name": "photo",
+          "kind": "data"
+        },
+        {
+          "name": "remove_photo",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "contacts.search",
+      "class": "read",
+      "params": [
+        {
+          "name": "query",
+          "kind": "string"
+        },
+        {
+          "name": "book",
+          "kind": "id"
+        },
+        {
+          "name": "account",
+          "kind": "id"
+        },
+        {
+          "name": "limit",
+          "kind": "int"
+        }
+      ]
+    },
+    {
+      "name": "contacts.update",
+      "class": "change",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "given_name",
+          "kind": "string"
+        },
+        {
+          "name": "family_name",
+          "kind": "string"
+        },
+        {
+          "name": "display_name",
+          "kind": "string"
+        },
+        {
+          "name": "organization",
+          "kind": "string"
+        },
+        {
+          "name": "title",
+          "kind": "string"
+        },
+        {
+          "name": "note",
+          "kind": "string"
+        },
+        {
+          "name": "emails",
+          "kind": "string"
+        },
+        {
+          "name": "phones",
+          "kind": "string"
+        },
+        {
+          "name": "add_emails",
+          "kind": "string"
+        },
+        {
+          "name": "remove_emails",
+          "kind": "string"
+        },
+        {
+          "name": "add_phones",
+          "kind": "string"
+        },
+        {
+          "name": "remove_phones",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "diagnostics.export",
+      "class": "read",
+      "params": []
+    },
+    {
+      "name": "diagnostics.journal",
+      "class": "read",
+      "params": [
+        {
+          "name": "limit",
+          "kind": "int"
+        }
+      ]
+    },
+    {
+      "name": "mail.allow_pictures",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "message",
+          "kind": "id"
+        },
+        {
+          "name": "sender",
+          "kind": "string"
+        },
+        {
+          "name": "domain",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "mail.archive",
+      "class": "change",
+      "params": [
+        {
+          "name": "ids",
+          "kind": "ids",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.attached",
+      "class": "read",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "index",
+          "kind": "int",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.attachment",
+      "class": "read",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "index",
+          "kind": "int",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.compose",
+      "class": "read",
+      "params": [
+        {
+          "name": "kind",
+          "kind": "string",
+          "choices": [
+            "new",
+            "reply",
+            "replyAll",
+            "forward",
+            "draft"
+          ]
+        },
+        {
+          "name": "id",
+          "kind": "id"
+        },
+        {
+          "name": "account",
+          "kind": "id"
+        },
+        {
+          "name": "from",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "mail.delete",
+      "class": "delete",
+      "params": [
+        {
+          "name": "ids",
+          "kind": "ids",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.favorite",
+      "class": "change",
+      "params": [
+        {
+          "name": "folder",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "on",
+          "kind": "bool",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.fetch_older",
+      "class": "read",
+      "params": [
+        {
+          "name": "folder",
+          "kind": "id"
+        }
+      ]
+    },
+    {
+      "name": "mail.files",
+      "class": "read",
+      "params": [
+        {
+          "name": "query",
+          "kind": "query"
+        },
+        {
+          "name": "limit",
+          "kind": "int"
+        },
+        {
+          "name": "text",
+          "kind": "string"
+        },
+        {
+          "name": "people",
+          "kind": "string"
+        },
+        {
+          "name": "direction",
+          "kind": "string",
+          "choices": [
+            "from",
+            "to"
+          ]
+        },
+        {
+          "name": "unread",
+          "kind": "bool"
+        },
+        {
+          "name": "flagged",
+          "kind": "bool"
+        },
+        {
+          "name": "attachment",
+          "kind": "bool"
+        },
+        {
+          "name": "before",
+          "kind": "date"
+        }
+      ]
+    },
+    {
+      "name": "mail.focus",
+      "class": "change",
+      "params": [
+        {
+          "name": "message",
+          "kind": "id"
+        },
+        {
+          "name": "sender",
+          "kind": "string"
+        },
+        {
+          "name": "to",
+          "kind": "string",
+          "required": true,
+          "choices": [
+            "focused",
+            "other"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mail.folder_changes",
+      "class": "read",
+      "params": [
+        {
+          "name": "account",
+          "kind": "id"
+        }
+      ]
+    },
+    {
+      "name": "mail.folder_create",
+      "class": "change",
+      "params": [
+        {
+          "name": "account",
+          "kind": "id"
+        },
+        {
+          "name": "name",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "parent",
+          "kind": "id"
+        }
+      ]
+    },
+    {
+      "name": "mail.folder_delete",
+      "class": "delete",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.folder_move",
+      "class": "change",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "parent",
+          "kind": "id"
+        }
+      ]
+    },
+    {
+      "name": "mail.folder_refusal_dismiss",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.folder_rename",
+      "class": "change",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "name",
+          "kind": "string",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.folder_sync",
+      "class": "change",
+      "params": [
+        {
+          "name": "folder",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "mode",
+          "kind": "string",
+          "choices": [
+            "kept",
+            "on_open",
+            "none"
+          ]
+        },
+        {
+          "name": "alerts",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "mail.folders",
+      "class": "read",
+      "params": [
+        {
+          "name": "account",
+          "kind": "id"
+        }
+      ]
+    },
+    {
+      "name": "mail.forget_found",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "ids",
+          "kind": "ids",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.forget_pictures",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "sender",
+          "kind": "string",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.list",
+      "class": "read",
+      "params": [
+        {
+          "name": "folder",
+          "kind": "id"
+        },
+        {
+          "name": "focus",
+          "kind": "string",
+          "choices": [
+            "all",
+            "focused",
+            "other"
+          ]
+        },
+        {
+          "name": "filter",
+          "kind": "string",
+          "choices": [
+            "all",
+            "unread",
+            "flagged",
+            "attachments"
+          ]
+        },
+        {
+          "name": "threads",
+          "kind": "ids"
+        },
+        {
+          "name": "limit",
+          "kind": "int"
+        }
+      ]
+    },
+    {
+      "name": "mail.mark",
+      "class": "change",
+      "params": [
+        {
+          "name": "ids",
+          "kind": "ids",
+          "required": true
+        },
+        {
+          "name": "read",
+          "kind": "bool"
+        },
+        {
+          "name": "flagged",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "mail.mark_all_read",
+      "class": "change",
+      "params": [
+        {
+          "name": "folder",
+          "kind": "id"
+        }
+      ]
+    },
+    {
+      "name": "mail.move",
+      "class": "change",
+      "params": [
+        {
+          "name": "ids",
+          "kind": "ids",
+          "required": true
+        },
+        {
+          "name": "folder",
+          "kind": "id"
+        },
+        {
+          "name": "kind",
+          "kind": "string",
+          "choices": [
+            "inbox",
+            "archive",
+            "junk",
+            "sent",
+            "drafts"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mail.new_notices",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "account",
+          "kind": "id"
+        },
+        {
+          "name": "kind",
+          "kind": "string",
+          "choices": [
+            "notices",
+            "pushes"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mail.pending",
+      "class": "read",
+      "params": [
+        {
+          "name": "account",
+          "kind": "id"
+        }
+      ]
+    },
+    {
+      "name": "mail.pending_discard",
+      "class": "delete",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.pending_retry",
+      "class": "change",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.people",
+      "class": "read",
+      "params": [
+        {
+          "name": "limit",
+          "kind": "int"
+        }
+      ]
+    },
+    {
+      "name": "mail.picture_senders",
+      "class": "read",
+      "params": []
+    },
+    {
+      "name": "mail.read",
+      "class": "read",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id"
+        },
+        {
+          "name": "thread",
+          "kind": "id"
+        },
+        {
+          "name": "body",
+          "kind": "string",
+          "choices": [
+            "whole",
+            "markdown",
+            "markdown+html"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mail.report",
+      "class": "change",
+      "params": [
+        {
+          "name": "ids",
+          "kind": "ids",
+          "required": true
+        },
+        {
+          "name": "phishing",
+          "kind": "bool"
+        },
+        {
+          "name": "notJunk",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "mail.rows",
+      "class": "read",
+      "params": [
+        {
+          "name": "ids",
+          "kind": "ids",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.save_draft",
+      "class": "change",
+      "params": [
+        {
+          "name": "kind",
+          "kind": "string",
+          "choices": [
+            "new",
+            "reply",
+            "replyAll",
+            "forward",
+            "draft"
+          ]
+        },
+        {
+          "name": "id",
+          "kind": "id"
+        },
+        {
+          "name": "account",
+          "kind": "id"
+        },
+        {
+          "name": "from",
+          "kind": "string"
+        },
+        {
+          "name": "to",
+          "kind": "string"
+        },
+        {
+          "name": "cc",
+          "kind": "string"
+        },
+        {
+          "name": "bcc",
+          "kind": "string"
+        },
+        {
+          "name": "subject",
+          "kind": "string"
+        },
+        {
+          "name": "text",
+          "kind": "string"
+        },
+        {
+          "name": "html",
+          "kind": "string"
+        },
+        {
+          "name": "whole",
+          "kind": "bool"
+        },
+        {
+          "name": "attachments",
+          "kind": "objects"
+        },
+        {
+          "name": "protect",
+          "kind": "string",
+          "choices": [
+            "none",
+            "sign",
+            "encrypt",
+            "both"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "mail.search",
+      "class": "read",
+      "params": [
+        {
+          "name": "query",
+          "kind": "query"
+        },
+        {
+          "name": "limit",
+          "kind": "int"
+        },
+        {
+          "name": "server",
+          "kind": "bool"
+        },
+        {
+          "name": "text",
+          "kind": "string"
+        },
+        {
+          "name": "people",
+          "kind": "string"
+        },
+        {
+          "name": "direction",
+          "kind": "string",
+          "choices": [
+            "from",
+            "to"
+          ]
+        },
+        {
+          "name": "unread",
+          "kind": "bool"
+        },
+        {
+          "name": "flagged",
+          "kind": "bool"
+        },
+        {
+          "name": "attachment",
+          "kind": "bool"
+        },
+        {
+          "name": "before",
+          "kind": "date"
+        }
+      ]
+    },
+    {
+      "name": "mail.suggest",
+      "class": "read",
+      "params": [
+        {
+          "name": "text",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "limit",
+          "kind": "int"
+        }
+      ]
+    },
+    {
+      "name": "mail.thread",
+      "class": "read",
+      "params": [
+        {
+          "name": "thread",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "folder",
+          "kind": "id"
+        },
+        {
+          "name": "opened",
+          "kind": "id"
+        }
+      ]
+    },
+    {
+      "name": "mail.unread_count",
+      "class": "read",
+      "params": []
+    },
+    {
+      "name": "mail.write",
+      "class": "send",
+      "params": [
+        {
+          "name": "kind",
+          "kind": "string",
+          "choices": [
+            "new",
+            "reply",
+            "replyAll",
+            "forward",
+            "draft"
+          ]
+        },
+        {
+          "name": "id",
+          "kind": "id"
+        },
+        {
+          "name": "account",
+          "kind": "id"
+        },
+        {
+          "name": "from",
+          "kind": "string"
+        },
+        {
+          "name": "to",
+          "kind": "string"
+        },
+        {
+          "name": "cc",
+          "kind": "string"
+        },
+        {
+          "name": "bcc",
+          "kind": "string"
+        },
+        {
+          "name": "subject",
+          "kind": "string"
+        },
+        {
+          "name": "text",
+          "kind": "string"
+        },
+        {
+          "name": "html",
+          "kind": "string"
+        },
+        {
+          "name": "whole",
+          "kind": "bool"
+        },
+        {
+          "name": "attachments",
+          "kind": "objects"
+        },
+        {
+          "name": "send",
+          "kind": "bool"
+        },
+        {
+          "name": "protect",
+          "kind": "string",
+          "choices": [
+            "none",
+            "sign",
+            "encrypt",
+            "both"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "notifications.status",
+      "class": "read",
+      "not_for_agents": true,
+      "params": []
+    },
+    {
+      "name": "push.address",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "join",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "push.address_remove",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "push.disable",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "push.enable",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "push.import_registry",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "data",
+          "kind": "data"
+        },
+        {
+          "name": "upload",
+          "kind": "upload"
+        }
+      ]
+    },
+    {
+      "name": "push.received",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "payload",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "budget_ms",
+          "kind": "int"
+        }
+      ]
+    },
+    {
+      "name": "push.renew",
+      "class": "change",
+      "not_for_agents": true,
+      "params": []
+    },
+    {
+      "name": "push.shown",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "payload",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "why",
+          "kind": "string",
+          "required": true,
+          "choices": [
+            "found",
+            "nothingNew",
+            "unknownSubscription",
+            "signInFailed",
+            "serverFailed",
+            "outOfTime"
+          ]
+        },
+        {
+          "name": "shown",
+          "kind": "string",
+          "required": true,
+          "choices": [
+            "details",
+            "plain"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "push.status",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "account",
+          "kind": "id"
+        }
+      ]
+    },
+    {
+      "name": "push.token",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "token",
+          "kind": "string",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "setup.export",
+      "class": "accounts",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "passphrase",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "setup.import",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "data",
+          "kind": "data"
+        },
+        {
+          "name": "upload",
+          "kind": "upload"
+        },
+        {
+          "name": "passphrase",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "handover",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "setup.items",
+      "class": "read",
+      "params": []
+    },
+    {
+      "name": "setup.pair",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "code",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "setup.send",
+      "class": "accounts",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "code",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "setup.words",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "prefix",
+          "kind": "string",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "subscriptions.add",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "address",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "name",
+          "kind": "string"
+        },
+        {
+          "name": "color",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "subscriptions.preview",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "address",
+          "kind": "string",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "subscriptions.remove",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "calendar",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "subscriptions.update",
+      "class": "change",
+      "params": [
+        {
+          "name": "calendar",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "name",
+          "kind": "string"
+        },
+        {
+          "name": "color",
+          "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "sync.day_changed",
+      "class": "read",
+      "not_for_agents": true,
+      "params": []
+    },
+    {
+      "name": "sync.metered",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "metered",
+          "kind": "bool",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "sync.network_changed",
+      "class": "read",
+      "not_for_agents": true,
+      "params": []
+    },
+    {
+      "name": "sync.refresh",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "area",
+          "kind": "string",
+          "choices": [
+            "all",
+            "shown",
+            "mail",
+            "calendars",
+            "contacts",
+            "subscriptions"
+          ]
+        },
+        {
+          "name": "account",
+          "kind": "id"
+        },
+        {
+          "name": "folder",
+          "kind": "id"
+        },
+        {
+          "name": "wait",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "sync.reminders_again",
+      "class": "read",
+      "not_for_agents": true,
+      "params": []
+    },
+    {
+      "name": "sync.zone_changed",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "zone",
+          "kind": "string",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "transfer.download",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "download",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "offset",
+          "kind": "int"
+        }
+      ]
+    },
+    {
+      "name": "transfer.upload",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "upload",
+          "kind": "string"
+        },
+        {
+          "name": "size",
+          "kind": "int"
+        },
+        {
+          "name": "offset",
+          "kind": "int"
+        },
+        {
+          "name": "data",
+          "kind": "data",
+          "required": true
+        }
+      ]
+    }
+  ],
+  "fields": [
+    "a",
+    "account",
+    "accountID",
+    "accounts",
+    "added",
+    "address",
+    "addressBookID",
+    "address_active",
+    "address_dropped",
+    "addresses",
+    "alerts",
+    "allDayEnd",
+    "allDayStart",
+    "all_day",
+    "allowed",
+    "allows_remote_content",
+    "answer",
+    "apns_environment",
+    "app_group",
+    "archive",
+    "area",
+    "ask_id",
+    "ask_kind",
+    "at",
+    "attachments",
+    "attempts",
+    "attendees",
+    "attendees_more",
+    "attention",
+    "auth",
+    "available",
+    "b",
+    "base",
+    "bcc",
+    "bcc_more",
+    "body",
+    "book",
+    "books",
+    "bp",
+    "brought_in",
+    "byDay",
+    "byHour",
+    "byMinute",
+    "byMonth",
+    "byMonthDay",
+    "bySecond",
+    "bySetPos",
+    "byWeekNo",
+    "byYearDay",
+    "by_server",
+    "bytes",
+    "c",
+    "calDAV",
+    "calDAVOff",
+    "calDAVUnconfirmed",
+    "caldav",
+    "caldav_off",
+    "caldav_waiting",
+    "calendar",
+    "calendarID",
+    "calendarVia",
+    "calendars",
+    "calendars_via",
+    "can_answer",
+    "can_remove",
+    "can_withhold_reply",
+    "cancelled",
+    "cardDAV",
+    "cardDAVOff",
+    "cardDAVUnconfirmed",
+    "carddav",
+    "carddav_off",
+    "carddav_waiting",
+    "cc",
+    "cc_more",
+    "changeFailed",
+    "change_failed",
+    "changed",
+    "changes",
+    "checking",
+    "choices",
+    "class",
+    "cli",
+    "cli_aliases",
+    "cli_base",
+    "cli_choices",
+    "cli_common",
+    "cli_file",
+    "cli_hidden",
+    "cli_name",
+    "cli_off",
+    "cli_omit",
+    "cli_path",
+    "cli_routes",
+    "cli_setting",
+    "clientID",
+    "code",
+    "color",
+    "colorIndex",
+    "command",
+    "commands",
+    "comment",
+    "conflict",
+    "conflictChanges",
+    "conflicts",
+    "contact",
+    "contacts",
+    "contactsVia",
+    "contacts_via",
+    "content",
+    "contentType",
+    "content_id",
+    "control",
+    "count",
+    "country",
+    "created",
+    "cursor",
+    "d",
+    "data",
+    "date",
+    "dateTime",
+    "day",
+    "dayOfMonth",
+    "daysOfWeek",
+    "decrypted",
+    "decryption",
+    "default",
+    "default_name",
+    "deferred",
+    "deleted",
+    "destructive",
+    "detail",
+    "details",
+    "device",
+    "displayName",
+    "display_name",
+    "done",
+    "download",
+    "draft",
+    "dropped",
+    "e",
+    "edit",
+    "editable",
+    "elsewhere",
+    "email",
+    "emailAddress",
+    "emails",
+    "en",
+    "enabled",
+    "end",
+    "endDate",
+    "end_before",
+    "ended",
+    "entries",
+    "error",
+    "event",
+    "events",
+    "exceptions",
+    "exdates",
+    "expect_owner",
+    "f",
+    "failed",
+    "failure",
+    "familyName",
+    "family_name",
+    "favorite",
+    "fetchedAt",
+    "fetched_at",
+    "field",
+    "fields",
+    "files",
+    "fire",
+    "firstDayOfWeek",
+    "flagged",
+    "focus",
+    "focused",
+    "folder",
+    "folder_kind",
+    "folder_name",
+    "folders",
+    "for_occurrence",
+    "forgotten",
+    "freq",
+    "from",
+    "fromServer",
+    "from_gone",
+    "from_parts",
+    "gave_up",
+    "given",
+    "givenName",
+    "given_name",
+    "grammar",
+    "group",
+    "guessed",
+    "guests",
+    "guide",
+    "handle",
+    "has_attachments",
+    "header",
+    "headers",
+    "help",
+    "here",
+    "holds",
+    "home",
+    "host",
+    "hosts",
+    "hour",
+    "href",
+    "html",
+    "i",
+    "id",
+    "imap",
+    "index",
+    "initials",
+    "inline",
+    "interactive",
+    "interval",
+    "invitation",
+    "invited",
+    "isAllDay",
+    "isCancelled",
+    "isDaylight",
+    "isDefault",
+    "isEditable",
+    "isFavorite",
+    "isInvitation",
+    "isOutdated",
+    "isPrivate",
+    "isReadOnly",
+    "isReminderOn",
+    "isSeries",
+    "isTentative",
+    "isUpdate",
+    "issued",
+    "item",
+    "items",
+    "jmap_offered",
+    "job",
+    "job_id",
+    "jobs",
+    "k",
+    "keep",
+    "kept",
+    "keptHere",
+    "key",
+    "keys",
+    "keywords",
+    "kind",
+    "known",
+    "ks",
+    "label",
+    "leaveOff",
+    "leave_off",
+    "leftOff",
+    "left_out",
+    "level",
+    "lines",
+    "locality",
+    "location",
+    "mail",
+    "mailVia",
+    "mail_name",
+    "mail_version",
+    "mail_via",
+    "marked",
+    "message",
+    "messages",
+    "metered",
+    "method",
+    "microsoft",
+    "microsoft_client_id",
+    "microsoft_redirect",
+    "mine",
+    "minute",
+    "month",
+    "more",
+    "moved",
+    "ms",
+    "msg",
+    "n",
+    "name",
+    "nameFromFeed",
+    "names",
+    "needs",
+    "new",
+    "next",
+    "notInThisBuild",
+    "not_done",
+    "not_for_agents",
+    "not_sent",
+    "note",
+    "notes",
+    "notices",
+    "notificationsOff",
+    "notifies",
+    "numberOfOccurrences",
+    "o",
+    "oauth",
+    "observances",
+    "occurrence",
+    "of",
+    "offered",
+    "offset",
+    "offsetFrom",
+    "offsetTo",
+    "ok",
+    "on",
+    "on_code",
+    "opened",
+    "openpgp",
+    "operation",
+    "options",
+    "ordinal",
+    "organization",
+    "organizer",
+    "organizers",
+    "origin",
+    "original",
+    "otherParts",
+    "outcome",
+    "outdated",
+    "outside",
+    "overrides",
+    "ownResponse",
+    "ownSignature",
+    "p",
+    "param",
+    "params",
+    "parent",
+    "part",
+    "passphrase",
+    "password",
+    "path",
+    "paths",
+    "pattern",
+    "payload",
+    "pending",
+    "people",
+    "per_minute",
+    "permanent",
+    "phishing",
+    "phoneContactsOff",
+    "phones",
+    "photo",
+    "photoFailed",
+    "photo_failed",
+    "pictures",
+    "pictures_address",
+    "pictures_address_shown",
+    "pictures_allowed",
+    "pictures_domain",
+    "pictures_domain_shown",
+    "place",
+    "plainChosen",
+    "plan",
+    "plus",
+    "port",
+    "positional",
+    "postalCode",
+    "postal_code",
+    "preview",
+    "private",
+    "protect",
+    "protected",
+    "protection",
+    "protocol",
+    "provider",
+    "push_url",
+    "q",
+    "question",
+    "quote",
+    "range",
+    "raw",
+    "rdates",
+    "read",
+    "read_only",
+    "reason",
+    "received",
+    "recipients",
+    "recurrence",
+    "recurrenceID",
+    "recurrenceTimeZone",
+    "refreshToken",
+    "refused",
+    "region",
+    "registrations",
+    "relay",
+    "reminder",
+    "reminderMinutesBeforeStart",
+    "remote_pictures",
+    "removed",
+    "repeat",
+    "repeats",
+    "replaced",
+    "reply",
+    "replyFailed",
+    "replySentByServer",
+    "reply_failed",
+    "reply_sent_by_server",
+    "reply_to",
+    "reply_to_more",
+    "report",
+    "required",
+    "resent_by",
+    "response",
+    "restored",
+    "results",
+    "retryable",
+    "role",
+    "rscale",
+    "rsvp",
+    "rule",
+    "rule_parts",
+    "runs",
+    "s",
+    "savesContactsToPhone",
+    "scope",
+    "second",
+    "secret",
+    "security",
+    "send",
+    "sendReply",
+    "sender",
+    "sender_name",
+    "senders",
+    "sensitivity",
+    "sent",
+    "sequence",
+    "series",
+    "server",
+    "servers",
+    "settings",
+    "showAs",
+    "show_as",
+    "shown",
+    "signInAgain",
+    "signature",
+    "signatureIsDefault",
+    "signature_html",
+    "signer",
+    "size",
+    "skip",
+    "skipped",
+    "slowest_ms",
+    "smime",
+    "smtp",
+    "snapshot",
+    "sortOrder",
+    "source",
+    "start",
+    "startDate",
+    "start_before",
+    "started",
+    "state",
+    "status",
+    "step",
+    "street",
+    "subject",
+    "subjects",
+    "subscribed",
+    "subscription",
+    "summary",
+    "sv",
+    "sync",
+    "synced_at",
+    "t",
+    "tail",
+    "tells",
+    "tenant",
+    "text",
+    "text_shortened",
+    "there",
+    "thisAndFuture",
+    "thread",
+    "thread_count",
+    "threads",
+    "time",
+    "timeMoved",
+    "timeZone",
+    "time_moved",
+    "timed_out",
+    "title",
+    "to",
+    "toFolder",
+    "toKind",
+    "to_more",
+    "token",
+    "told",
+    "total",
+    "trusted",
+    "twice",
+    "type",
+    "u",
+    "uid",
+    "uidValidity",
+    "unencrypted",
+    "uninvited",
+    "unit",
+    "unquoted",
+    "unread",
+    "unreadable",
+    "unsent",
+    "unsent_calendars",
+    "unsent_contacts",
+    "until",
+    "untrusted",
+    "update",
+    "upload",
+    "use",
+    "useOther",
+    "use_jmap",
+    "user",
+    "utc",
+    "v",
+    "value",
+    "version",
+    "via",
+    "w",
+    "waiting",
+    "waitsForCalendar",
+    "waits_for_calendar",
+    "wall",
+    "wasApplied",
+    "weekStart",
+    "weekday",
+    "why",
+    "words",
+    "work",
+    "x",
+    "year",
+    "yes",
+    "zone",
+    "zone_offset",
+    "zones"
+  ]
+}

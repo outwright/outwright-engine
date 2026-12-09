@@ -1,0 +1,314 @@
+// SPDX-FileCopyrightText: Outwright contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+package mail
+
+import (
+	"context"
+	"database/sql"
+	"math"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/outwright/outwright-engine/adapters/imap"
+	"github.com/outwright/outwright-engine/adapters/lineconn"
+	"github.com/outwright/outwright-engine/adapters/mime"
+	"github.com/outwright/outwright-engine/fakes/imapserver"
+	"github.com/outwright/outwright-engine/fakes/smtpserver"
+	"github.com/outwright/outwright-engine/model"
+	"github.com/outwright/outwright-engine/platform/fake"
+	"github.com/outwright/outwright-engine/services/accounts"
+	"github.com/outwright/outwright-engine/store"
+)
+
+// fixedNow is the tests' clock: 6 November 2026, 12:00 UTC.
+var fixedNow = time.Unix(1_793_966_400, 0).UTC()
+
+func daysAgo(days float64) time.Time {
+	return fixedNow.Add(-time.Duration(days * float64(24*time.Hour)))
+}
+
+// msg is a synthetic message; list makes it bulk (a List-Id header). small leaves it as short as
+// it is: a message is otherwise padded past the sample a sync takes of its text (beyondSample).
+type msg struct {
+	subject, from, to, id, inReplyTo, body string
+	date                                   time.Time
+	list, small                            bool
+}
+
+// beyondSample is raw with blank lines after it, so its text runs past the sample a sync takes and
+// it does not come whole with its summary: its body is fetched, as the tests of fetching it need.
+func beyondSample(raw []byte) []byte {
+	return append(raw, strings.Repeat("\r\n", 2100)...)
+}
+
+func (m msg) bytes() []byte {
+	if m.from == "" {
+		m.from = "bo@example.org"
+	}
+	if m.to == "" {
+		m.to = "jk@example.org"
+	}
+	if m.date.IsZero() {
+		m.date = daysAgo(1)
+	}
+	if m.body == "" {
+		m.body = "Hello there"
+	}
+	lines := []string{"From: " + m.from, "To: " + m.to, "Subject: " + m.subject,
+		"Date: " + m.date.Format("Mon, 02 Jan 2006 15:04:05 -0700")}
+	if m.id != "" {
+		lines = append(lines, "Message-ID: <"+m.id+">")
+	}
+	if m.inReplyTo != "" {
+		lines = append(lines, "In-Reply-To: <"+m.inReplyTo+">")
+	}
+	if m.list {
+		lines = append(lines, "List-Id: <news.shop.example>")
+	}
+	raw := []byte(strings.Join(lines, "\r\n") + "\r\n\r\n" + m.body + "\r\n")
+	if m.small {
+		return raw
+	}
+	return beyondSample(raw)
+}
+
+// mail is a message with just a subject.
+func mail(subject string) []byte { return msg{subject: subject}.bytes() }
+
+// harnessOptions shape the fakes: bare leaves out the usual Sent, Drafts and Trash; store is how
+// the store is opened.
+type harnessOptions struct {
+	imap  imapserver.Options
+	smtp  smtpserver.Options
+	bare  bool
+	store store.OpenOptions
+}
+
+// stillClock opens the store with its clock standing still: its writes are grouped the same
+// however busy the machine is, for a test that counts them.
+var stillClock = store.OpenOptions{Now: func() time.Time { return fixedNow }}
+
+// harness is both fakes, a store of its own, secrets holding the right password and the account.
+type harness struct {
+	t        *testing.T
+	imap     *imapserver.Server
+	smtp     *smtpserver.Server
+	store    *store.Store
+	path     string
+	secrets  *fake.Secrets
+	accounts *accounts.Service
+	account  model.Account
+	lock     *accounts.Lock
+	journal  *journal
+}
+
+func newHarness(t *testing.T, o ...harnessOptions) *harness {
+	t.Helper()
+	var opts harnessOptions
+	if len(o) > 0 {
+		opts = o[0]
+	}
+	h := &harness{t: t, imap: imapserver.Start(t, opts.imap), smtp: smtpserver.Start(t, opts.smtp),
+		secrets: &fake.Secrets{}, lock: &accounts.Lock{}, journal: &journal{}}
+	if !opts.bare {
+		h.imap.AddFolder("Sent", `\Sent`)
+		h.imap.AddFolder("Drafts", `\Drafts`)
+		h.imap.AddFolder("Trash", `\Trash`)
+	}
+	h.path = filepath.Join(t.TempDir(), "engine.db")
+	st, err := store.OpenWith(h.path, opts.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	h.store = st
+	plain := string(lineconn.PlainLoopbackOnly)
+	h.account = model.NewAccount(model.NewAccountID(), imapserver.User,
+		model.Endpoint{Host: h.imap.Host(), Port: h.imap.Port(), Security: plain},
+		model.Endpoint{Host: h.smtp.Host(), Port: h.smtp.Port(), Security: plain})
+	h.account.DisplayName = "Göran"
+	if err := st.SaveAccount(context.Background(), h.account); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.secrets.Set(accounts.PasswordKey(h.account.ID), model.NewSecret(imapserver.Password)); err != nil {
+		t.Fatal(err)
+	}
+	h.accounts = &accounts.Service{Store: st, Secrets: h.secrets, Providers: accounts.NewRegistry(accounts.Standard{})}
+	return h
+}
+
+// syncer is a new syncer of the account, sharing its lock with every other the test makes.
+func (h *harness) syncer() *Syncer {
+	s := NewSyncer(Config{Account: h.account, Store: h.store, Accounts: h.accounts, Lock: h.lock,
+		Now: func() time.Time { return fixedNow }, Journal: h.journal})
+	h.t.Cleanup(s.Retire)
+	return s
+}
+
+// synced is a syncer that has read the folders and synced the Inbox.
+func (h *harness) synced() *Syncer {
+	h.t.Helper()
+	s := h.syncer()
+	must(h.t, s.SyncFolders(ctx()))
+	must(h.t, s.SyncFolder(ctx(), h.folder(model.FolderInbox).ID))
+	return s
+}
+
+func (h *harness) folder(kind model.FolderKind) model.Folder {
+	h.t.Helper()
+	folders, err := h.store.Folders(ctx(), h.account.ID)
+	must(h.t, err)
+	for _, f := range folders {
+		if f.Kind == kind {
+			return f
+		}
+	}
+	h.t.Fatalf("no %s folder", kind)
+	return model.Folder{}
+}
+
+// setEmailID keeps id as the row's id across folders, in its folder's numbering as held.
+func (h *harness) setEmailID(row model.MessageRow, id string) {
+	h.t.Helper()
+	f, err := h.store.Folder(ctx(), row.Folder)
+	must(h.t, err)
+	must(h.t, h.store.SetEmailIDs(ctx(), row.Folder, f.UIDValidity, map[uint32]string{row.UID: id}))
+}
+
+func (h *harness) folderAt(path string) model.Folder {
+	h.t.Helper()
+	folders, err := h.store.Folders(ctx(), h.account.ID)
+	must(h.t, err)
+	for _, f := range folders {
+		if f.Path == path {
+			return f
+		}
+	}
+	h.t.Fatalf("no folder %s", path)
+	return model.Folder{}
+}
+
+// rows are the folder's numbered messages, lowest uid first.
+func (h *harness) rows(kind model.FolderKind) []model.MessageRow {
+	h.t.Helper()
+	return h.rowsIn(h.folder(kind).ID)
+}
+
+func (h *harness) rowsIn(folder model.FolderID) []model.MessageRow {
+	h.t.Helper()
+	index, err := h.store.FolderIndexRange(ctx(), folder, 1, math.MaxUint32, math.MaxInt)
+	must(h.t, err)
+	uids := make([]uint32, 0, len(index))
+	for uid := range index {
+		uids = append(uids, uid)
+	}
+	slices.Sort(uids)
+	var out []model.MessageRow
+	for _, uid := range uids {
+		row, err := h.store.Message(ctx(), index[uid])
+		must(h.t, err)
+		out = append(out, row)
+	}
+	return out
+}
+
+func (h *harness) pending() []store.PendingAction {
+	h.t.Helper()
+	p, err := h.store.Pending(ctx(), h.account.ID, 1000)
+	must(h.t, err)
+	return p
+}
+
+func (h *harness) enqueue(a model.Action) {
+	h.t.Helper()
+	if _, err := h.store.Enqueue(ctx(), a); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// side is a client of its own, signed in and with the folder selected, for changing the server
+// behind the syncer's back.
+func (h *harness) side(folder string) *imap.Client {
+	h.t.Helper()
+	c, err := imap.Connect(ctx(), lineconn.Endpoint{Host: h.imap.Host(), Port: h.imap.Port(), Security: lineconn.PlainLoopbackOnly}, lineconn.Options{})
+	must(h.t, err)
+	must(h.t, c.Login(ctx(), imapserver.User, model.NewSecret(imapserver.Password)))
+	_, err = c.Select(ctx(), folder)
+	must(h.t, err)
+	return c
+}
+
+func subjects(rows []model.MessageRow) []string {
+	out := []string{}
+	for _, r := range rows {
+		out = append(out, r.Subject)
+	}
+	return out
+}
+
+func sortedSubjects(rows []model.MessageRow) []string {
+	out := subjects(rows)
+	slices.Sort(out)
+	return out
+}
+
+func ctx() context.Context { return context.Background() }
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// journal records the sends noted.
+type journal struct {
+	mu         sync.Mutex
+	codes      []string
+	retryables []bool
+}
+
+func (j *journal) NoteSend(_ model.AccountID, code string, retryable bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.codes = append(j.codes, code)
+	j.retryables = append(j.retryables, retryable)
+}
+
+// retried is whether each send noted is to be tried again.
+func (j *journal) retried() []bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return slices.Clone(j.retryables)
+}
+
+func (j *journal) sends() []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return slices.Clone(j.codes)
+}
+
+// headers are a raw message's headers, parsed.
+func headers(t *testing.T, raw []byte) mime.Message {
+	t.Helper()
+	m, err := mime.ParseHeaders(raw, mime.DefaultLimits())
+	must(t, err)
+	return m
+}
+
+func storeFilter() store.SearchFilter { return store.SearchFilter{} }
+
+// forgetSize makes the message a row held from before sizes were kept: its size is 0.
+func (h *harness) forgetSize(id model.MessageID) {
+	h.t.Helper()
+	db, err := sql.Open("sqlite", h.path)
+	must(h.t, err)
+	defer func() { _ = db.Close() }()
+	_, err = db.ExecContext(ctx(), `UPDATE message SET size = 0 WHERE id = ?`, int64(id))
+	must(h.t, err)
+}

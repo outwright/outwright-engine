@@ -1,0 +1,399 @@
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Check for new mail"
+    },
+    "description": "Is there new mail: how much is unread in the Inboxes, and the newest unread messages (only Focused mail while the owner has Focused on).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "description": "The next of an earlier answer, for the page after it.",
+          "type": "string"
+        },
+        "limit": {
+          "default": 10,
+          "description": "At most this many unread messages",
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "check_mail",
+    "outputSchema": {
+      "properties": {
+        "answer": {
+          "description": "What was done, for a person.",
+          "type": "string"
+        },
+        "next": {
+          "description": "Set while more remains: call again with cursor set to it.",
+          "type": "string"
+        },
+        "result": {
+          "description": "The tool's result."
+        }
+      },
+      "type": "object"
+    },
+    "title": "Check for new mail"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Find contacts"
+    },
+    "description": "Contacts: a search by name, address or company, an address book's contacts, one contact in full, or its photo.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "books": {
+          "description": "Only these address books, as overview names them",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cursor": {
+          "description": "The next of an earlier answer, for the page after it.",
+          "type": "string"
+        },
+        "id": {
+          "description": "One contact in full, such as k123",
+          "type": "string"
+        },
+        "limit": {
+          "description": "At most this many",
+          "type": "integer"
+        },
+        "photo": {
+          "default": false,
+          "description": "With id, the contact's photo",
+          "type": "boolean"
+        },
+        "query": {
+          "description": "A name, an address or a company, such as anna",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "find_contacts",
+    "outputSchema": {
+      "properties": {
+        "answer": {
+          "description": "What was done, for a person.",
+          "type": "string"
+        },
+        "next": {
+          "description": "Set while more remains: call again with cursor set to it.",
+          "type": "string"
+        },
+        "result": {
+          "description": "The tool's result."
+        }
+      },
+      "type": "object"
+    },
+    "title": "Find contacts"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Find events"
+    },
+    "description": "The calendar: events in a range (this week when no range is given), a search, one event in full, or the invitation a message carries.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "calendars": {
+          "description": "Only these calendars, as overview names them",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cursor": {
+          "description": "The next of an earlier answer, for the page after it.",
+          "type": "string"
+        },
+        "from": {
+          "description": "From this day or time. A day (today, tomorrow, friday, 2026-11-27) or a time (10:00, friday 10:00, 2026-11-27 10:00, 2026-11-27T10:00:00Z).",
+          "type": "string"
+        },
+        "id": {
+          "description": "One event in full, such as e123",
+          "type": "string"
+        },
+        "invitation": {
+          "description": "The invitation this message carries, such as m123",
+          "type": "string"
+        },
+        "limit": {
+          "description": "At most this many",
+          "type": "integer"
+        },
+        "occurrence": {
+          "description": "With id, one occurrence of a repeating event, as a list names it",
+          "type": "string"
+        },
+        "query": {
+          "description": "Words an event's title, place, notes or people hold",
+          "type": "string"
+        },
+        "to": {
+          "description": "Until this day or time. A day (today, tomorrow, friday, 2026-11-27) or a time (10:00, friday 10:00, 2026-11-27 10:00, 2026-11-27T10:00:00Z).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "find_events",
+    "outputSchema": {
+      "properties": {
+        "answer": {
+          "description": "What was done, for a person.",
+          "type": "string"
+        },
+        "next": {
+          "description": "Set while more remains: call again with cursor set to it.",
+          "type": "string"
+        },
+        "result": {
+          "description": "The tool's result."
+        }
+      },
+      "type": "object"
+    },
+    "title": "Find events"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Find mail"
+    },
+    "description": "List or search mail, newest first: no query lists the Inboxes; a query searches in the language below; also a conversation's messages, the files mail carries, and the people mail went to and from.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "account": {
+          "description": "An account by its address or name, such as me@example.org; every account when left out",
+          "type": "string"
+        },
+        "cursor": {
+          "description": "The next of an earlier answer, for the page after it.",
+          "type": "string"
+        },
+        "folder": {
+          "description": "A folder by its id, name or path, such as f12 or Receipts; when left out, a query searches every folder and no query lists the Inboxes",
+          "type": "string"
+        },
+        "ids": {
+          "description": "These messages, as other answers named them, such as m12",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "limit": {
+          "description": "At most this many",
+          "type": "integer"
+        },
+        "older": {
+          "default": false,
+          "description": "Ask the mail servers too, for older mail not kept here yet",
+          "type": "boolean"
+        },
+        "query": {
+          "description": "What to look for, such as from:bo invoice is:unread. A search in the language the server instructions describe.",
+          "type": "string"
+        },
+        "show": {
+          "default": "messages",
+          "description": "messages; files: the attachments of the mail found; people: who mail went to and from, the most first",
+          "enum": [
+            "messages",
+            "files",
+            "people"
+          ],
+          "type": "string"
+        },
+        "thread": {
+          "description": "A conversation's messages, oldest first, such as t123",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "find_mail",
+    "outputSchema": {
+      "properties": {
+        "answer": {
+          "description": "What was done, for a person.",
+          "type": "string"
+        },
+        "next": {
+          "description": "Set while more remains: call again with cursor set to it.",
+          "type": "string"
+        },
+        "result": {
+          "description": "The tool's result."
+        }
+      },
+      "type": "object"
+    },
+    "title": "Find mail"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Overview"
+    },
+    "description": "The owner's setup: the accounts (the default marked) with every folder, calendar and address book; or one part: an account in full, the settings, what the engine is doing and what waits for a server or conflicts, keys and certificates, setup items, the diagnostics journal, which Outwright this is.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "account": {
+          "description": "An account by its id, address or name",
+          "type": "string"
+        },
+        "address": {
+          "description": "With openpgp or smime: an address's keys",
+          "type": "string"
+        },
+        "cursor": {
+          "description": "The next of an earlier answer, for the page after it.",
+          "type": "string"
+        },
+        "email": {
+          "description": "With provider: the address",
+          "type": "string"
+        },
+        "fingerprint": {
+          "description": "With smime: who signed with this certificate",
+          "type": "string"
+        },
+        "limit": {
+          "description": "At most this many",
+          "type": "integer"
+        },
+        "part": {
+          "default": "accounts",
+          "description": "accounts; account: one in full (with account); provider: who serves an address (with email); settings; sync: what the engine is doing for each account, what waits for a server and what conflicts; openpgp, smime: keys and certificates; setup: what a setup holds; journal; diagnostics: a report to send the maker; about",
+          "enum": [
+            "accounts",
+            "account",
+            "provider",
+            "settings",
+            "sync",
+            "setup",
+            "journal",
+            "diagnostics",
+            "about"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "overview",
+    "outputSchema": {
+      "properties": {
+        "answer": {
+          "description": "What was done, for a person.",
+          "type": "string"
+        },
+        "next": {
+          "description": "Set while more remains: call again with cursor set to it.",
+          "type": "string"
+        },
+        "result": {
+          "description": "The tool's result."
+        }
+      },
+      "type": "object"
+    },
+    "title": "Overview"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+      "title": "Read mail"
+    },
+    "description": "Read a message, or a whole conversation, as text (an HTML message as Markdown), with its attachments listed; one attachment by its number, saved as a file (save) or as its bytes.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "attachment": {
+          "description": "An attachment: its number, from 0, as reading the message lists them; its bytes, or saved as a file with save",
+          "type": "integer"
+        },
+        "cursor": {
+          "description": "The next of an earlier answer, for the page after it.",
+          "type": "string"
+        },
+        "headers": {
+          "default": false,
+          "description": "Every header field the message came with, in its order (such as Received, Authentication-Results and List-Unsubscribe)",
+          "type": "boolean"
+        },
+        "html": {
+          "default": false,
+          "description": "The HTML as sent, besides the text, whose long links are written short: their links in full",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "The message, such as m123",
+          "type": "string"
+        },
+        "save": {
+          "default": false,
+          "description": "With attachment: save it as a file in Outwright's folder in Downloads instead of being given its bytes; the answer is the file's path",
+          "type": "boolean"
+        },
+        "thread": {
+          "description": "Every message of this conversation instead, such as t123",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "read_mail",
+    "outputSchema": {
+      "properties": {
+        "answer": {
+          "description": "What was done, for a person.",
+          "type": "string"
+        },
+        "next": {
+          "description": "Set while more remains: call again with cursor set to it.",
+          "type": "string"
+        },
+        "result": {
+          "description": "The tool's result."
+        }
+      },
+      "type": "object"
+    },
+    "title": "Read mail"
+  }
+]

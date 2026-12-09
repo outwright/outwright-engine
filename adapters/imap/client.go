@@ -1,0 +1,383 @@
+// SPDX-FileCopyrightText: Outwright contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+package imap
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/outwright/outwright-engine/adapters/lineconn"
+	"github.com/outwright/outwright-engine/model"
+)
+
+const (
+	// maxCommandTotal is what one command (or one IDLE) may bring in all.
+	maxCommandTotal = 128 << 20
+	// maxUntagged is the most untagged responses one command collects.
+	maxUntagged = 200_000
+	fetchChunk  = 100
+	storeChunk  = 500
+)
+
+// UIDPage is how many uids one command of a sync names (a flag fetch, a check of which are
+// left): a caller comparing a folder a page at a time pages by it, so a page is one command.
+const UIDPage = storeChunk
+
+// timing is how long to wait: for each piece read, for a whole response, and for each byte of a
+// literal on top of that (a 64 MiB message gets 1,024 more seconds).
+type timing struct {
+	perRead               time.Duration
+	response              time.Duration
+	literalBytesPerSecond int
+	// idleGrace is how long past its timeout an IDLE may take to end (the answer to DONE).
+	idleGrace time.Duration
+	// commandTotal is maxCommandTotal, lower only in a test, so the cap is reached without
+	// sending 128 MiB.
+	commandTotal int
+	// afterFunc starts the IDLE's timers (its refresh, the poll without IDLE, the waits for an
+	// answer after DONE and after a cancel): time.AfterFunc when nil, a hand-fired timer in a test.
+	afterFunc func(d time.Duration, f func()) (stop func() bool)
+}
+
+// TimeIdlesWith has after start the IDLE's timers (its timeout, its refresh, the poll without
+// IDLE, the waits after DONE and after a cancel) in place of time.AfterFunc: a test fires them by
+// hand. Called before the client is shared.
+func (c *Client) TimeIdlesWith(after func(d time.Duration, f func()) (stop func() bool)) {
+	c.timing.afterFunc = after
+}
+
+// after runs f once d has passed; stop keeps it from running.
+func (c *Client) after(d time.Duration, f func()) (stop func() bool) {
+	if c.timing.afterFunc != nil {
+		return c.timing.afterFunc(d, f)
+	}
+	return time.AfterFunc(d, f).Stop
+}
+
+func defaultTiming() timing {
+	return timing{perRead: 30 * time.Second, response: 120 * time.Second, literalBytesPerSecond: 64 << 10,
+		idleGrace: 60 * time.Second, commandTotal: maxCommandTotal}
+}
+
+// Client is an IMAP4rev1 client (RFC 3501) with SPECIAL-USE (6154), MOVE (6851), UIDPLUS (4315),
+// IDLE (2177), CONDSTORE and QRESYNC (7162), and where offered NOTIFY (5465), COMPRESS=DEFLATE
+// (4978), ESEARCH (4731) and BINARY (3516). Commands take turns on one connection, in the order
+// they were called; a ctx that ends while a call waits for its turn ends the call with
+// KindCancelled, nothing sent.
+//
+// Paths are wire paths, as ListFolders gives them; only Create takes a display name. After any
+// failure but a NO or BAD from the server (a timeout, a closed connection, a protocol violation)
+// the connection is closed and every later call fails with KindNet wrapping lineconn.ErrClosed.
+type Client struct {
+	conn   *lineconn.Conn
+	timing timing
+	// turn is held by the call that has the connection; the others wait for it in order.
+	turn   turn
+	broken atomic.Bool
+
+	// mu guards what is read outside the turn.
+	mu        sync.Mutex
+	caps      map[string]bool
+	enabled   map[string]bool
+	namespace *namespaceAnswer
+	// notifying is the folders a NOTIFY watches, told what the server told of them since
+	// Notified was last asked (extensions.go).
+	notifying map[string]bool
+	told      map[string]NotifiedStatus
+
+	// compressed: COMPRESS=DEFLATE is on (within the turn only).
+	compressed bool
+
+	// Within the turn only.
+	tagNumber   int
+	hasSelected bool
+
+	// idleMu guards the IDLE under way, which a timer or a cancel may end.
+	idleMu    sync.Mutex
+	idleGen   int
+	idleStage idleStage
+}
+
+type namespaceAnswer struct{ value *Namespace }
+
+// Connect connects and reads the greeting. For lineconn.StartTLS the server must offer STARTTLS,
+// or the connection is closed with KindStartTLSNotOffered before anything else is sent.
+func Connect(ctx context.Context, e lineconn.Endpoint, o lineconn.Options) (*Client, error) {
+	return connectWith(ctx, e, o, defaultTiming())
+}
+
+func connectWith(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, t timing) (*Client, error) {
+	if o.Timeout <= 0 {
+		o.Timeout = t.perRead
+	}
+	conn, err := lineconn.Open(ctx, e, o)
+	if err != nil {
+		return nil, netError(err)
+	}
+	c := &Client{conn: conn, timing: t, caps: map[string]bool{}, enabled: map[string]bool{}}
+	// Nothing is sent before the greeting: a ctx that ends while it is awaited closes the
+	// connection, so a server that never speaks does not hold the caller for the read timeout.
+	gaveUp := context.AfterFunc(ctx, c.closeNow)
+	err = c.perform(ctx, func() error { return c.greet(e.Security) })
+	if !gaveUp() {
+		c.closeNow()
+		return nil, &Error{Kind: KindCancelled}
+	}
+	if err != nil {
+		// Refused (STARTTLS not offered, a BYE) or broken: either way nothing more is sent.
+		c.closeNow()
+		return nil, err
+	}
+	return c, nil
+}
+
+// Capabilities is what the server offers now, upper-cased.
+func (c *Client) Capabilities() map[string]bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.caps)
+}
+
+// IsGmail is whether the server is Gmail, by its own capability (X-GM-EXT-1).
+func (c *Client) IsGmail() bool { return c.has("X-GM-EXT-1") }
+
+func (c *Client) has(capability string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.caps[capability]
+}
+
+// Login signs in with a password. The server's words after a LOGIN may repeat what it was sent:
+// a refusal is KindAuthenticationFailed without them.
+func (c *Client) Login(ctx context.Context, user string, password model.Secret) error {
+	return c.perform(ctx, func() error {
+		if c.has("LOGINDISABLED") {
+			return &Error{Kind: KindNo, Text: "The server does not allow LOGIN on this connection"}
+		}
+		done, err := c.execute(word("LOGIN"), str(user), str(password.Reveal()))
+		if err != nil {
+			return err
+		}
+		if done.status != statusOK {
+			return &Error{Kind: KindAuthenticationFailed}
+		}
+		if err := c.refreshCapabilities(done.code, done.hasCode); err != nil {
+			return err
+		}
+		return c.enableResync()
+	})
+}
+
+// Select selects a folder by its wire path.
+func (c *Client) Select(ctx context.Context, path string) (FolderStatus, error) {
+	status, _, err := c.SelectFrom(ctx, path, nil)
+	return status, err
+}
+
+// folderStatus is what a SELECT's untagged responses say of the folder; a SELECT without UIDVALIDITY
+// is a protocol violation.
+func folderStatus(untagged []response) (FolderStatus, error) {
+	var s FolderStatus
+	hasValidity := false
+	for _, r := range untagged {
+		switch {
+		case r.kind == respData && r.hasNumber && r.keyword == "EXISTS":
+			s.Exists = int(r.number)
+		case r.kind == respStatus && r.tag == "" && r.status == statusOK && r.hasCode:
+			parts := words(r.code)
+			if len(parts) < 2 {
+				continue
+			}
+			switch upper(parts[0]) {
+			case "UIDVALIDITY":
+				if n, ok := decimal(parts[1], 10); ok && n <= 0xffff_ffff {
+					s.UIDValidity, hasValidity = uint32(n), true
+				}
+			case "UIDNEXT":
+				if n, ok := decimal(parts[1], 10); ok && n <= 0xffff_ffff {
+					s.UIDNext = uint32(n)
+				}
+			case "HIGHESTMODSEQ":
+				s.HighestModSeq, _ = decimal(parts[1], 20)
+			case "PERMANENTFLAGS":
+				s.PermanentFlags, s.PermanentFlagsSent = permanentFlags(parts[1:]), true
+			}
+		}
+	}
+	if !hasValidity {
+		return FolderStatus{}, ErrProtocolViolation
+	}
+	return s, nil
+}
+
+// permanentFlags is a PERMANENTFLAGS list's flags, at most maxPermanentFlags of them.
+func permanentFlags(parts []string) []string {
+	var out []string
+	for _, p := range parts {
+		p = strings.Trim(p, "()")
+		if p == "" {
+			continue
+		}
+		if len(out) == maxPermanentFlags {
+			break
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// Logout sends LOGOUT and closes the connection, after the call that has the connection now. It
+// waits for its turn whatever ctx says: giving it up would break the turn-taking.
+func (c *Client) Logout(_ context.Context) {
+	c.turn.take(nil)
+	defer c.release()
+	if !c.broken.Load() {
+		_, _ = c.execute(word("LOGOUT"))
+	}
+	c.closeNow()
+}
+
+// Close closes the connection at once, without LOGOUT and without waiting for the call that has
+// the connection (an IDLE on a server that stopped answering); that call fails.
+func (c *Client) Close() error {
+	c.closeNow()
+	return nil
+}
+
+// Broken is whether the connection was let go (closed, cut short, or failed): it serves nothing more.
+func (c *Client) Broken() bool { return c.broken.Load() }
+
+func (c *Client) closeNow() {
+	c.broken.Store(true)
+	_ = c.conn.Close()
+}
+
+// acquire waits for the turn on the connection; KindCancelled, without the turn, when ctx ends
+// before it comes.
+func (c *Client) acquire(ctx context.Context) error {
+	if !c.turn.take(ctx.Done()) {
+		return &Error{Kind: KindCancelled}
+	}
+	return nil
+}
+
+func (c *Client) release() { c.turn.give() }
+
+// waitingForTurn is how many calls wait for the turn now, behind the one that has it.
+func (c *Client) waitingForTurn() int { return c.turn.waiting() }
+
+// turn is the connection's turn: one call has it while it uses the connection, and the others
+// wait for it in the order they asked.
+type turn struct {
+	mu      sync.Mutex
+	busy    bool
+	waiters []chan struct{}
+}
+
+// take takes the turn, waiting in line for it; false, without the turn, when done closes before
+// it comes (a nil done never does).
+func (t *turn) take(done <-chan struct{}) bool {
+	t.mu.Lock()
+	if !t.busy {
+		t.busy = true
+		t.mu.Unlock()
+		return true
+	}
+	select {
+	case <-done:
+		t.mu.Unlock()
+		return false
+	default:
+	}
+	handed := make(chan struct{})
+	t.waiters = append(t.waiters, handed)
+	t.mu.Unlock()
+	select {
+	case <-handed:
+		return true
+	case <-done:
+	}
+	t.mu.Lock()
+	for i, w := range t.waiters {
+		if w == handed {
+			t.waiters = append(t.waiters[:i], t.waiters[i+1:]...)
+			t.mu.Unlock()
+			return false
+		}
+	}
+	t.mu.Unlock()
+	// The turn was handed over as done closed: it goes on to the next in line.
+	t.give()
+	return false
+}
+
+// give hands the turn to the first in line, or frees it.
+func (t *turn) give() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.waiters) == 0 {
+		t.busy = false
+		return
+	}
+	next := t.waiters[0]
+	t.waiters = t.waiters[1:]
+	close(next)
+}
+
+func (t *turn) waiting() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.waiters)
+}
+
+func errClosed() error { return &Error{Kind: KindNet, Net: lineconn.ErrClosed} }
+
+// perform runs body alone on the connection; a failure that leaves the connection out of step
+// closes it for good.
+func (c *Client) perform(ctx context.Context, body func() error) error {
+	return c.performOn(ctx, true, body)
+}
+
+// performOn is perform; with cut, a ctx that ends while body waits on the server closes the
+// connection, so the call returns then (its state is past knowing) with ctx's error. IDLE ends a
+// cancel its own way (DONE), keeping the connection, so it runs without cut.
+func (c *Client) performOn(ctx context.Context, cut bool, body func() error) error {
+	if err := c.acquire(ctx); err != nil {
+		return err
+	}
+	defer c.release()
+	if c.broken.Load() {
+		return errClosed()
+	}
+	// Ended before anything is sent: the connection is as it was (IDLE answers its own end).
+	if err := ctx.Err(); cut && err != nil {
+		return err
+	}
+	if cut {
+		stop := context.AfterFunc(ctx, c.closeNow)
+		defer stop()
+	}
+	err := body()
+	if cut && err != nil && ctx.Err() != nil {
+		c.closeNow()
+		return ctx.Err()
+	}
+	if breaksConnection(err) {
+		c.closeNow()
+	}
+	return err
+}
+
+func breaksConnection(err error) bool {
+	var e *Error
+	if !errors.As(err, &e) {
+		return err != nil
+	}
+	return e.Kind == KindNet || e.Kind == KindProtocolViolation
+}

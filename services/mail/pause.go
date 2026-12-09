@@ -1,0 +1,239 @@
+// SPDX-FileCopyrightText: Outwright contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+package mail
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/outwright/outwright-engine/model"
+)
+
+// ErrRunning is RefreshOnce on a coordinator that isn't paused: it syncs on its own then.
+var ErrRunning = errors.New("mail: the coordinator is running; pause it first")
+
+// Refresh is what one background pass (RefreshOnce) did, by account.
+type Refresh struct {
+	Accounts map[model.AccountID]AccountRefresh
+}
+
+// AccountRefresh is one account's part of a pass: the messages its Inbox gained, whether it
+// failed, with the failure's code (SyncError.Code), and whether the deadline cut it short (no
+// failure: the next pass goes on from there).
+type AccountRefresh struct {
+	NewMail    int
+	Failed     bool
+	Code       string
+	Incomplete bool
+}
+
+// Pause ends the run, as iOS suspending the app needs: no turn begins from now on, every server
+// connection closes, and it waits for the run's goroutines until ctx ends (what is cut short
+// stays queued; a submission the server took is recorded all the same). A coordinator not
+// running pauses at once.
+func (c *Coordinator) Pause(ctx context.Context) error {
+	c.mu.Lock()
+	if c.run == nil {
+		c.mu.Unlock()
+		return nil
+	}
+	stop := c.stop
+	c.run, c.stop, c.paused, c.watching = nil, nil, true, false
+	for _, e := range c.entries {
+		// The watch ends with the run; Resume starts a new one.
+		e.stopWatch = nil
+	}
+	drained := make(chan struct{})
+	c.drained = drained
+	c.mu.Unlock()
+	stop()
+	go func() {
+		c.wg.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// WaitDrained waits until the run Pause ended is done, for a pause that ran out of time, or with
+// ctx's error when it ends first. Not paused, there is nothing to wait for.
+func (c *Coordinator) WaitDrained(ctx context.Context) error {
+	c.mu.Lock()
+	drained := c.drained
+	c.mu.Unlock()
+	if drained == nil {
+		return nil
+	}
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Resume begins a run again after Pause, under the context Start was given: the queues are
+// replayed, then each Inbox is watched and every folder polled. Without a Pause it does nothing.
+func (c *Coordinator) Resume(ctx context.Context) error {
+	c.mu.Lock()
+	if !c.paused {
+		c.mu.Unlock()
+		return nil
+	}
+	drained, parent := c.drained, c.parent
+	c.mu.Unlock()
+	select {
+	case <-drained:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	c.mu.Lock()
+	c.paused = false
+	c.mu.Unlock()
+	return c.startRun(parent)
+}
+
+// RefreshOnce is one background pass while paused, as iOS gives an app woken to refresh: each
+// account's queue is sent, then the account is brought in step (RefreshAll's turn), all at once;
+// nothing begins after deadline and the servers' work is cut short at it. The connections close
+// when it returns. While running it is ErrRunning.
+func (c *Coordinator) RefreshOnce(ctx context.Context, deadline time.Time) (Refresh, error) {
+	return c.refreshPass(ctx, deadline, nil, false)
+}
+
+// RefreshInbox is RefreshAccount for a push, as the notification extension refreshes the account
+// a push is for: the account's queue is sent, then only its Inbox is brought in step, no other
+// folder and no calendars or contacts (the app's sync brings those), so a push keeps to the
+// extension's time and memory.
+func (c *Coordinator) RefreshInbox(ctx context.Context, id model.AccountID, deadline time.Time) (AccountRefresh, error) {
+	r, err := c.refreshPass(ctx, deadline, &id, true)
+	if err != nil {
+		return AccountRefresh{}, err
+	}
+	return r.Accounts[id], nil
+}
+
+// RefreshAccount is RefreshOnce for one account, as the phone's notification extension and its
+// background work refresh the account a push or a task is for: the others are left alone.
+func (c *Coordinator) RefreshAccount(ctx context.Context, id model.AccountID, deadline time.Time) (AccountRefresh, error) {
+	ctx = model.BackgroundOf(ctx)
+	r, err := c.refreshPass(ctx, deadline, &id, false)
+	if err != nil {
+		return AccountRefresh{}, err
+	}
+	return r.Accounts[id], nil
+}
+
+// StartPaused starts c as Start would and pauses it at once, before any run: nothing is replayed
+// or watched until a refresh or Resume. It is how the one-shot mode opens an engine.
+func (c *Coordinator) StartPaused(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.run != nil || c.paused {
+		return ErrStarted
+	}
+	drained := make(chan struct{})
+	close(drained)
+	c.parent, c.paused, c.drained = ctx, true, drained
+	return nil
+}
+
+func (c *Coordinator) refreshPass(ctx context.Context, deadline time.Time, only *model.AccountID, inboxOnly bool) (Refresh, error) {
+	c.mu.Lock()
+	if !c.paused {
+		c.mu.Unlock()
+		return Refresh{}, ErrRunning
+	}
+	drained := c.drained
+	c.counting = map[model.AccountID]int{}
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.counting = nil
+		c.mu.Unlock()
+	}()
+	select {
+	case <-drained:
+	case <-ctx.Done():
+		return Refresh{}, ctx.Err()
+	}
+	pass, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	syncers := c.current(pass)
+	if only != nil {
+		s, ok := syncers[*only]
+		syncers = map[model.AccountID]mailSyncer{}
+		if ok {
+			syncers[*only] = s
+		}
+	}
+	failures := map[model.AccountID]error{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for id, s := range syncers {
+		wg.Go(func() {
+			err := c.runQueue(pass, id, s)
+			if err == nil && pass.Err() == nil {
+				c.begin(pass, id)
+				if inboxOnly {
+					err = c.refreshInbox(pass, id, s)
+				} else {
+					err = c.refreshInboxFirst(pass, id, s)
+				}
+				if comp := c.cfg.Companion; comp != nil && !inboxOnly && err == nil && pass.Err() == nil {
+					err = comp.Refresh(pass, s.Account())
+				}
+				c.record(pass, id, err)
+			}
+			mu.Lock()
+			failures[id] = err
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	for _, s := range syncers {
+		s.Disconnect()
+	}
+	out := Refresh{Accounts: map[model.AccountID]AccountRefresh{}}
+	c.mu.Lock()
+	for id := range syncers {
+		r := AccountRefresh{NewMail: c.counting[id]}
+		switch err := failures[id]; {
+		case err != nil && (errors.Is(err, ErrCancelled) || asSync(err).Kind == KindCancelled):
+			r.Incomplete = true
+		case err != nil:
+			r.Failed, r.Code = true, asSync(err).Code()
+		case pass.Err() != nil:
+			r.Incomplete = true
+		}
+		out.Accounts[id] = r
+	}
+	c.mu.Unlock()
+	return out, nil
+}
+
+// countNew adds the messages an Inbox gained to the pass's counts, while RefreshOnce counts.
+func (c *Coordinator) countNew(id model.AccountID, ch Change) {
+	c.mu.Lock()
+	counting := c.counting != nil
+	c.mu.Unlock()
+	if !counting || len(ch.Added) == 0 {
+		return
+	}
+	f, err := c.cfg.Store.Folder(context.Background(), ch.Folder)
+	if err != nil || f.Kind != model.FolderInbox {
+		return
+	}
+	c.mu.Lock()
+	if c.counting != nil {
+		c.counting[id] += len(ch.Added)
+	}
+	c.mu.Unlock()
+}

@@ -1,0 +1,95 @@
+// SPDX-FileCopyrightText: Outwright contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+package imap
+
+import (
+	"errors"
+	"fmt"
+)
+
+// Kind is why an IMAP operation failed.
+type Kind int
+
+// The kinds of failure.
+const (
+	KindNet Kind = iota + 1
+	// KindStartTLSNotOffered is an endpoint that asked for STARTTLS and a server that did not offer
+	// it; nothing was sent.
+	KindStartTLSNotOffered
+	KindAuthenticationFailed
+	KindNo
+	// KindUnavailable is a NO the server marked as passing (RFC 5530 UNAVAILABLE, SERVERBUG): it
+	// could not answer now, which is not a refusal.
+	KindUnavailable
+	KindBad
+	// KindProtocolViolation is a server that said what IMAP does not allow, or more than we accept.
+	KindProtocolViolation
+	KindExtensionMissing
+	KindFolderMissing
+	// KindCancelled is a call whose context ended while it waited for its turn; nothing was sent.
+	KindCancelled
+)
+
+// Error is why an IMAP operation failed. It never carries a credential or message text: Text is
+// the server's own words for a NO or BAD, at most textLimit characters, or a folder's name.
+type Error struct {
+	Kind Kind
+	Text string
+	Net  error
+	// Code is, for KindUnavailable, the response code the server marked its NO with (UNAVAILABLE or
+	// SERVERBUG), upper case.
+	Code string
+}
+
+const textLimit = 200
+
+func (e *Error) Error() string {
+	names := map[Kind]string{KindNet: "network", KindStartTLSNotOffered: "STARTTLS not offered", KindAuthenticationFailed: "authentication failed",
+		KindNo: "refused", KindUnavailable: "unavailable", KindBad: "bad command", KindProtocolViolation: "protocol violation",
+		KindExtensionMissing: "extension missing", KindFolderMissing: "folder missing", KindCancelled: "cancelled"}
+	switch {
+	case e.Net != nil:
+		return fmt.Sprintf("imap: %s: %v", names[e.Kind], e.Net)
+	case e.Text != "":
+		return fmt.Sprintf("imap: %s: %s", names[e.Kind], e.Text)
+	}
+	return "imap: " + names[e.Kind]
+}
+
+// Is matches an error of the same kind: errors.Is(err, imap.ErrProtocolViolation).
+func (e *Error) Is(target error) bool {
+	var t *Error
+	return errors.As(target, &t) && t.Kind == e.Kind && t.Text == "" && t.Net == nil
+}
+
+func (e *Error) Unwrap() error { return e.Net }
+
+// The kinds as errors to match with errors.Is.
+var (
+	ErrNet                  = &Error{Kind: KindNet}
+	ErrStartTLSNotOffered   = &Error{Kind: KindStartTLSNotOffered}
+	ErrAuthenticationFailed = &Error{Kind: KindAuthenticationFailed}
+	ErrNo                   = &Error{Kind: KindNo}
+	ErrUnavailable          = &Error{Kind: KindUnavailable}
+	ErrBad                  = &Error{Kind: KindBad}
+	ErrProtocolViolation    = &Error{Kind: KindProtocolViolation}
+	ErrExtensionMissing     = &Error{Kind: KindExtensionMissing}
+	ErrFolderMissing        = &Error{Kind: KindFolderMissing}
+	ErrCancelled            = &Error{Kind: KindCancelled}
+
+	// ErrMessageGone is a message the server gave nothing of (not in the folder): a refusal of that
+	// message alone, unlike a NO the server says itself.
+	ErrMessageGone = &Error{Kind: KindNo, Text: "The message is not on the server"}
+	// ErrRangeRefused is a range of a message the server answered with another part of it.
+	ErrRangeRefused = &Error{Kind: KindNo, Text: "The server answered another part of the message"}
+	// ErrRangeNil is a range of a message the server answered NIL.
+	ErrRangeNil = &Error{Kind: KindNo, Text: "The server answered nothing for that part of the message"}
+)
+
+func clampText(s string) string {
+	r := []rune(s)
+	return string(r[:min(len(r), textLimit)])
+}
+
+func netError(err error) error { return &Error{Kind: KindNet, Net: err} }

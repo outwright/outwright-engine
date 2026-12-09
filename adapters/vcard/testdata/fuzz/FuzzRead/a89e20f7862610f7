@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("BEGIN:VCARD\n0;ENCODING=QUOTED-PRINTABLE\x00:\nEND:VCARD")
