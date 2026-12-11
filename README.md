@@ -24,8 +24,7 @@ Mac's own alerts. Support for Linux and Windows is not yet added.
 Outwright for Mac (macOS 26 or later), signed and notarized, installs with Homebrew, which also puts `outwright` on the PATH:
 
 ```sh
-brew tap outwright/tap
-brew install outwright
+brew install outwright/tap/outwright
 ```
 
 It also comes as an installer (a `.pkg`) on [Outwright's releases](https://github.com/outwright/outwright-apple/releases); after that install, the app's Command line and agents setting puts `outwright` on the PATH. More on [outwright.app](https://outwright.app/).

@@ -69,6 +69,17 @@ type Config struct {
 	// Noted is told the account of each mail sync and send noted, so what needs the owner's
 	// attention is looked at again; nil tells no one.
 	Noted func(model.AccountID)
+	// Running is the engine's work not ended when the export is made; nil names none.
+	Running func() []RunningWork
+}
+
+// RunningWork is one piece of the engine's work not ended, as the export lists it.
+type RunningWork struct {
+	Account                model.AccountID
+	Kind, Area, Waiting    string
+	Folder                 int64
+	Done, Total, PerMinute int
+	For                    time.Duration
 }
 
 // Journal is the diagnostics journal on the store. It is what the mail coordinator and queue

@@ -311,16 +311,18 @@ func Registry(home, plan string, accts *accounts.Service, coordinator *mail.Coor
 	if accts != nil && accts.Store != nil && coordinator != nil {
 		set = OpenSettings(accts, coordinator, dav, nil)
 	}
-	return registry(home, plan, Version, accts, coordinator, dav, extra, locale, setups, nil, nil, set, nil, nil)
+	return registry(home, plan, Version, accts, coordinator, dav, extra, locale, setups, nil, nil, set, nil, nil, nil)
 }
 
 // registry is Registry with the phone's push working on pushes (nil: push not offered), whether
 // the daemon's own notices are allowed asked of allowed (nil: it shows none), and what needs the
 // owner's attention read from attention (nil: from the journal on the accounts' store alone), and
-// the engine's journal (nil: none here) writing the work it summed before an export reads it.
+// the engine's journal (nil: none here) writing the work it summed before an export reads it, and
+// the engine's work not ended for the export (nil: none).
 func registry(home, plan, version string, accts *accounts.Service, coordinator *mail.Coordinator, dav *davsync.Service,
 	extra func(*commands.Registry), locale platform.Locale, setups *setupcmd.Deps, pushes *push.Service,
-	allowed func() bool, set *settings.Registry, attention *accounts.Attention, noting *diagnostics.Journal) *commands.Registry {
+	allowed func() bool, set *settings.Registry, attention *accounts.Attention, noting *diagnostics.Journal,
+	running func() []diagnostics.RunningWork) *commands.Registry {
 	r := commands.NewRegistry()
 	r.Add(commands.About(version, plan, home))
 	r.Add(commands.NotificationsStatus(allowed))
@@ -362,7 +364,7 @@ func registry(home, plan, version string, accts *accounts.Service, coordinator *
 	// The journal the coordinator writes, read on the same store.
 	var journal diagnosticscmd.Source
 	if accts != nil && accts.Store != nil {
-		cfg := diagnostics.Config{Store: accts.Store, Version: version}
+		cfg := diagnostics.Config{Store: accts.Store, Version: version, Running: running}
 		if noting != nil {
 			cfg.Flush = noting.FlushWork
 		}
@@ -716,4 +718,18 @@ func wire(ids []model.MessageID) []string {
 		out = append(out, id.Wire())
 	}
 	return out
+}
+
+// runningWork is the board's work not ended, as the diagnostics export lists it.
+func runningWork(board *activity.Board) func() []diagnostics.RunningWork {
+	return func() []diagnostics.RunningWork {
+		pieces := board.Running()
+		work := make([]diagnostics.RunningWork, 0, len(pieces))
+		for _, p := range pieces {
+			work = append(work, diagnostics.RunningWork{Account: p.Account, Kind: string(p.Kind), Area: string(p.Area),
+				Waiting: string(p.Waiting), Folder: int64(p.Folder), Done: p.Done, Total: p.Total,
+				PerMinute: p.PerMinute, For: p.For})
+		}
+		return work
+	}
 }

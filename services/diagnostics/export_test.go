@@ -186,3 +186,42 @@ func TestTheExportCapsTheJournal(t *testing.T) {
 		t.Errorf("the summary:\n%s", text)
 	}
 }
+
+// TestTheExportShowsTheWorkRunning: a report sent while something is stuck shows which piece, how
+// far it got, how long it has run and what it waits on (#248).
+func TestTheExportShowsTheWorkRunning(t *testing.T) {
+	st := openStore(t)
+	a := anna(t, st)
+	j := New(Config{Store: st, Running: func() []RunningWork {
+		return []RunningWork{{Account: a.ID, Kind: "fetch_ahead", Folder: 7, Done: 0, Total: 100, Waiting: "connection",
+			For: 20 * time.Minute}}
+	}})
+	text := export(t, j)
+	at := strings.Index(text, "\nRunning:\n")
+	if at < 0 {
+		t.Fatalf("no running work in the export:\n%s", text)
+	}
+	line, _, _ := strings.Cut(text[at+len("\nRunning:\n"):], "\n")
+	for _, want := range []string{"account 1", "fetch_ahead", "folder 7", "0 of 100", "1200 s", "connection"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("%q is not in the running piece's line %q", want, line)
+		}
+	}
+}
+
+// TestNoRunningWorkListsNoPiece: without running work the section names no account.
+func TestNoRunningWorkListsNoPiece(t *testing.T) {
+	st := openStore(t)
+	anna(t, st)
+	for _, running := range []func() []RunningWork{nil, func() []RunningWork { return nil }} {
+		text := export(t, New(Config{Store: st, Running: running}))
+		at := strings.Index(text, "\nRunning:\n")
+		if at < 0 {
+			t.Fatalf("no running section:\n%s", text)
+		}
+		section, _, _ := strings.Cut(text[at+len("\nRunning:\n"):], "\n\n")
+		if strings.Contains(section, "account") {
+			t.Errorf("running work listed with none running: %q", section)
+		}
+	}
+}

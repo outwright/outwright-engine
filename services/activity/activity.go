@@ -261,6 +261,44 @@ func (b *Board) tellNow(a model.AccountID) {
 	}
 }
 
+// Running is one piece of work not ended, for the diagnostics report: how far it got, what it waits
+// on and how long it has run.
+type Running struct {
+	Account   model.AccountID
+	Kind      Kind
+	Folder    model.FolderID
+	Area      Area
+	Done      int
+	Total     int
+	PerMinute int
+	Waiting   Wait
+	For       time.Duration
+}
+
+// Running is every account's work not ended, as the diagnostics report shows it; an idle watch is
+// left out, as a client is told.
+func (b *Board) Running() []Running {
+	t := b.now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ids := make([]model.AccountID, 0, len(b.accounts))
+	for id := range b.accounts {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	var running []Running
+	for _, id := range ids {
+		for _, p := range b.accounts[id].pieces {
+			if p.kind == KindWatch && p.waiting == "" {
+				continue
+			}
+			running = append(running, Running{Account: id, Kind: p.kind, Folder: p.folder, Area: p.area, Done: p.done,
+				Total: p.total, PerMinute: p.rate(t), Waiting: p.waiting, For: t.Sub(p.started)})
+		}
+	}
+	return running
+}
+
 // Work is the account's work now, as a client is told it; empty (never nil) at rest.
 func (b *Board) Work(a model.AccountID) []Work {
 	t := b.now()

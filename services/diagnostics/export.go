@@ -67,6 +67,15 @@ func (j *Journal) Export(ctx context.Context) ([]byte, error) {
 	}
 	lines = append(lines, "", "Work:")
 	lines = append(lines, workLines(work, numbers)...)
+	lines = append(lines, "", "Running:")
+	var running []RunningWork
+	if j.cfg.Running != nil {
+		running = j.cfg.Running()
+	}
+	if len(running) == 0 {
+		lines = append(lines, "none")
+	}
+	lines = append(lines, runningLines(running, numbers)...)
 	lines = append(lines, "", "Journal:")
 	for _, e := range entries[max(0, len(entries)-journalLines):] {
 		lines = append(lines, entryLine(e, numbers))

@@ -220,3 +220,27 @@ func addClamped[N int | int64](a, b N) N {
 	}
 	return a
 }
+
+// runningLines is the export's work not ended: a line per piece, the account by its number (by its
+// fingerprint when it is no longer here), its folder by its id or its area, how far it got, its
+// rate, how long it has run and what it waits on.
+func runningLines(work []RunningWork, numbers map[model.AccountID]int) []string {
+	lines := make([]string, 0, len(work))
+	for _, w := range work {
+		who := fingerprint(w.Account)
+		if n, ok := numbers[w.Account]; ok {
+			who = "account " + itoa(n)
+		}
+		where := "folder " + i64(w.Folder)
+		if w.Area != "" {
+			where = w.Area
+		}
+		line := who + " " + w.Kind + " " + where + ": " + itoa(w.Done) + " of " + itoa(w.Total) + ", " +
+			itoa(w.PerMinute) + " per minute, " + i64(int64(w.For/time.Second)) + " s"
+		if w.Waiting != "" {
+			line += ", waiting " + w.Waiting
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}

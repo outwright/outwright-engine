@@ -266,7 +266,7 @@ func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool)
 	server, err := transport.New(transport.Config{
 		Home: home, Version: o.version(), Plan: o.Plan,
 		Registry: registry(home, o.Plan, o.version(), accts, coordinator, beside, extra, o.Platform.LocaleService(),
-			Setups(accts, coordinator, o.Platform.Neighbours, o.Platform.DeviceName(), parts...), pushes, allowed, set, attention, journal),
+			Setups(accts, coordinator, o.Platform.Neighbours, o.Platform.DeviceName(), parts...), pushes, allowed, set, attention, journal, runningWork(board)),
 		Settings: set, Grants: set.Grants(),
 		Platform: o.Platform, Rules: db, Lock: lock, Log: log, Active: db.NoteOwner,
 	})

@@ -249,3 +249,37 @@ func TestAPieceInAnAreaIsToldAndLoggedWithIt(t *testing.T) {
 		t.Fatalf("logged %+v", got.ends)
 	}
 }
+
+// TestRunningListsUnendedPiecesWithTheirAge: the diagnostics report's running work is every piece
+// not ended, with how far it got, what it waits on, and how long it has run.
+func TestRunningListsUnendedPiecesWithTheirAge(t *testing.T) {
+	b, c, _ := newBoard()
+	fetch := b.Start(acct, KindFetchAhead, 7)
+	done := b.Start(acct, KindSync, 7)
+	fetch.Progress(0, 100)
+	fetch.Wait(WaitConnection)
+	done.End("", 0, 0)
+	c.add(90 * time.Second)
+	got := b.Running()
+	if len(got) != 1 {
+		t.Fatalf("running: %+v", got)
+	}
+	r := got[0]
+	if r.Account != acct || r.Kind != KindFetchAhead || r.Folder != 7 || r.Done != 0 || r.Total != 100 ||
+		r.Waiting != WaitConnection || r.For != 90*time.Second {
+		t.Fatalf("running piece: %+v", r)
+	}
+}
+
+// TestAnIdleWatchIsNotRunningWork: an idle watch is the account at rest, not work; a waiting one is.
+func TestAnIdleWatchIsNotRunningWork(t *testing.T) {
+	b, _, _ := newBoard()
+	w := b.Start(acct, KindWatch, 0)
+	if got := b.Running(); len(got) != 0 {
+		t.Fatalf("an idle watch is running work: %+v", got)
+	}
+	w.Wait(WaitNetwork)
+	if got := b.Running(); len(got) != 1 || got[0].Kind != KindWatch {
+		t.Fatalf("a waiting watch is not running work: %+v", got)
+	}
+}
