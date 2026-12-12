@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/outwright/outwright-engine/protocol"
 )
@@ -78,7 +79,10 @@ func TestAnEventIsShownAsAPersonReadsIt(t *testing.T) {
 				t.Errorf("%s: %q shown:\n%s", command, code, out)
 			}
 		}
-		if start, end := strings.Index(out, "17:00"), strings.Index(out, "19:55"); start < 0 || end < start {
+		// The CLI shows times in the machine's zone, so the expected ones are read in it too.
+		from := time.Date(2026, 12, 1, 16, 0, 0, 0, time.UTC).In(time.Local).Format("15:04")
+		to := time.Date(2026, 12, 1, 18, 55, 0, 0, time.UTC).In(time.Local).Format("15:04")
+		if start, end := strings.Index(out, from), strings.Index(out, to); start < 0 || end < start {
 			t.Errorf("%s: the start is not before the end:\n%s", command, out)
 		}
 	}

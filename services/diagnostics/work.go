@@ -17,7 +17,7 @@ const (
 	// workKey is the store's setting the work sums are kept under.
 	workKey = "diagnostics.work"
 	// maxWorkSums is the most sums kept: the newest days'. A week of seven accounts' eight kinds is
-	// about 400, and the report has to stay under what support takes (256 KB) beside its journal.
+	// about 400, which keeps the report short to read beside its journal.
 	maxWorkSums = 500
 	// workDelay is how long after a piece of work ends the sums are written, so a run of work is
 	// one write, outside the work's own path.

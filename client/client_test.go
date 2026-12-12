@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -79,6 +80,10 @@ func gone(pid int) bool {
 
 func buildDaemon(t *testing.T, version string) string {
 	t.Helper()
+	// The open daemon runs on the Mac only so far; elsewhere it refuses to start (cmd/outwrightd).
+	if runtime.GOOS != "darwin" {
+		t.Skip("outwrightd runs on macOS only")
+	}
 	if p, ok := built[version]; ok {
 		return p
 	}
