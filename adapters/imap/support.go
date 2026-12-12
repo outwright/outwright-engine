@@ -17,13 +17,18 @@ func failure(done *completion) error {
 	if done.status == statusBad {
 		return &Error{Kind: KindBad, Text: done.text}
 	}
-	if done.hasCode {
-		if ws := words(done.code); len(ws) > 0 && (upper(ws[0]) == "UNAVAILABLE" || upper(ws[0]) == "SERVERBUG") {
-			return &Error{Kind: KindUnavailable, Text: done.text, Code: upper(ws[0])}
-		}
+	code := ""
+	if ws := words(done.code); done.hasCode && len(ws) > 0 && len(ws[0]) <= maxCode {
+		code = upper(ws[0])
 	}
-	return &Error{Kind: KindNo, Text: done.text}
+	if code == "UNAVAILABLE" || code == "SERVERBUG" {
+		return &Error{Kind: KindUnavailable, Text: done.text, Code: code}
+	}
+	return &Error{Kind: KindNo, Text: done.text, Code: code}
 }
+
+// maxCode is the longest response code a NO keeps.
+const maxCode = 64
 
 // check fails for NO and BAD; a NO that says the folder is missing is KindFolderMissing.
 func check(done *completion, folder string) error {

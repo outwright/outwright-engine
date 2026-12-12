@@ -627,15 +627,15 @@ func (s *Store) Fail(ctx context.Context, id int64, code string) (int, error) {
 	return attempts, err
 }
 
-// NoteFolderTry is Fail for a folder change, its try counted at most once a minute (and when the
-// clock went back): however often the queue runs, a change the server keeps putting off is given
-// up after its tries' time. It answers the attempts.
-func (s *Store) NoteFolderTry(ctx context.Context, id int64, now time.Time, code string) (int, error) {
+// NoteSpacedTry is Fail with the try counted at most once per gap (and when the clock went back):
+// however often the queue runs, a change the server keeps refusing is given up only after its
+// tries' time. It answers the attempts.
+func (s *Store) NoteSpacedTry(ctx context.Context, id int64, now time.Time, gap time.Duration, code string) (int, error) {
 	var attempts int
-	err := s.write(ctx, "note folder try", func(tx execer) error {
-		at := now.Unix()
+	err := s.write(ctx, "note spaced try", func(tx execer) error {
+		at, apart := now.Unix(), int64(gap/time.Second)
 		if _, err := tx.ExecContext(ctx, `UPDATE pending_action SET attempts = attempts + 1, tried_at = ?, code = ?
-			WHERE id = ? AND (tried_at IS NULL OR ? - tried_at >= 60 OR ? < tried_at)`, at, code, id, at, at); err != nil {
+			WHERE id = ? AND (tried_at IS NULL OR ? - tried_at >= ? OR ? < tried_at)`, at, code, id, at, apart, at); err != nil {
 			return err
 		}
 		err := tx.QueryRowContext(ctx, `SELECT attempts FROM pending_action WHERE id = ?`, id).Scan(&attempts)

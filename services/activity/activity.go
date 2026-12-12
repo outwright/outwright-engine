@@ -277,7 +277,14 @@ type Running struct {
 
 // Running is every account's work not ended, as the diagnostics report shows it; an idle watch is
 // left out, as a client is told.
-func (b *Board) Running() []Running {
+func (b *Board) Running() []Running { return b.unended(false) }
+
+// Unended is every account's work not ended, an idle watch included: what a pause of sync still
+// waits for.
+func (b *Board) Unended() []Running { return b.unended(true) }
+
+// unended is every account's work not ended, by account; an idle watch only with idle.
+func (b *Board) unended(idle bool) []Running {
 	t := b.now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -289,7 +296,7 @@ func (b *Board) Running() []Running {
 	var running []Running
 	for _, id := range ids {
 		for _, p := range b.accounts[id].pieces {
-			if p.kind == KindWatch && p.waiting == "" {
+			if !idle && p.kind == KindWatch && p.waiting == "" {
 				continue
 			}
 			running = append(running, Running{Account: id, Kind: p.kind, Folder: p.folder, Area: p.area, Done: p.done,

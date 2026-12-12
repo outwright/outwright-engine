@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/outwright/outwright-engine/platform/fake"
 	"github.com/outwright/outwright-engine/protocol"
 	"github.com/outwright/outwright-engine/services/accounts"
+	"github.com/outwright/outwright-engine/services/activity"
 	"github.com/outwright/outwright-engine/services/davsync"
 	"github.com/outwright/outwright-engine/services/diagnostics"
 	"github.com/outwright/outwright-engine/services/mail"
@@ -120,6 +122,9 @@ func start(ctx context.Context, o Options, home string, syncing bool) (*Engine, 
 		e.Close()
 		return nil, err
 	}
+	// The engine's opening is in the log: a one-shot one (the phone woken in the background) shows
+	// as such, so a kill after it shows an opening with no closing.
+	e.log.Info("open", "syncing", syncing)
 	return e, nil
 }
 
@@ -181,6 +186,7 @@ func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool)
 		moveHomeSecrets(ctx, db, shared, secrets, e.stores, fresh, log)
 	}
 	accts := newAccounts(o, db, secrets)
+	accts.Log = log
 	e.behind = &model.Behind{}
 	accts.Behind = e.behind
 	// An account kept before accounts had a mail type gets its provider's once, before any sync
@@ -246,6 +252,12 @@ func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool)
 	}
 	pushes := newPush(o, pieces, secrets, journal, log)
 	e.pushes = pushes
+	if pushes != nil && !syncing {
+		// Mail a background refresh brought that came without a push has push check itself. Not on
+		// an engine whose sync runs: the notification extension cannot claim the pushes' mail
+		// beside it, so that mail is no sign of a missed push.
+		events.mailAdded = pushes.MailAdded
+	}
 	var extra func(*commands.Registry)
 	if o.Extra != nil {
 		extra = func(r *commands.Registry) { o.Extra(r, pieces) }
@@ -431,8 +443,9 @@ var ErrStillBusy = errors.New("compose: suspended with work still running past i
 // Suspend readies the engine to be suspended (iOS gives an app a moment before it does), and is
 // done by ctx's deadline, when iOS ends the app's background task (an app suspended with a lock on
 // its store is killed, 0xdead10cc): no command runs from now on (each waits for Resume), what runs
-// (reads and jobs) gets until a reserve before the deadline and is cancelled then (a job waiting on
-// the owner stays), sync and the queue stop and close their connections, and every file lock goes:
+// (reads and jobs) gets until a reserve before the deadline, and backgroundWork at most, and is
+// cancelled then (a job waiting on the owner stays), sync and the queue stop and close their
+// connections, and every file lock goes:
 // the stores' connections closed and the home's lock let go. What was cancelled and the files'
 // closing share the reserve, each wait ending at the deadline. It returns once that is done;
 // ErrStillBusy says something outlived its cancel, and the log names what. A ctx without a
@@ -445,8 +458,16 @@ func (e *Engine) Suspend(ctx context.Context) error {
 		return nil
 	}
 	begun := time.Now()
+	// Logged before any waiting: an app iOS kills while it suspends writes nothing after, so the log
+	// shows a suspension that never ended, and the time it had.
+	if deadline, ok := ctx.Deadline(); ok {
+		e.log.Info("suspend", "stage", "begin", "given_ms", deadline.Sub(begun).Milliseconds())
+	} else {
+		e.log.Info("suspend", "stage", "begin", "given", "none")
+	}
 	work, final, done := suspendTimes(ctx, begun)
 	defer done()
+	stages := newStageClock(begun)
 	e.server.Hold()
 	// Upkeep first: it stops between two groups, before the store closes under it.
 	e.haltUpkeep()
@@ -457,33 +478,86 @@ func (e *Engine) Suspend(ctx context.Context) error {
 			busy = append(busy, "commands")
 		}
 	}
+	commandsMs := stages.lap()
 	// Sync paused after the commands, so none of them connects a syncer again.
-	if err := e.coordinator.Pause(work); err != nil && e.coordinator.WaitDrained(final) != nil {
-		busy = append(busy, "sync")
+	var syncRunning []syncWork
+	if err := e.coordinator.Pause(work); err != nil {
+		// What of sync still runs at the work's deadline, for the log.
+		syncRunning = syncStillRunning(e.coordinator.Board().Unended())
+		if e.coordinator.WaitDrained(final) != nil {
+			busy = append(busy, "sync")
+		}
 	}
+	syncMs := stages.lap()
 	// The reminders after sync, which may ask for them as it stops: what was asked is handed over
 	// within the work's time, then the plans pause.
 	_ = e.beside.SettleReminders(work)
 	if err := e.beside.PauseReminders(work); err != nil && e.beside.SettleReminders(final) != nil {
 		busy = append(busy, "reminders")
 	}
+	remindersMs := stages.lap()
 	// The work behind the answers last: sync's notes (a look at what needs attention) start it.
 	if !e.haltBehindBy(work, final) {
 		busy = append(busy, "behind")
 	}
+	behindMs := stages.lap()
 	e.suspended = true
 	closed := e.closeFiles(final)
 	if closed != nil {
 		busy = append(busy, "stores")
 	}
-	took := time.Since(begun).Milliseconds()
+	storesMs := stages.lap()
+	fields := []any{"ms", time.Since(begun).Milliseconds(), "commands_ms", commandsMs, "sync_ms", syncMs,
+		"reminders_ms", remindersMs, "behind_ms", behindMs, "stores_ms", storesMs}
+	if syncRunning != nil {
+		fields = append(fields, "sync_running", syncRunning)
+	}
 	if len(busy) == 0 {
-		e.log.Info("suspend", "ms", took)
+		e.log.Info("suspend", fields...)
 		return nil
 	}
-	e.log.Warn("suspend", "ms", took, "busy", strings.Join(busy, ","))
+	e.log.Warn("suspend", append(fields, "busy", strings.Join(busy, ","))...)
 	return errors.Join(ErrStillBusy, closed)
 }
+
+// stageClock times a suspension's stages one after another.
+type stageClock struct{ last time.Time }
+
+func newStageClock(begun time.Time) *stageClock { return &stageClock{last: begun} }
+
+// lap is the milliseconds since the last lap (or the beginning), and starts the next.
+func (c *stageClock) lap() int64 {
+	now := time.Now()
+	ms := now.Sub(c.last).Milliseconds()
+	c.last = now
+	return ms
+}
+
+// syncWork is a piece of sync's work as the suspension's log names it: the account by its id and
+// the kind of work.
+type syncWork struct {
+	Account string `json:"account"`
+	Kind    string `json:"kind"`
+}
+
+// syncStillRunning is the board's unended work as the log names it, each account's kind once;
+// never nil, so an empty board still shows in the log as nothing on it.
+func syncStillRunning(running []activity.Running) []syncWork {
+	named := []syncWork{}
+	for _, r := range running {
+		w := syncWork{Account: string(r.Account), Kind: string(r.Kind)}
+		if !slices.Contains(named, w) {
+			named = append(named, w)
+		}
+	}
+	return named
+}
+
+// backgroundWork is the most a suspension lets what runs go on before it is cancelled and the files
+// are let go: iOS may end the background task long before the time it gave, and an app suspended
+// holding its store is killed (0xdead10cc). What is cut short stays queued for the next launch or
+// background refresh.
+const backgroundWork = 3 * time.Second
 
 // suspendTime is a suspension's time when its ctx gives no deadline.
 const suspendTime = 25 * time.Second
@@ -494,16 +568,21 @@ const suspendTime = 25 * time.Second
 const closeFloor = time.Second
 
 // suspendTimes splits a suspension's time, from begun to ctx's deadline (suspendTime without one):
-// work ends a reserve before the deadline (cancelGrace, at most half the time), and final at the
-// deadline, for what was cancelled to end and the files to close in; final is at least closeFloor
-// after begun, so a suspension with no time left still lets what ends at its cancel end.
+// work ends a reserve before the deadline (cancelGrace, at most half the time) and at most
+// backgroundWork after begun, and final at the deadline, for what was cancelled to end and the
+// files to close in; final is at least closeFloor after begun, so a suspension with no time left
+// still lets what ends at its cancel end.
 func suspendTimes(ctx context.Context, begun time.Time) (work, final context.Context, done func()) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		deadline = begun.Add(suspendTime)
 	}
 	reserve := min(cancelGrace, max(deadline.Sub(begun), 0)/2)
-	work, cancelWork := context.WithDeadline(ctx, deadline.Add(-reserve))
+	workEnds := deadline.Add(-reserve)
+	if capped := begun.Add(backgroundWork); capped.Before(workEnds) {
+		workEnds = capped
+	}
+	work, cancelWork := context.WithDeadline(ctx, workEnds)
 	final, cancelFinal := context.WithDeadline(context.WithoutCancel(ctx), later(deadline, begun.Add(closeFloor)))
 	return work, final, func() {
 		cancelWork()
@@ -559,6 +638,19 @@ func (e *Engine) Resume(ctx context.Context) error {
 	if !e.suspended {
 		return nil
 	}
+	begun := time.Now()
+	err := e.resume(ctx)
+	if err != nil {
+		// The error's text is left out: it may carry what a server said.
+		e.log.Warn("resume", "ms", time.Since(begun).Milliseconds(), "failed", true)
+		return err
+	}
+	e.log.Info("resume", "ms", time.Since(begun).Milliseconds())
+	return nil
+}
+
+// resume is Resume's work on a suspended engine; held by e.mu.
+func (e *Engine) resume(ctx context.Context) error {
 	if err := e.openFiles(); err != nil {
 		return err
 	}
@@ -586,12 +678,16 @@ func (e *Engine) RefreshOnce(ctx context.Context, deadline time.Time) (mail.Refr
 	if !e.suspended {
 		return mail.Refresh{}, mail.ErrRunning
 	}
+	begun := e.logRefreshBegun(deadline, "")
 	if err := e.openFiles(); err != nil {
+		e.logRefreshEnded(begun, "", err)
 		return mail.Refresh{}, err
 	}
 	e.beside.ResumeReminders()
 	r, err := e.coordinator.RefreshOnce(ctx, deadline)
-	return r, errors.Join(err, e.remindersPlanned(ctx, deadline), e.closeFiles(context.Background()))
+	err = errors.Join(err, e.remindersPlanned(ctx, deadline), e.closeFiles(context.Background()))
+	e.logRefreshEnded(begun, "", err)
+	return r, err
 }
 
 // RefreshAccount brings one account in step until deadline (mail.Coordinator.RefreshAccount): on
@@ -601,21 +697,55 @@ func (e *Engine) RefreshAccount(ctx context.Context, account model.AccountID, de
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if !e.suspended {
+		// Begun before the refresh, so a kill during it leaves a begin with no end in the log.
+		begun := e.logRefreshBegun(deadline, account)
 		r, err := e.coordinator.RefreshAccount(ctx, account, deadline)
 		if errors.Is(err, mail.ErrRunning) {
+			e.logRefreshEnded(begun, account, err)
 			return r, err
 		}
 		// What the refresh moved is handed over before the caller goes on (a one-shot engine
 		// closes), until the deadline.
 		e.settleUntil(ctx, deadline)
+		e.logRefreshEnded(begun, account, err)
 		return r, err
 	}
+	begun := e.logRefreshBegun(deadline, account)
 	if err := e.openFiles(); err != nil {
+		e.logRefreshEnded(begun, account, err)
 		return mail.AccountRefresh{}, err
 	}
 	e.beside.ResumeReminders()
 	r, err := e.coordinator.RefreshAccount(ctx, account, deadline)
-	return r, errors.Join(err, e.remindersPlanned(ctx, deadline), e.closeFiles(context.Background()))
+	err = errors.Join(err, e.remindersPlanned(ctx, deadline), e.closeFiles(context.Background()))
+	e.logRefreshEnded(begun, account, err)
+	return r, err
+}
+
+// logRefreshBegun logs a background refresh as it begins, with the time to its deadline, and
+// answers when: an app iOS kills during it writes nothing after. An account's refresh names it.
+func (e *Engine) logRefreshBegun(deadline time.Time, account model.AccountID) time.Time {
+	begun := time.Now()
+	fields := []any{"stage", "begin", "given_ms", deadline.Sub(begun).Milliseconds()}
+	if account != "" {
+		fields = append(fields, "account", string(account))
+	}
+	e.log.Info("refresh", fields...)
+	return begun
+}
+
+// logRefreshEnded logs a background refresh begun at begun as it ends, and whether it failed.
+func (e *Engine) logRefreshEnded(begun time.Time, account model.AccountID, err error) {
+	fields := []any{"ms", time.Since(begun).Milliseconds()}
+	if account != "" {
+		fields = append(fields, "account", string(account))
+	}
+	if err != nil {
+		// The error's text is left out: it may carry what a server said.
+		e.log.Warn("refresh", append(fields, "failed", true)...)
+		return
+	}
+	e.log.Info("refresh", fields...)
 }
 
 // settleUntil lets the reminders asked for be handed over, until ctx ends or deadline passes.

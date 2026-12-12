@@ -328,6 +328,9 @@ type Attester struct {
 	key     string
 	forgot  int
 	counter int
+	// AssertErr, while set, is what every assertion fails with.
+	AssertErr error
+	asserted  int
 }
 
 // KeyID is the attester's key, made on first use.
@@ -348,7 +351,28 @@ func (a *Attester) Attest(_ context.Context, _, challenge string) ([]byte, error
 
 // Assert answers the challenge as the assertion.
 func (a *Attester) Assert(_ context.Context, _, challenge string) ([]byte, error) {
+	a.mu.Lock()
+	err := a.AssertErr
+	a.asserted++
+	a.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	return []byte("assert:" + challenge), nil
+}
+
+// Asserted is how many assertions were asked for, failed ones included.
+func (a *Attester) Asserted() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.asserted
+}
+
+// FailAsserts has every assertion fail with err from now on; nil makes them work again.
+func (a *Attester) FailAsserts(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.AssertErr = err
 }
 
 // ForgetKey drops the key; the next KeyID makes a new one.

@@ -411,4 +411,6 @@ var (
 	stopsTheRound   = syncerr.StopsTheRound[syncOf]
 	isServerTrouble = syncerr.IsServerTrouble[syncOf]
 	isGraphTrouble  = syncerr.IsGraphTrouble[syncOf]
+	isPassing       = syncerr.IsPassing[syncOf]
+	tryGap          = syncerr.TryGap[syncOf]
 )

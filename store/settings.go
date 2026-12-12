@@ -45,6 +45,9 @@ const (
 	// SettingJMAPOffered is whether the account's server offers JMAP, as it last answered (a session
 	// and an Email/get, else a refusal); none until it has.
 	SettingJMAPOffered = "jmap_offered"
+	// SettingPushIncluded is whether push is included for the owner (the app's offering, Plus), as
+	// the app last told it: push renewal sets push up again only where it is; off until told.
+	SettingPushIncluded = "push_included"
 	// SettingHomeSecrets is whether a home other than the owner's keeps its secrets under its own
 	// service: moved there once from the service every home shared, or there from its start.
 	SettingHomeSecrets = "home_secrets"
@@ -233,6 +236,17 @@ func (s *Store) DefaultSignature(ctx context.Context) (string, error) {
 // SetDefaultSignature keeps the daemon's own default signature.
 func (s *Store) SetDefaultSignature(ctx context.Context, text string) error {
 	return s.SetSetting(ctx, SettingDefaultSignature, jsonOf(text))
+}
+
+// PushIncluded is whether push is included for the owner, as the app last told it; false until told.
+func (s *Store) PushIncluded(ctx context.Context) (bool, error) {
+	v, ok, err := s.Setting(ctx, SettingPushIncluded)
+	return boolSetting(v, ok, err, false)
+}
+
+// SetPushIncluded keeps whether push is included for the owner.
+func (s *Store) SetPushIncluded(ctx context.Context, included bool) error {
+	return s.SetSetting(ctx, SettingPushIncluded, jsonOf(included))
 }
 
 // Notifies is the account's Notifications switch, off until switched on.

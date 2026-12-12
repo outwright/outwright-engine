@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/outwright/outwright-engine/model"
 )
@@ -313,11 +314,11 @@ func TestAFailedContactChangeStartsTheCountAgain(t *testing.T) {
 	f.must(err)
 	rev := f.firstPending().Revision
 	for range 3 {
-		_, err := f.s.ContactChangeAttempted(ctx, id, rev)
+		_, err := f.s.ContactChangeAttempted(ctx, id, rev, time.Unix(0, 0), 10*time.Minute)
 		f.must(err)
 	}
 	f.must(f.s.ContactChangeFailed(ctx, id, rev))
-	if n, _ := f.s.ContactChangeAttempted(ctx, id, rev); n != 1 {
+	if n, _ := f.s.ContactChangeAttempted(ctx, id, rev, time.Unix(0, 0), 10*time.Minute); n != 1 {
 		t.Fatalf("attempts %d", n)
 	}
 }

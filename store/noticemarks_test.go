@@ -96,3 +96,51 @@ func TestMarksAreKeptApart(t *testing.T) {
 		t.Fatalf("pushes %v", got)
 	}
 }
+
+// Mail the pushes missed is unread Inbox mail above the pushes' mark, dated after the mark (less
+// the slack) and before the time asked about: newer mail may still have its push on the way, and
+// read mail, mail below the mark and old mail brought in late are no sign of a missed push.
+func TestMissedByPushAnswersOnlyMailAboveTheMarkAndOlderThanBefore(t *testing.T) {
+	f := newFixture(t)
+	missed := func(before time.Time) bool {
+		f.t.Helper()
+		got, err := f.s.MissedByPush(ctx, f.account.ID, time.Time{}, before)
+		f.must(err)
+		return got
+	}
+	f.upsert(f.inbox.ID, msg{uid: 10})
+	if missed(minutes(60)) {
+		t.Fatal("missed without a mark")
+	}
+	f.must(f.s.MarkNewest(ctx, f.account.ID, MarkPushes, markTime))
+	f.upsert(f.inbox.ID, msg{uid: 11, read: true, minutes: 2}, msg{uid: 12, minutes: -120})
+	if missed(minutes(60)) {
+		t.Fatal("read mail, or old mail brought in late, taken as missed")
+	}
+	f.upsert(f.inbox.ID, msg{uid: 13, minutes: 10})
+	if missed(minutes(10)) {
+		t.Fatal("mail not older than before taken as missed")
+	}
+	if !missed(minutes(11)) {
+		t.Fatal("unread mail above the mark not missed")
+	}
+	if _, err := f.s.ClaimNewInbox(ctx, f.account.ID, MarkPushes, markTime); err != nil {
+		t.Fatal(err)
+	}
+	if missed(minutes(60)) {
+		t.Fatal("mail a push claimed taken as missed")
+	}
+}
+
+// Mail dated before since (the last check) is no sign of a missed push any more: it was looked at.
+func TestMissedByPushLeavesMailBeforeSince(t *testing.T) {
+	f := newFixture(t)
+	f.must(f.s.MarkNewest(ctx, f.account.ID, MarkPushes, markTime))
+	f.upsert(f.inbox.ID, msg{uid: 11, minutes: 5})
+	if got, err := f.s.MissedByPush(ctx, f.account.ID, minutes(6), minutes(60)); err != nil || got {
+		t.Fatalf("mail before since taken as missed: %v %v", got, err)
+	}
+	if got, _ := f.s.MissedByPush(ctx, f.account.ID, minutes(4), minutes(60)); !got {
+		t.Fatal("mail after since not missed")
+	}
+}

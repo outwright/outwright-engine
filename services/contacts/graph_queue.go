@@ -35,10 +35,10 @@ func (s *GraphSyncer) runQueue(ctx context.Context, client *graph.Client) error 
 		if err == nil {
 			continue
 		}
-		if !isGraphTrouble(err) {
+		if !isGraphTrouble(err) || isPassing(err) {
 			return err
 		}
-		attempts, aerr := s.cfg.Store.ContactChangeAttempted(ctx, change.Contact, change.Revision)
+		attempts, aerr := s.cfg.Store.ContactChangeAttempted(ctx, change.Contact, change.Revision, s.cfg.Now(), tryGap(err))
 		if aerr != nil {
 			return storeErr(aerr)
 		}
@@ -263,10 +263,10 @@ func (s *GraphSyncer) sendPhotos(ctx context.Context, client *graph.Client) erro
 		}
 		if err := client.SetPhoto(ctx, id, w.Photo); err != nil {
 			err = graphErr(err)
-			if !isGraphTrouble(err) {
+			if !isGraphTrouble(err) || isPassing(err) {
 				return err
 			}
-			attempts, aerr := s.cfg.Store.ContactChangeAttempted(ctx, w.Contact, w.Revision)
+			attempts, aerr := s.cfg.Store.ContactChangeAttempted(ctx, w.Contact, w.Revision, s.cfg.Now(), tryGap(err))
 			if aerr != nil {
 				return storeErr(aerr)
 			}

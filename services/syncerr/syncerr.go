@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"time"
 
 	"github.com/outwright/outwright-engine/adapters/dav"
 	"github.com/outwright/outwright-engine/adapters/graph"
@@ -285,6 +286,55 @@ func IsGraphTrouble[O Of](err error) bool {
 	case graph.KindNotFound, graph.KindForbidden, graph.KindConflict, graph.KindPreconditionFailed, graph.KindStatus,
 		graph.KindMalformed:
 		return true
+	}
+	return false
+}
+
+// IsPassing is the server's trouble of the moment: a throttle (429), maintenance (503) or a timeout
+// (408) from a DAV server, Graph's throttle (429, 503) or timeout. It never counts against a change,
+// which waits and is tried again, as one the connection failed is. Any other 5xx is the server's own
+// failure, which may be lasting (a body it cannot parse), so it counts, spaced by TryGap.
+func IsPassing[O Of](err error) bool {
+	if DAVKind[O](err) == dav.KindStatus {
+		var de *dav.Error
+		return errors.As(err, &de) && passingStatus(de.Status)
+	}
+	var ge *graph.Error
+	if _, ok := GraphKind[O](err); !ok || !errors.As(err, &ge) {
+		return false
+	}
+	return ge.Kind == graph.KindThrottled || (ge.Kind == graph.KindStatus && ge.Status == 408)
+}
+
+// passingStatus is an HTTP status that says to come back later: a timeout (408), a throttle (429)
+// or maintenance (503).
+func passingStatus(status int) bool {
+	return status == 408 || status == 429 || status == 503
+}
+
+// TryGap is how far apart a change's tries against err are counted: an hour for the server's own
+// failure (a 5xx IsPassing leaves, which a server may give a change for good), so a passing one
+// rarely fails the change while a lasting one fails it in the end and the queue goes on; ten
+// minutes for other trouble.
+func TryGap[O Of](err error) time.Duration {
+	if serverFailure[O](err) {
+		return time.Hour
+	}
+	return 10 * time.Minute
+}
+
+// serverFailure is a 5xx from a DAV server or Graph that IsPassing does not take.
+func serverFailure[O Of](err error) bool {
+	if IsPassing[O](err) {
+		return false
+	}
+	var de *dav.Error
+	if DAVKind[O](err) == dav.KindStatus && errors.As(err, &de) {
+		return de.Status >= 500
+	}
+	var ge *graph.Error
+	if k, ok := GraphKind[O](err); ok && k == graph.KindStatus && errors.As(err, &ge) {
+		return ge.Status >= 500
 	}
 	return false
 }

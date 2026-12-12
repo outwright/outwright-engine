@@ -24,6 +24,7 @@ import (
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/platform/fake"
 	"github.com/outwright/outwright-engine/services/accounts"
+	"github.com/outwright/outwright-engine/store"
 )
 
 // browserProvider is an OAuth provider for the tests whose accounts sign in in the browser, over
@@ -287,6 +288,21 @@ func TestSigningInAgainKeepsTheAccount(t *testing.T) {
 	}
 	if _, err := h.service.Credentials(context.Background(), again); err != nil {
 		t.Errorf("after signing in again: %v", err)
+	}
+}
+
+// Signing in again forgets what push renewal kept of the account's failures: a refusal while the
+// sign-in was gone (or without consent) no longer holds, and push is made again at once.
+func TestSigningInAgainForgetsPushRefusals(t *testing.T) {
+	h := newSignIn(t)
+	first := h.signIn(t, "jk@example.org")
+	ctx := context.Background()
+	if err := h.service.Store.SetPushRetry(ctx, store.PushRetry{Account: first.ID, Refused: "push_refused"}); err != nil {
+		t.Fatal(err)
+	}
+	h.signIn(t, "jk@example.org")
+	if r, ok, err := h.service.Store.PushRetry(ctx, first.ID); err != nil || ok {
+		t.Errorf("kept %+v, %v", r, err)
 	}
 }
 

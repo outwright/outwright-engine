@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/outwright/outwright-engine/adapters/dav"
 	"github.com/outwright/outwright-engine/adapters/vcard"
@@ -168,11 +169,12 @@ func TestAStuckChangeDoesNotStopIncomingSync(t *testing.T) {
 }
 
 func TestAChangeRefusedByTheServerTenTimesIsMarkedFailed(t *testing.T) {
-	h := withContacts(t, true, true)
-	_, s, bo := queuedEdit(h)
-	h.server.FailWrites(500, 1_000)
+	h, s, c := queuedEditOnAClock(t)
+	bo := h.contactNamed("Bo Berg")
+	h.server.FailWrites(423, 1_000)
 	for range 9 {
 		h.mustFail(s.Sync(h.ctx))
+		c.pass(10 * time.Minute)
 	}
 	if c, _ := h.contact(bo.ID); c.ChangeFailed || len(h.pending()) != 1 {
 		t.Fatalf("given up early: failed %v pending %d", c.ChangeFailed, len(h.pending()))

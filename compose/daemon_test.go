@@ -71,6 +71,23 @@ func TestMailEventsAreBroadcast(t *testing.T) {
 }
 
 // What changed in an account's folders reaches the clients as protocol.md's folders broadcast:
+// Mail brought into a folder is told to push, with its folder and how much came; a change that
+// brought none is not.
+func TestMailAddedIsToldToPush(t *testing.T) {
+	type told struct {
+		account model.AccountID
+		folder  model.FolderID
+		added   int
+	}
+	var got []told
+	e := mailEvents{mailAdded: func(a model.AccountID, f model.FolderID, n int) { got = append(got, told{a, f, n}) }}
+	e.Mail("a1", 7, []model.MessageID{91, 92}, nil, nil, nil, 4)
+	e.Mail("a1", 7, nil, []model.MessageID{12}, nil, nil, 4)
+	if !reflect.DeepEqual(got, []told{{"a1", 7, 2}}) {
+		t.Fatalf("told %+v", got)
+	}
+}
+
 // folder ids, never names.
 func TestFoldersAreBroadcast(t *testing.T) {
 	b := &caught{}

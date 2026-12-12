@@ -79,8 +79,9 @@ func (s *Service) renewedIsGone(ctx context.Context, r Registration, device *rel
 
 // reestablish replaces a subscription the relay or the mail server lost. What is left of it on
 // either goes first (it pushes nowhere), then push is switched on again. The old registration is
-// dropped once that worked or was refused for good; after a passing failure (or a cancel) it
-// stays, so the account shows on and the next run tries again (true).
+// dropped once that worked or was refused for good (isFinalRefusal, or a server that never proved
+// itself three times in a row); after any other failure (or a cancel) it stays, so the account
+// shows on, and a run after its wait (due) tries again (true).
 func (s *Service) reestablish(ctx context.Context, r Registration, token []byte) (deferred bool) {
 	return s.reestablishAs(ctx, r, r.Account, token)
 }
@@ -103,7 +104,12 @@ func (s *Service) reestablishAs(ctx context.Context, r Registration, a model.Acc
 	if haveDevice {
 		_ = s.cfg.Relay.Unsubscribe(ctx, r.Relay, device)
 	}
-	if err := s.enableHeld(ctx, a, token, m); err != nil && (ctx.Err() != nil || !IsRefusal(err)) {
+	switch err := s.enableHeld(ctx, a, token, m); {
+	case err == nil:
+		s.succeeded(ctx, a.ID)
+	case ctx.Err() != nil:
+		return true
+	case !s.failed(ctx, a.ID, err):
 		return true
 	}
 	clean, cancel := cleanupContext(ctx)
@@ -111,4 +117,64 @@ func (s *Service) reestablishAs(ctx context.Context, r Registration, a model.Acc
 	_ = s.removeRegistration(clean, r.Relay.ID)
 	s.markOffIfNone(clean, r.Account.ID)
 	return false
+}
+
+// restore sets push up for every account whose Notifications switch is on, where push is included
+// for the owner and offered for the account, that has no push (a registration or an issued
+// address) and whose wait after a failure is over: what the switch means when the owner turns it
+// on. Without this launch's token nothing is made, and an account that wants push asks for a later
+// run (deferred), as a passing failure does.
+func (s *Service) restore(ctx context.Context, token []byte) (deferred bool) {
+	if included, err := s.cfg.Store.PushIncluded(ctx); err != nil || !included {
+		return false
+	}
+	accounts, err := s.cfg.Store.Accounts(ctx)
+	if err != nil {
+		return true
+	}
+	for _, a := range accounts {
+		if ctx.Err() != nil {
+			return true
+		}
+		if !s.wantsPush(ctx, a) {
+			continue
+		}
+		if token == nil {
+			// Nothing can be made before this launch's token: asked again once it came.
+			deferred = true
+			continue
+		}
+		switch err := s.enableHeld(ctx, a, token, nil); {
+		case err == nil:
+			s.succeeded(ctx, a.ID)
+			// The owner switched notifications off while it was being made: it goes again.
+			if on, err := s.cfg.Store.Notifies(ctx, a.ID); err == nil && !on {
+				_ = s.disableHeld(ctx, a.ID)
+			}
+		case ctx.Err() != nil:
+			return true
+		case !s.failed(ctx, a.ID, err):
+			deferred = true
+		}
+	}
+	return deferred
+}
+
+// wantsPush is whether the account's switch is on and push is offered for it but not on, and
+// renewal may try it now.
+func (s *Service) wantsPush(ctx context.Context, a model.Account) bool {
+	if on, err := s.cfg.Store.Notifies(ctx, a.ID); err != nil || !on {
+		return false
+	}
+	if _, ok := s.registrationOf(ctx, a.ID); ok {
+		return false
+	}
+	if _, ok := s.issued(ctx, a.ID); ok {
+		return false
+	}
+	// Push through an address went with it: the owner hands out another, never push another way.
+	if s.AddressDropped(ctx, a.ID) {
+		return false
+	}
+	return s.offering(ctx, a) != nil && s.due(ctx, a.ID)
 }

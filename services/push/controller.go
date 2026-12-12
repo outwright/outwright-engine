@@ -111,14 +111,21 @@ type Service struct {
 	// waits.
 	background sync.WaitGroup
 	closing    bool
+	// stop ends the background work Close waits for (cancel is its end); checking is the accounts
+	// a check started by mail runs for (under mu).
+	stop     context.Context
+	cancel   context.CancelFunc
+	checking map[model.AccountID]bool
 }
 
 // Close has Received start no more renewals or refreshes and waits for those it started, each
-// ending by its push's budget: the engine closes the store after it.
+// ending by its push's budget, and ends a check mail started (MailAdded) at once: the engine
+// closes the store after it.
 func (s *Service) Close() {
 	s.mu.Lock()
 	s.closing = true
 	s.mu.Unlock()
+	s.cancel()
 	s.background.Wait()
 }
 
@@ -145,7 +152,9 @@ func New(cfg Config) *Service {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
-	return &Service{cfg: cfg, op: make(chan struct{}, 1), tried: map[model.AccountID]string{}}
+	stop, cancel := context.WithCancel(context.Background())
+	return &Service{cfg: cfg, op: make(chan struct{}, 1), tried: map[model.AccountID]string{}, stop: stop, cancel: cancel,
+		checking: map[model.AccountID]bool{}}
 }
 
 // acquire waits for the operation running to end; false when ctx ended first.
@@ -249,6 +258,15 @@ func (s *Service) SetDeviceToken(ctx context.Context, token []byte) {
 	}
 }
 
+// SetIncluded keeps whether push is included for the owner, as the app knows it (its offering):
+// renewal sets push up again for a switched-on account only where it is.
+func (s *Service) SetIncluded(ctx context.Context, included bool) error {
+	if s.cfg.Store.SetPushIncluded(ctx, included) != nil {
+		return ErrStorage
+	}
+	return nil
+}
+
 // Enable switches push on: with the account's issued address when there is one (taking over from
 // any other method once its check passes), else with the first method that offers push.
 func (s *Service) Enable(ctx context.Context, a model.Account) error {
@@ -256,6 +274,8 @@ func (s *Service) Enable(ctx context.Context, a model.Account) error {
 		return ctx.Err()
 	}
 	defer s.release()
+	// The owner's word: a refusal renewal kept no longer holds.
+	_ = s.cfg.Store.ForgetPushRetry(ctx, a.ID)
 	if issued, ok := s.issued(ctx, a.ID); ok {
 		return s.enableIssued(ctx, a, issued)
 	}
@@ -330,6 +350,8 @@ func (s *Service) Disable(ctx context.Context, account model.AccountID) error {
 // disableHeld is Disable with the operation held. An address issued and not yet checked goes too.
 func (s *Service) disableHeld(ctx context.Context, account model.AccountID) error {
 	s.removeIssuedHeld(ctx, account)
+	// The owner's word: what renewal kept of its failures and refusals is forgotten.
+	_ = s.cfg.Store.ForgetPushRetry(ctx, account)
 	r, ok := s.registrationOf(ctx, account)
 	if !ok {
 		return nil
@@ -393,6 +415,8 @@ func (s *Service) MailboxChanged(ctx context.Context, a model.Account) error {
 		return ctx.Err()
 	}
 	defer s.release()
+	// Other servers: what renewal kept of the old ones' failures and refusals no longer holds.
+	_ = s.cfg.Store.ForgetPushRetry(ctx, a.ID)
 	token := s.currentToken()
 	var failed error
 	for _, r := range s.registrationsOf(ctx, a.ID) {
@@ -415,10 +439,14 @@ type Renewed struct {
 	// APNs yet this launch, the relay or the mail server not answering), so the caller asks again
 	// soon rather than after its usual interval.
 	Deferred bool
+	// RetryAt is when the first account waiting after a passing failure may be tried again (zero
+	// for none): the caller renews again from then on.
+	RetryAt time.Time
 }
 
 // RenewAll checks that the relay still knows the device and each subscription, then moves every
-// server-side subscription's expiry to a Lifetime from now. The relay drops a device (and its
+// server-side subscription's expiry to a Lifetime from now, and sets push up for every account
+// whose Notifications switch is on and has none (restore). The relay drops a device (and its
 // subscriptions) when APNs refuses its token, a restored relay can lack either, and the mail
 // server can lose a subscription: one either no longer has is made again from scratch, with this
 // launch's token only. An account where that is refused is switched off, so its switch shows the
@@ -432,7 +460,7 @@ func (s *Service) RenewAll(ctx context.Context) Renewed {
 	defer s.release()
 	regs := s.registrations(ctx)
 	if len(regs) == 0 {
-		return Renewed{}
+		return Renewed{Deferred: s.restore(ctx, s.currentToken()), RetryAt: s.retryAt(ctx)}
 	}
 	s.cfg.Log.Info("push", "renewing", len(regs))
 	device, token := s.checkedDevice(ctx)
@@ -441,29 +469,45 @@ func (s *Service) RenewAll(ctx context.Context) Renewed {
 		if ctx.Err() != nil {
 			return Renewed{Deferred: true}
 		}
-		lost := false
-		if token != nil {
-			var unsure bool
-			lost, unsure = s.isLost(ctx, r, device)
-			deferred = deferred || unsure
-		}
-		if !lost {
-			gone, unsure := s.renewedIsGone(ctx, r, device)
-			deferred = deferred || unsure
-			if gone {
-				if _, addressed := s.method(r.Method).(AddressedMethod); addressed {
-					// The owner's sender posts to that address: a new one would reach nobody.
-					s.dropAddressed(ctx, r, device)
-					continue
-				}
-				lost = true
-			}
-		}
-		if lost && token != nil && s.reestablish(ctx, r, token) {
+		if s.checkOne(ctx, r, device, token) {
 			deferred = true
 		}
 	}
-	return Renewed{Deferred: deferred}
+	// The relay could not be asked (token nil while this launch has one): restore waits with the
+	// rest, already deferred.
+	if s.restore(ctx, token) {
+		deferred = true
+	}
+	return Renewed{Deferred: deferred, RetryAt: s.retryAt(ctx)}
+}
+
+// checkOne is RenewAll's check of one registration: the relay still has its subscription (with
+// this launch's token), the server side moved on, and push made again where either was lost and
+// the account's wait is over. deferred: something could not be asked, or failed for a passing
+// reason.
+func (s *Service) checkOne(ctx context.Context, r Registration, device *relay.Device, token []byte) (deferred bool) {
+	lost := false
+	if token != nil {
+		var unsure bool
+		lost, unsure = s.isLost(ctx, r, device)
+		deferred = deferred || unsure
+	}
+	if !lost {
+		gone, unsure := s.renewedIsGone(ctx, r, device)
+		deferred = deferred || unsure
+		if gone {
+			if _, addressed := s.method(r.Method).(AddressedMethod); addressed {
+				// The owner's sender posts to that address: a new one would reach nobody.
+				s.dropAddressed(ctx, r, device)
+				return deferred
+			}
+			lost = true
+		}
+	}
+	if lost && token != nil && s.due(ctx, r.Account.ID) && s.reestablish(ctx, r, token) {
+		deferred = true
+	}
+	return deferred
 }
 
 // RenewIfDue renews the subscription's server side when its last renewal is RenewEvery old or
@@ -508,7 +552,8 @@ func (s *Service) subscribed(ctx context.Context, token []byte) (relay.Subscript
 	if err == nil {
 		return sub, device, nil
 	}
-	if fresh || !(errors.Is(err, relay.ErrAttest) || isGoneAtRelay(err)) {
+	// A device the relay refuses is registered again; App Attest failing here is no word on it.
+	if fresh || errors.Is(err, errAttestHere) || !(errors.Is(err, relay.ErrAttest) || isGoneAtRelay(err)) {
 		return relay.Subscription{}, relay.Device{}, err
 	}
 	if err := s.forgetDevice(ctx); err != nil {
@@ -525,7 +570,7 @@ func (s *Service) subscribed(ctx context.Context, token []byte) (relay.Subscript
 func (s *Service) subscribe(ctx context.Context, device relay.Device) (relay.Subscription, error) {
 	keyID, err := s.cfg.Attest.KeyID(ctx)
 	if err != nil {
-		return relay.Subscription{}, relay.ErrAttest
+		return relay.Subscription{}, errAttestHere
 	}
 	var sub relay.Subscription
 	err = s.retrying(ctx, func() error {
@@ -535,7 +580,7 @@ func (s *Service) subscribe(ctx context.Context, device relay.Device) (relay.Sub
 		}
 		assertion, err := s.cfg.Attest.Assert(ctx, keyID, challenge)
 		if err != nil {
-			return relay.ErrAttest
+			return errAttestHere
 		}
 		sub, err = s.cfg.Relay.Subscribe(ctx, challenge, assertion, device)
 		return err

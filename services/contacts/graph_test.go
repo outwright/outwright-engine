@@ -91,7 +91,7 @@ func (h *graphHarness) syncer() *GraphSyncer {
 }
 
 func (h *graphHarness) syncerOf(a model.Account) *GraphSyncer {
-	return NewGraphSyncer(GraphConfig{Account: a, Store: h.store, Accounts: h.service, Base: h.graph.URL})
+	return NewGraphSyncer(GraphConfig{Account: a, Store: h.store, Accounts: h.service, Base: h.graph.URL, Now: h.clock.now})
 }
 
 func graphJSON(object map[string]any) []byte {

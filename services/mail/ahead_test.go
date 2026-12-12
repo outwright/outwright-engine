@@ -576,6 +576,28 @@ func TestThrottleStopsAheadFirst(t *testing.T) {
 	}
 }
 
+// A NO with a code that refuses the account for now (RFC 5530 LIMIT, as a server answers past its
+// rate) stops fetching ahead as UNAVAILABLE does, read off the wire: no other message is asked for,
+// and fetching ahead does not ask again soon.
+func TestALimitAnsweredToABodyFetchStopsAhead(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.deliverMany(3, 100)
+	s := h.synced()
+	h.imap.RefuseBodyFetches("NO [LIMIT] Too many requests")
+	c, _ := h.coordinator()
+	h.imap.ForgetServedCommands()
+	c.prefetch(ctx(), s)
+	if sets := bodySets(h.imap.ServedCommands()); len(sets) != 1 {
+		t.Fatalf("fetching ahead went on past the limit: %v", sets)
+	}
+	h.imap.ForgetServedCommands()
+	c.prefetch(ctx(), s)
+	if sets := bodySets(h.imap.ServedCommands()); len(sets) != 0 {
+		t.Errorf("fetching ahead asked again at once: %v", sets)
+	}
+}
+
 // A Gmail account past the day's allowance waits (backoff) until the next day; opens still fetch.
 func TestDailyAllowanceStopsAhead(t *testing.T) {
 	t.Parallel()

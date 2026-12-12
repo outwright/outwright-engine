@@ -283,3 +283,15 @@ func TestAnIdleWatchIsNotRunningWork(t *testing.T) {
 		t.Fatalf("a waiting watch is not running work: %+v", got)
 	}
 }
+
+// TestUnendedHoldsAnIdleWatch: what a suspension still waits for is every piece not ended, an idle
+// watch among them (a watch that has not let its connection go holds the pause as any work does).
+func TestUnendedHoldsAnIdleWatch(t *testing.T) {
+	b, _, _ := newBoard()
+	b.Start(acct, KindWatch, 0)
+	b.Start(acct, KindSync, 7).End("", 0, 0)
+	got := b.Unended()
+	if len(got) != 1 || got[0].Account != acct || got[0].Kind != KindWatch {
+		t.Fatalf("unended: %+v", got)
+	}
+}

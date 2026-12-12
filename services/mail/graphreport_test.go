@@ -6,6 +6,7 @@ package mail
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/outwright/outwright-engine/fakes/graphserver"
 	"github.com/outwright/outwright-engine/model"
@@ -117,19 +118,70 @@ func (g *graphMail) messageIn(s *GraphSyncer, wellKnown, subject string) (string
 	return "", 0
 }
 
+// TestAThrottledReportWaitsForGraph: a report Graph keeps putting off (a throttle, a 5xx) holds
+// the move back run after run, well past three runs; once Graph takes it the report goes, then
+// the move (#275).
+func TestAThrottledReportWaitsForGraph(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{429, 503} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			t.Parallel()
+			g := newGraphMail(t)
+			now := fixedNow
+			s := g.clocked(&now)
+			gid, id := g.messageIn(s, "inbox", "Pills")
+			const runs = 20
+			for range runs {
+				g.graph.RefuseNextReport(status)
+			}
+			g.enqueue(model.Move(id, model.FolderJunk))
+			for run := range runs {
+				_ = s.RunActions(ctx())
+				if got := g.folderOf(gid); got != g.folders["inbox"] || len(g.pending()) != 1 {
+					t.Fatalf("run %d: Graph has it in %q, %d queued", run, got, len(g.pending()))
+				}
+				now = now.Add(time.Minute)
+			}
+			must(t, s.RunActions(ctx()))
+			want := []graphserver.MailReport{{ID: gid, Action: "junk"}}
+			if got := g.graph.MailReports(); fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("reports %+v", got)
+			}
+			if got := g.folderOf(gid); got != g.folders["junkemail"] {
+				t.Fatalf("Graph has it in %q", got)
+			}
+			g.noneQueued()
+		})
+	}
+}
+
 // TestAReportGraphKeepsFailingGivesWayToTheMove: a report answered 5xx run after run does not hold
-// the move back for ever: after a few runs the message moves without it.
+// the move back for ever: after a day of tries the message moves without it, however often the
+// queue ran meanwhile.
 func TestAReportGraphKeepsFailingGivesWayToTheMove(t *testing.T) {
 	t.Parallel()
 	g := newGraphMail(t)
-	s := g.queueOn(nil)
+	now := fixedNow
+	s := g.clocked(&now)
 	gid, id := g.messageIn(s, "inbox", "Pills")
-	for range 10 {
-		g.graph.RefuseNextReport(503)
-	}
 	g.enqueue(model.Move(id, model.FolderJunk))
-	for range maxReportTries + 1 {
+	refusedRun := func() {
+		g.graph.RefuseNextReport(503)
 		_ = s.RunActions(ctx())
+	}
+	for range 50 {
+		refusedRun()
+	}
+	for now.Sub(fixedNow) < 23*time.Hour {
+		now = now.Add(10 * time.Minute)
+		refusedRun()
+		if got := g.folderOf(gid); got != g.folders["inbox"] {
+			t.Fatalf("moved %v on", now.Sub(fixedNow))
+		}
+	}
+	for range 12 {
+		now = now.Add(10 * time.Minute)
+		refusedRun()
 	}
 	if got := g.folderOf(gid); got != g.folders["junkemail"] {
 		t.Fatalf("Graph has it in %q", got)

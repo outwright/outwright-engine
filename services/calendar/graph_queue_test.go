@@ -333,15 +333,14 @@ func TestAGraphRefusalForGoodFails(t *testing.T) {
 }
 
 func TestGraphServerTroubleCountsAttempts(t *testing.T) {
-	h := withGraphCalendar(t)
-	s, _ := h.started(h.lunch())
-	h.rename(h.heldEvent("Lunch"), "Mine")
+	h, s, c := graphRenamed(t)
 	for i := range serverAttempts {
 		if h.heldEvent("Mine").ChangeFailed {
 			t.Fatalf("failed after %d tries", i)
 		}
-		h.graph.FailNext(500)
+		h.graph.FailNext(423)
 		_ = s.RunChanges(h.ctx)
+		c.pass(10 * time.Minute)
 	}
 	if !h.heldEvent("Mine").ChangeFailed {
 		t.Error("not failed")

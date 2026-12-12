@@ -119,6 +119,10 @@ func (s *Service) SignIn(ctx context.Context, provider model.ProviderID, email s
 			}
 			same.Tenant = who.Tenant
 		}
+		// Push renewal's refusals and waits were the old sign-in's: push is made again at once.
+		if err := s.Store.ForgetPushRetry(ctx, same.ID); err != nil {
+			s.log().Warn("sign-in", "push_retry", "not forgotten", "err", err.Error())
+		}
 		hold(op, same.ID, resource, tokens)
 		return same, nil
 	}

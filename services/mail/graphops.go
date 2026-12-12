@@ -136,9 +136,13 @@ func (o *graphOps) done(err error) (bool, error) {
 	return false, o.err(err)
 }
 
-// maxReportTries is how many runs a report Graph keeps failing holds its move back; after them the
-// message moves without it.
-const maxReportTries = 3
+// reportTryGap is how far apart a report's failed tries are counted, however often the queue runs.
+const reportTryGap = 10 * time.Minute
+
+// reportTries is how many counted tries a report Graph keeps failing for a passing reason holds
+// its move back: the first and a day's more reportTryGap apart. After them the message moves
+// without it.
+const reportTries = int(24*time.Hour/reportTryGap) + 1
 
 // reportActions are Graph's ReportAction for each report.
 var reportActions = map[model.Report]string{
@@ -146,8 +150,9 @@ var reportActions = map[model.Report]string{
 }
 
 // report tells Microsoft the owner's report. A refusal for good (the tenant forbids it, a request
-// Graph will not take) leaves the move to go ahead; what may work later is retried with it, for
-// maxReportTries runs (attempts so far), and then the move goes without it.
+// Graph will not take) leaves the move to go ahead; what may work later (a throttle, a 5xx) holds
+// the move back and is retried with it, for reportTries counted tries (attempts so far, counted
+// reportTryGap apart: a day), and then the move goes without it.
 func (o *graphOps) report(gid string, r model.Report, attempts int) error {
 	err := o.c.ReportMessage(o.r.ctx, gid, reportActions[r])
 	if err == nil {
@@ -155,7 +160,7 @@ func (o *graphOps) report(gid string, r model.Report, attempts int) error {
 	}
 	var ge *graph.Error
 	if errors.As(err, &ge) && ge.Kind != graph.KindToken && ge.Kind != graph.KindUnauthorized &&
-		(!ge.Retryable() || attempts >= maxReportTries-1) {
+		(!ge.Retryable() || attempts >= reportTries) {
 		return nil
 	}
 	return o.err(err)

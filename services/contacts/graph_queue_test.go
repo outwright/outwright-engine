@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/outwright/outwright-engine/fakes/graphserver"
 	"github.com/outwright/outwright-engine/model"
@@ -225,7 +226,7 @@ func TestGraphThrottlingStopsTheQueueWithoutCounting(t *testing.T) {
 	if !errors.As(err, &se) || se.Code() != "graph.throttled" {
 		t.Fatalf("err = %v", err)
 	}
-	attempts, aerr := h.store.ContactChangeAttempted(h.ctx, bo.ID, -1)
+	attempts, aerr := h.store.ContactChangeAttempted(h.ctx, bo.ID, -1, time.Now(), 10*time.Minute)
 	h.must(aerr)
 	if h.pendingCount() != 1 || attempts != 0 {
 		t.Errorf("%d pending, %d attempts", h.pendingCount(), attempts)
@@ -236,14 +237,16 @@ func TestGraphThrottlingStopsTheQueueWithoutCounting(t *testing.T) {
 	}
 }
 
-// Graph's own failure counts against the change, which fails after ten tries.
+// Graph's own failure counts against the change, which fails after ten tries counted ten minutes
+// apart.
 func TestGraphServerTroubleFailsAChangeAfterTenTries(t *testing.T) {
 	h := withGraphContacts(t)
 	s, _ := h.syncedBo()
 	h.must(h.store.UpdateContact(h.ctx, h.only().ID, model.ContactDetails{GivenName: "Bo", FamilyName: "Stuck"}))
 	for range serverAttempts {
-		h.graph.FailNext(500)
+		h.graph.FailNext(423)
 		_ = s.RunChanges(h.ctx)
+		h.clock.offset.Add(int64(10 * time.Minute))
 	}
 	if !h.only().ChangeFailed || h.pendingCount() != 0 {
 		t.Error("not failed after ten tries")
@@ -368,11 +371,12 @@ func TestAPhotoThatKeepsFailingIsGivenUp(t *testing.T) {
 	s, _ := h.syncedBo()
 	bo := h.only()
 	for range serverAttempts + 5 {
-		h.graph.FailNextPhoto(500)
+		h.graph.FailNextPhoto(423)
 	}
 	h.must(h.store.UpdateContactAndPhoto(h.ctx, bo.ID, bo.Details, ownPhoto))
 	for range serverAttempts {
 		_ = s.RunChanges(h.ctx)
+		h.clock.offset.Add(int64(10 * time.Minute))
 	}
 	waiting, err := h.store.PhotosToSend(h.ctx, h.account.ID)
 	h.must(err)

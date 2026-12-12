@@ -554,6 +554,30 @@ var migrations = []string{
 	searchedMigration(),
 }
 
+// ensured are tables made at every open where missing, outside the numbered migrations: a fix on
+// main adds its table here, so main's numbered list stays a prefix of the beta branches' (a
+// numbered migration on both would take the same number for different changes).
+var ensured = []string{
+	// What push renewal keeps of an account it could not make push for again (pushretry.go).
+	`CREATE TABLE IF NOT EXISTS push_retry (
+		account     TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+		failures    INTEGER NOT NULL,
+		not_set_up  INTEGER NOT NULL,
+		next_at     INTEGER NOT NULL,
+		refused     TEXT NOT NULL,
+		evidence_at INTEGER NOT NULL
+	)`,
+	// When an owner's queued event or contact change last had a try counted (davqueue.go).
+	`CREATE TABLE IF NOT EXISTS event_try (
+		event      INTEGER PRIMARY KEY REFERENCES event(id) ON DELETE CASCADE,
+		counted_at INTEGER NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS contact_try (
+		contact    INTEGER PRIMARY KEY REFERENCES contact(id) ON DELETE CASCADE,
+		counted_at INTEGER NOT NULL
+	)`,
+}
+
 // ErrNewerSchema is a database a newer Outwright has migrated: this one does not know its schema
 // and does not open it.
 var ErrNewerSchema = errors.New("store: the database was made by a newer Outwright; update Outwright to open it")
@@ -598,6 +622,11 @@ func applyMigrations(ctx context.Context, conn *sql.Conn) error {
 		}
 		if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES (?)`, v); err != nil {
 			return fmt.Errorf("store: migration %d: %w", v, err)
+		}
+	}
+	for _, table := range ensured {
+		if _, err := conn.ExecContext(ctx, table); err != nil {
+			return fmt.Errorf("store: ensured table: %w", err)
 		}
 	}
 	return nil

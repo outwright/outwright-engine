@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/outwright/outwright-engine/adapters/graph"
 	"github.com/outwright/outwright-engine/adapters/imap"
@@ -65,8 +66,9 @@ func (r *runner) delimiter() string {
 }
 
 // runFolderChange runs the account's folder change. One the server refuses for good, or keeps
-// putting off past maxAttempts, is undone here and completed, and returned as the refusal; one it
-// can't take now waits (so does what acts in its folders) and is returned as the refusal; a
+// refusing past maxAttempts tries (a minute apart; an hour for the server's own failure), is undone
+// here and completed, and returned as the refusal; one it can't take now waits (so does what acts
+// in its folders) and is returned as the refusal, a passing refusal never counted against it; a
 // broken connection is err.
 func (r *runner) runFolderChange(p store.PendingAction) (refusal, err error) {
 	if r.folderHeld {
@@ -94,12 +96,18 @@ func (r *runner) runFolderChange(p store.PendingAction) (refusal, err error) {
 	if forGood(err) {
 		return r.refuseFolder(p, false, true)
 	}
-	attempts, ferr := r.s.store.NoteFolderTry(r.ctx, p.ID, r.now, asSync(err).Code())
-	if ferr != nil && !errors.Is(ferr, store.ErrNoSuchAction) {
-		return nil, storeErr(ferr)
-	}
-	if attempts >= maxAttempts {
-		return r.refuseFolder(p, true, true)
+	if !passing(err) {
+		gap := time.Minute
+		if serverFailure(err) {
+			gap = time.Hour
+		}
+		attempts, ferr := r.s.store.NoteSpacedTry(r.ctx, p.ID, r.now, gap, asSync(err).Code())
+		if ferr != nil && !errors.Is(ferr, store.ErrNoSuchAction) {
+			return nil, storeErr(ferr)
+		}
+		if attempts >= maxAttempts {
+			return r.refuseFolder(p, true, true)
+		}
 	}
 	r.markStuck(p.Action.Folder)
 	r.folderHeld = true
@@ -163,10 +171,14 @@ func (r *runner) parentGone(a model.Action) bool {
 	return !slices.ContainsFunc(r.folders, func(g model.Folder) bool { return strings.EqualFold(g.Path, parent) })
 }
 
-// forGood is a refusal no try would mend: a NO, a BAD, or a folder the server says isn't there;
-// over Graph, a refusal the same request would meet again (a 4xx but a throttle, 401 or 403);
-// over JMAP, a method or a SetError the server would answer again.
+// forGood is a refusal no try would mend: a NO (but one the server marks as for now: in use, over
+// quota, a limit reached), a BAD, or a folder the server says isn't there; over Graph, a refusal the
+// same request would meet again (a 4xx but a throttle, a timeout, 401 or 403); over JMAP, a method
+// or a SetError the server would answer again.
 func forGood(err error) bool {
+	if passing(err) {
+		return false
+	}
 	var ge *graph.Error
 	if errors.As(err, &ge) {
 		switch ge.Kind {
@@ -183,7 +195,34 @@ func forGood(err error) bool {
 	if !errors.As(err, &ie) {
 		return false
 	}
+	if ie.Kind == imap.KindNo && imap.IsTemporary(err) {
+		return false
+	}
 	return ie.Kind == imap.KindNo || ie.Kind == imap.KindBad || ie.Kind == imap.KindFolderMissing
+}
+
+// passing is a refusal the server marked as of the moment: IMAP's NO [UNAVAILABLE], Graph's
+// throttle (429, 503) or timeout (408). It never counts against a folder change, which waits for
+// the server.
+func passing(err error) bool {
+	var ge *graph.Error
+	if errors.As(err, &ge) {
+		return ge.Kind == graph.KindThrottled || (ge.Kind == graph.KindStatus && ge.Status == 408)
+	}
+	var ie *imap.Error
+	return errors.As(err, &ie) && ie.Kind == imap.KindUnavailable && ie.Code == "UNAVAILABLE"
+}
+
+// serverFailure is the server's own failure, which may be lasting: IMAP's NO [SERVERBUG] (Dovecot's
+// for a maildir it may not write), Graph's other 5xx. It counts against a folder change at most
+// once an hour, so the change is undone in the end and the account's later ones go on.
+func serverFailure(err error) bool {
+	var ge *graph.Error
+	if errors.As(err, &ge) {
+		return ge.Kind == graph.KindStatus && ge.Status >= 500
+	}
+	var ie *imap.Error
+	return errors.As(err, &ie) && ie.Kind == imap.KindUnavailable && ie.Code == "SERVERBUG"
 }
 
 // markStuck has the folder and every folder under it wait, and what acts in them.

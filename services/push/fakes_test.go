@@ -314,6 +314,10 @@ type mailServer struct {
 	offers     bool
 	// renewHold, when not nil, holds a renewal until it is closed or its context ends.
 	renewHold chan struct{}
+	// renewing counts the renewals that started, held ones too.
+	renewing int
+	// onSubscribe, when set, runs as a subscription is made (before it proves itself).
+	onSubscribe func()
 }
 
 type serverSub struct {
@@ -335,6 +339,8 @@ func (m *mailServer) refuse(a model.AccountID)                           { m.mu.
 func (m *mailServer) setVerify(on bool)                                  { m.mu.Lock(); m.verify = on; m.mu.Unlock() }
 func (m *mailServer) forget(handle string)                               { m.mu.Lock(); delete(m.subs, handle); m.mu.Unlock() }
 
+func (m *mailServer) renewals() int { m.mu.Lock(); defer m.mu.Unlock(); return m.renewing }
+
 func (m *mailServer) subscriptions() map[string]serverSub {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -354,6 +360,11 @@ func (m *mailServer) Subscribe(ctx context.Context, s Setup) (string, error) {
 	if m.refusedFor[s.Account.ID] {
 		m.mu.Unlock()
 		return "", ErrJMAP
+	}
+	if hook := m.onSubscribe; hook != nil {
+		m.mu.Unlock()
+		hook()
+		m.mu.Lock()
 	}
 	m.next++
 	handle := fmt.Sprintf("jmap%d", m.next)
@@ -407,6 +418,7 @@ func (m *mailServer) sendVerification(handle string) error {
 func (m *mailServer) Renew(ctx context.Context, handle string, a model.Account, until time.Time, _ *RelayAccess) Renewal {
 	m.mu.Lock()
 	hold := m.renewHold
+	m.renewing++
 	m.mu.Unlock()
 	if hold != nil {
 		select {

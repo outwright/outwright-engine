@@ -44,6 +44,7 @@ type Service interface {
 	IsAddressActive(ctx context.Context, account model.AccountID) bool
 	AddressDropped(ctx context.Context, account model.AccountID) bool
 	SetDeviceToken(ctx context.Context, token []byte)
+	SetIncluded(ctx context.Context, included bool) error
 	Enable(ctx context.Context, a model.Account) error
 	Disable(ctx context.Context, account model.AccountID) error
 	RenewAll(ctx context.Context) pushsvc.Renewed
@@ -73,6 +74,9 @@ type RenewAnswer struct {
 	// Deferred is whether something could not be checked or restored for a passing reason (no token
 	// from APNs yet, the relay or the mail server not answering): the app asks again soon.
 	Deferred bool `json:"deferred"`
+	// RetryAt is when an account waiting after a passing failure may be tried again (RFC 3339), left
+	// out when none waits: the app renews again from then on.
+	RetryAt string `json:"retry_at,omitempty"`
 }
 
 // StatusAnswer is push.status' payload.
@@ -131,6 +135,8 @@ func Commands(d Deps) []commands.Spec {
 			protocol.Param{Name: "account", Kind: protocol.KindID}),
 		spec("push.token", "Push device token", "The device's APNs token, from every launch.", protocol.ClassChange, d.token,
 			protocol.Param{Name: "token", Kind: protocol.KindString, Required: true}),
+		spec("push.included", "Push included", "Whether push is included for the owner, as the app's offering has it.",
+			protocol.ClassChange, d.included, protocol.Param{Name: "included", Kind: protocol.KindBool, Required: true}),
 		spec("push.enable", "Switch push on", "Switch push on for an account.", protocol.ClassChange, d.enable, account),
 		spec("push.disable", "Switch push off", "Switch push off for an account.", protocol.ClassChange, d.disable, account),
 		spec("push.renew", "Renew push", "Check push with the relay and move every subscription on.", protocol.ClassChange, d.renew),
@@ -243,6 +249,26 @@ func (d Deps) token(ctx context.Context, req commands.Request, _ commands.Sink) 
 	return commands.Result{Payload: struct{}{}, Answer: "Device token taken."}, nil
 }
 
+// IncludedAnswer is push.included's payload.
+type IncludedAnswer struct {
+	Included bool `json:"included"`
+}
+
+func (d Deps) included(ctx context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {
+	if err := d.offered(); err != nil {
+		return commands.Result{}, err
+	}
+	included := req.Params["included"] == protocol.BoolYes
+	if err := d.Push.SetIncluded(ctx, included); err != nil {
+		return commands.Result{}, failed(err)
+	}
+	answer := "Push is not included."
+	if included {
+		answer = "Push is included."
+	}
+	return commands.Result{Payload: IncludedAnswer{Included: included}, Answer: answer}, nil
+}
+
 func (d Deps) enable(ctx context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {
 	if err := d.offered(); err != nil {
 		return commands.Result{}, err
@@ -273,7 +299,11 @@ func (d Deps) renew(ctx context.Context, _ commands.Request, _ commands.Sink) (c
 		return commands.Result{}, err
 	}
 	renewed := d.Push.RenewAll(ctx)
-	return commands.Result{Payload: RenewAnswer{Deferred: renewed.Deferred}, Answer: "Push renewed."}, nil
+	answer := RenewAnswer{Deferred: renewed.Deferred}
+	if !renewed.RetryAt.IsZero() {
+		answer.RetryAt = renewed.RetryAt.UTC().Format(time.RFC3339)
+	}
+	return commands.Result{Payload: answer, Answer: "Push renewed."}, nil
 }
 
 func (d Deps) address(ctx context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {

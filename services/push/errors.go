@@ -6,6 +6,7 @@ package push
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/outwright/outwright-engine/adapters/relay"
 )
@@ -47,6 +48,30 @@ func IsRefusal(err error) bool {
 		}
 	}
 	return httpStatus(err) >= 400 && httpStatus(err) < 500 && httpStatus(err) != 408
+}
+
+// errAttestHere is App Attest failing on this device (no key, or no assertion now): a relay
+// refusal of the device's attestation as far as a command's code goes, but no word that the relay
+// lost the device, which is kept.
+var errAttestHere = fmt.Errorf("%w on this device", relay.ErrAttest)
+
+// finalRefusals are the answers renewal takes as a lasting no: the relay's limit, a mail server
+// that refuses push, no method offering it any more, an address the relay no longer has. Every
+// other failure while push is made again is passing (an App Attest error, a relay 403 or other
+// 4xx, a server that did not prove itself in time), and the account stays on.
+var finalRefusals = []error{relay.ErrLimit, ErrJMAP, ErrServerRefused, ErrUnsupported, ErrUnknownAddress}
+
+// isFinalRefusal is whether renewal takes err as a lasting no and switches the account's push off.
+func isFinalRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, r := range finalRefusals {
+		if errors.Is(err, r) {
+			return true
+		}
+	}
+	return false
 }
 
 // httpStatus is the relay's status in err, 0 for none.

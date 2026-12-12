@@ -6,6 +6,7 @@ package push
 import (
 	"testing"
 
+	"github.com/outwright/outwright-engine/commands"
 	"github.com/outwright/outwright-engine/protocol"
 	pushsvc "github.com/outwright/outwright-engine/services/push"
 )
@@ -29,5 +30,34 @@ func checkPushParams(t *testing.T, token string, join string) {
 	params := map[string]string{"account": string(fx.account.ID), "join": join}
 	if _, err := fx.run("push.address", params, true); err != nil && code(err) != pushsvc.CodeUnknownAddress {
 		t.Fatalf("join %q: %v", join, err)
+	}
+}
+
+// pushIncludedSeeds are FuzzPushIncluded's seeds, run as unit cases by TestPushIncludedSeeds.
+func pushIncludedSeeds(_ testing.TB, add func(value string)) {
+	for _, v := range []string{"yes", "no", "", "true", "YES", "yes\n", "\x00"} {
+		add(v)
+	}
+}
+
+func TestPushIncludedSeeds(t *testing.T) {
+	pushIncludedSeeds(t, func(value string) { checkPushIncluded(t, value) })
+}
+
+// checkPushIncluded is push.included given value: refused when it does not resolve, else taken,
+// the service told exactly what the answer says.
+func checkPushIncluded(t *testing.T, value string) {
+	fx := newFixture(t, true)
+	spec, resolved, err := fx.reg.Resolve("push.included", map[string]string{"included": value})
+	if err != nil {
+		return
+	}
+	r, err := spec.Run(ctx, commands.Request{Params: resolved, Owner: true}, nil)
+	if err != nil {
+		t.Fatalf("included %q: %v", value, err)
+	}
+	told := fx.svc.included
+	if told == nil || payload[IncludedAnswer](t, r).Included != *told {
+		t.Fatalf("included %q: told %v, answered %+v", value, told, r.Payload)
 	}
 }

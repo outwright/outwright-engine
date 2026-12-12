@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/outwright/outwright-engine/adapters/graph"
 	"github.com/outwright/outwright-engine/model"
@@ -27,6 +28,8 @@ type GraphConfig struct {
 	Lock *accounts.Lock
 	// HTTP is the client Graph goes over; nil is graph's own.
 	HTTP *http.Client
+	// Now is the clock a change's tries are counted by; nil is time.Now.
+	Now func() time.Time
 }
 
 // GraphSyncer keeps a Graph account's contact folders in step with Graph, as Syncer does for
@@ -45,6 +48,9 @@ type GraphSyncer struct {
 
 // NewGraphSyncer is a syncer for c.Account.
 func NewGraphSyncer(c GraphConfig) *GraphSyncer {
+	if c.Now == nil {
+		c.Now = time.Now
+	}
 	s := &GraphSyncer{cfg: c, lock: c.Lock}
 	if s.lock == nil {
 		s.lock = &accounts.Lock{}

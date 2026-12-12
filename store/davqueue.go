@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/outwright/outwright-engine/model"
 )
@@ -212,14 +213,27 @@ func (s *Store) EventChangeFailed(ctx context.Context, id model.EventID, revisio
 }
 
 // EventChangeAttempted: the server could not take the change that is revision this time (its
-// own trouble, not the connection's). It counts the try and gives how many there have been.
-func (s *Store) EventChangeAttempted(ctx context.Context, id model.EventID, revision int) (int, error) {
+// own trouble, not the connection's). It counts the try, at most once per gap (and when the clock
+// went back), and gives how many there have been: however often the queue runs, a change the server
+// keeps refusing fails only after its tries' time.
+func (s *Store) EventChangeAttempted(ctx context.Context, id model.EventID, revision int, now time.Time, gap time.Duration) (int, error) {
 	var n int
 	err := s.write(ctx, "event change attempted", func(tx execer) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE event SET attempts = attempts + 1 WHERE id = ? AND revision = ?`, int64(id), revision); err != nil {
+		at := now.Unix()
+		res, err := tx.ExecContext(ctx, `UPDATE event SET attempts = attempts + 1 WHERE id = ? AND revision = ? AND (attempts = 0 OR
+			NOT EXISTS (SELECT 1 FROM event_try t WHERE t.event = event.id AND ? - t.counted_at < ? AND ? >= t.counted_at))`,
+			int64(id), revision, at, int64(gap/time.Second), at)
+		if err != nil {
 			return err
 		}
-		err := tx.QueryRowContext(ctx, `SELECT attempts FROM event WHERE id = ?`, int64(id)).Scan(&n)
+		if counted, err := res.RowsAffected(); err != nil {
+			return err
+		} else if counted > 0 {
+			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO event_try (event, counted_at) VALUES (?, ?)`, int64(id), at); err != nil {
+				return err
+			}
+		}
+		err = tx.QueryRowContext(ctx, `SELECT attempts FROM event WHERE id = ?`, int64(id)).Scan(&n)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -455,15 +469,26 @@ func (s *Store) ContactChangeFailed(ctx context.Context, id model.ContactID, rev
 	return wrap("contact change failed", err)
 }
 
-// ContactChangeAttempted counts a try the server could not take this time, and gives how many
-// there have been.
-func (s *Store) ContactChangeAttempted(ctx context.Context, id model.ContactID, revision int) (int, error) {
+// ContactChangeAttempted counts a try the server could not take this time, at most once per gap
+// (and when the clock went back), and gives how many there have been.
+func (s *Store) ContactChangeAttempted(ctx context.Context, id model.ContactID, revision int, now time.Time, gap time.Duration) (int, error) {
 	var n int
 	err := s.write(ctx, "contact change attempted", func(tx execer) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE contact SET attempts = attempts + 1 WHERE id = ? AND revision = ?`, int64(id), revision); err != nil {
+		at := now.Unix()
+		res, err := tx.ExecContext(ctx, `UPDATE contact SET attempts = attempts + 1 WHERE id = ? AND revision = ? AND (attempts = 0 OR
+			NOT EXISTS (SELECT 1 FROM contact_try t WHERE t.contact = contact.id AND ? - t.counted_at < ? AND ? >= t.counted_at))`,
+			int64(id), revision, at, int64(gap/time.Second), at)
+		if err != nil {
 			return err
 		}
-		err := tx.QueryRowContext(ctx, `SELECT attempts FROM contact WHERE id = ?`, int64(id)).Scan(&n)
+		if counted, err := res.RowsAffected(); err != nil {
+			return err
+		} else if counted > 0 {
+			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO contact_try (contact, counted_at) VALUES (?, ?)`, int64(id), at); err != nil {
+				return err
+			}
+		}
+		err = tx.QueryRowContext(ctx, `SELECT attempts FROM contact WHERE id = ?`, int64(id)).Scan(&n)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}

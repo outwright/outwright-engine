@@ -130,3 +130,23 @@ func markNewest(ctx context.Context, tx execer, account model.AccountID, kind st
 		marked_at = excluded.marked_at`, string(account), kind, validity, highest, now.UnixNano())
 	return err
 }
+
+// MissedByPush is whether unread Inbox mail lies above the account's pushes' mark, dated no earlier
+// than the mark was set (less the slack), at or after since (the last check: older mail was looked
+// at then) and before before: mail that came and whose push did not. Without a mark it is false.
+func (s *Store) MissedByPush(ctx context.Context, account model.AccountID, since, before time.Time) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM notice_mark k
+		JOIN folder f ON f.account = k.account AND f.kind = ? AND f.uid_validity = k.uid_validity
+		JOIN message m ON m.folder = f.id
+		WHERE k.account = ? AND k.kind = ? AND m.uid > k.last_uid AND m.is_read = 0
+		AND m.date >= k.marked_at - ? AND m.date >= ? AND m.date < ? LIMIT 1`,
+		string(model.FolderInbox), string(account), MarkPushes, int64(noticeSlack), nanosOf(since), before.UnixNano()).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, wrap("missed by push", err)
+	}
+	return true, nil
+}

@@ -37,8 +37,8 @@ type Error struct {
 	Kind Kind
 	Text string
 	Net  error
-	// Code is, for KindUnavailable, the response code the server marked its NO with (UNAVAILABLE or
-	// SERVERBUG), upper case.
+	// Code is the response code the server marked its NO with (UNAVAILABLE or SERVERBUG for
+	// KindUnavailable; OVERQUOTA, NOPERM and the like for KindNo), upper case; empty for none.
 	Code string
 }
 
@@ -90,6 +90,23 @@ var (
 func clampText(s string) string {
 	r := []rune(s)
 	return string(r[:min(len(r), textLimit)])
+}
+
+// IsTemporary is whether err is a NO the server marked as passing (RFC 5530): UNAVAILABLE and
+// SERVERBUG (KindUnavailable), and a full mailbox, a resource in use or a limit reached, which
+// stay KindNo for every caller that takes those as a refusal of the command itself.
+func IsTemporary(err error) bool {
+	var e *Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch {
+	case e.Kind == KindUnavailable:
+		return true
+	case e.Kind == KindNo:
+		return e.Code == "OVERQUOTA" || e.Code == "INUSE" || e.Code == "LIMIT"
+	}
+	return false
 }
 
 func netError(err error) error { return &Error{Kind: KindNet, Net: err} }

@@ -770,8 +770,15 @@ func (r *runner) run(queue []store.PendingAction) (refusal error, err error) {
 			refusal = err
 		}
 		r.blocked[target] = true
-		// Anything else stays queued, tried again on the next run (ActionRunner.run).
-		if _, ferr := st.Fail(r.ctx, p.ID, se.Code()); ferr != nil && !errors.Is(ferr, store.ErrNoSuchAction) {
+		// Anything else stays queued, tried again on the next run (ActionRunner.run); a report's
+		// tries are counted reportTryGap apart, as its giving up goes by them.
+		var ferr error
+		if p.Action.Report != "" {
+			_, ferr = st.NoteSpacedTry(r.ctx, p.ID, r.now, reportTryGap, se.Code())
+		} else {
+			_, ferr = st.Fail(r.ctx, p.ID, se.Code())
+		}
+		if ferr != nil && !errors.Is(ferr, store.ErrNoSuchAction) {
 			return nil, storeErr(ferr)
 		}
 		if err := r.forgetModSeq(p); err != nil {

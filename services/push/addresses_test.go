@@ -262,6 +262,29 @@ func TestRelayLostRejoins(t *testing.T) {
 	}
 }
 
+// An App Attest failure while an addressed registration joins its address again is passing: the
+// address and push stay, and a later renewal joins it.
+func TestAttestFailureWhileRejoiningKeepsTheAddress(t *testing.T) {
+	m := newAddressed()
+	g := addressRig(t, m)
+	_, _ = g.service.IssueAddress(ctx, g.account, nil)
+	g.must(g.service.Enable(ctx, g.account))
+	g.relay.forgetSubscription(g.registration(g.account.ID).Subscription)
+	g.attester.FailAsserts(errors.New("serverUnavailable"))
+	if !g.service.RenewAll(ctx).Deferred {
+		t.Fatal("not deferred")
+	}
+	if !g.service.IsEnabled(ctx, g.account.ID) || g.service.AddressDropped(ctx, g.account.ID) {
+		t.Fatal("address dropped")
+	}
+	g.attester.FailAsserts(nil)
+	g.clock.advance(FirstWait)
+	g.service.RenewAll(ctx)
+	if m.joined != 1 {
+		t.Fatalf("joined %d", m.joined)
+	}
+}
+
 func TestRelayLostAndAddressGoneSwitchesOff(t *testing.T) {
 	m := newAddressed()
 	g := addressRig(t, m)

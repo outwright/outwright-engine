@@ -64,10 +64,10 @@ func (s *GraphSyncer) runQueue(ctx context.Context, client *graph.Client) error 
 		if err == nil {
 			continue
 		}
-		if !isGraphTrouble(err) {
+		if !isGraphTrouble(err) || isPassing(err) {
 			return err
 		}
-		attempts, aerr := s.cfg.Store.EventChangeAttempted(ctx, change.Event, change.Revision)
+		attempts, aerr := s.cfg.Store.EventChangeAttempted(ctx, change.Event, change.Revision, s.cfg.Now(), tryGap(err))
 		if aerr != nil {
 			return storeErr(aerr)
 		}

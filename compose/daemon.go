@@ -502,6 +502,9 @@ type mailEvents struct {
 	to transport.Broadcaster
 	// added is told when a change brought mail in, nil for nobody.
 	added func()
+	// mailAdded is told which folder of which account a change brought how much mail into (push,
+	// which checks itself on mail that came without one), nil for nobody.
+	mailAdded func(account model.AccountID, folder model.FolderID, added int)
 	// attention is what needs the owner's attention, looked at again whenever an account's sync
 	// state or queue changes; nil for none.
 	attention *accounts.Attention
@@ -596,6 +599,9 @@ func (e *mailEvents) Mail(account model.AccountID, folder model.FolderID, added,
 	e.tellAhead(aheadKey{account, folder})
 	if len(added) > 0 && e.added != nil {
 		e.added()
+	}
+	if len(added) > 0 && e.mailAdded != nil {
+		e.mailAdded(account, folder, len(added))
 	}
 	threadIDs := make([]string, 0, len(threads))
 	for _, first := range threads {

@@ -17,7 +17,9 @@ import (
 )
 
 // serverAttempts is how often the server's own trouble is tolerated for one change before it is
-// marked failed.
+// marked failed, its tries counted apart by syncerr.TryGap (a 5xx once an hour, other trouble once
+// per ten minutes). A throttle, maintenance or a timeout never counts (syncerr.IsPassing): the
+// change waits, as for the connection.
 const serverAttempts = 10
 
 // queued is one queued change of an event, as the store hands it out, with the object an edit is
@@ -75,10 +77,10 @@ func (s *Syncer) runQueue(ctx context.Context, client *dav.CalDAV) error {
 		if err == nil {
 			continue
 		}
-		if !isServerTrouble(err) {
+		if !isServerTrouble(err) || isPassing(err) {
 			return err
 		}
-		attempts, aerr := s.store.EventChangeAttempted(ctx, change.Event, change.Revision)
+		attempts, aerr := s.store.EventChangeAttempted(ctx, change.Event, change.Revision, s.now(), tryGap(err))
 		if aerr != nil {
 			return storeErr(aerr)
 		}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -47,6 +48,9 @@ type Service struct {
 	JMAPHost func(model.Account) string
 	// JMAPHTTP is the client JMAP is spoken with; nil is http.DefaultClient.
 	JMAPHTTP *http.Client
+	// Log notes what goes wrong beside an answer (a store write a sign-in could not make); nil
+	// notes nothing.
+	Log *slog.Logger
 
 	// sessions are the accounts' JMAP sessions (JMAP), each kept until its sign-in is refused or
 	// the account's server or sign-in changes.
@@ -404,4 +408,12 @@ func (s *Service) DiscoverFor(ctx context.Context, email string) (Discovery, mod
 	}
 	d, err := Discover(ctx, s.DoH, email)
 	return d, model.Standard, err
+}
+
+// log is the service's logger, or one that notes nothing.
+func (s *Service) log() *slog.Logger {
+	if s.Log == nil {
+		return slog.New(slog.DiscardHandler)
+	}
+	return s.Log
 }

@@ -228,13 +228,16 @@ func (s *Service) dropAddressed(ctx context.Context, r Registration, device *rel
 func (s *Service) rejoin(ctx context.Context, r Registration, m AddressedMethod, token []byte) (deferred bool) {
 	sub, device, err := s.subscribed(ctx, token)
 	if err != nil {
-		if ctx.Err() == nil && IsRefusal(err) {
+		if ctx.Err() == nil && isFinalRefusal(err) {
 			var stored *relay.Device
 			if d, _, ok, err := s.device(ctx); err == nil && ok {
 				stored = &d
 			}
 			s.dropAddressed(ctx, r, stored)
 			return false
+		}
+		if ctx.Err() == nil {
+			s.failed(ctx, r.Account.ID, err)
 		}
 		return true
 	}
@@ -262,12 +265,16 @@ func (s *Service) rejoin(ctx context.Context, r Registration, m AddressedMethod,
 		clean, cancel := cleanupContext(ctx)
 		defer cancel()
 		_ = s.removeRegistration(clean, sub.ID)
-		if ctx.Err() == nil && IsRefusal(err) {
+		if ctx.Err() == nil && isFinalRefusal(err) {
 			s.dropAddressed(ctx, r, &device)
 			return false
 		}
+		if ctx.Err() == nil {
+			s.failed(ctx, r.Account.ID, err)
+		}
 		return true
 	}
+	s.succeeded(ctx, r.Account.ID)
 	s.unsubscribe(ctx, r.Relay, device)
 	_ = s.removeRegistration(ctx, r.Relay.ID)
 	return false

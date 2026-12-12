@@ -303,15 +303,15 @@ func TestARestoredPathTakenRepointsWhatWaitsOnIt(t *testing.T) {
 	}
 }
 
-// A folder change the server puts off counts a try at most once a minute, however often the queue
-// runs, so it is given up after its tries' time, not after a burst of commands.
-func TestAFolderTryCountsOnceAMinute(t *testing.T) {
+// A try is counted at most once per its gap, however often the queue runs, so a change is given up
+// after its tries' time, not after a burst of commands.
+func TestASpacedTryCountsOncePerItsGap(t *testing.T) {
 	f := newFixture(t)
 	f.create("Work", nil)
 	id := f.pending()[0].ID
 	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 	for i, at := range []time.Duration{0, 10 * time.Second, 59 * time.Second, 61 * time.Second, 30 * time.Second} {
-		n, err := f.s.NoteFolderTry(ctx, id, now.Add(at), "unavailable")
+		n, err := f.s.NoteSpacedTry(ctx, id, now.Add(at), time.Minute, "unavailable")
 		f.must(err)
 		want := []int{1, 1, 1, 2, 3}[i] // the clock going back counts, as the phone's
 		if n != want {

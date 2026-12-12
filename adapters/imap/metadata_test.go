@@ -4,6 +4,7 @@
 package imap
 
 import (
+	"errors"
 	"maps"
 	"slices"
 	"testing"
@@ -100,6 +101,31 @@ func TestMetadataPassingNoIsUnavailableAndOtherNoIsNo(t *testing.T) {
 	s.FailMetadata("[NOPERM] Not yours")
 	if err := c.SetServerMetadata(bg, map[string]*string{metadataEntry: text("x")}); kindOf(err) != KindNo {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// A NO keeps its response code, and RFC 5530's passing ones are temporary: a full mailbox, a
+// resource in use, a limit reached, besides UNAVAILABLE and SERVERBUG. Any other NO is not.
+func TestANoKeepsItsCodeAndTheTemporaryOnesAreKnown(t *testing.T) {
+	s, c := metadataServer(t)
+	for _, tc := range []struct {
+		answer, code string
+		temporary    bool
+	}{
+		{"[OVERQUOTA] Mailbox is full", "OVERQUOTA", true}, {"[INUSE] Locked", "INUSE", true},
+		{"[LIMIT] Too many", "LIMIT", true}, {"[UNAVAILABLE] Try again later", "UNAVAILABLE", true},
+		{"[SERVERBUG] Oops", "SERVERBUG", true}, {"[NOPERM] Not yours", "NOPERM", false}, {"Not now", "", false},
+	} {
+		s.FailMetadata(tc.answer)
+		err := c.SetServerMetadata(bg, map[string]*string{metadataEntry: text("x")})
+		var e *Error
+		if !errors.As(err, &e) || e.Code != tc.code || IsTemporary(err) != tc.temporary {
+			t.Errorf("%s: %#v, temporary %v", tc.answer, err, IsTemporary(err))
+		}
+	}
+	s.FailMetadata("[OVERQUOTA] Mailbox is full")
+	if err := c.SetServerMetadata(bg, map[string]*string{metadataEntry: text("x")}); !errors.Is(err, ErrNo) {
+		t.Errorf("a full mailbox is no NO: %v", err)
 	}
 }
 

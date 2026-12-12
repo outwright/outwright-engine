@@ -389,6 +389,7 @@ func TestTransientFailureWhileRestoringKeepsPushOnUntilTheNextRenew(t *testing.T
 		t.Fatal("switched off")
 	}
 	g.relay.refuse("POST", "devices", 0, "")
+	g.clock.advance(FirstWait)
 	g.service.RenewAll(ctx)
 	expectActive(t, g, server, []model.AccountID{g.account.ID})
 }
@@ -404,6 +405,7 @@ func TestMailServerOutageWhileRestoringKeepsPushOn(t *testing.T) {
 		t.Fatal("switched off")
 	}
 	server.setDown(nil)
+	g.clock.advance(FirstWait)
 	g.service.RenewAll(ctx)
 	expectActive(t, g, server, []model.AccountID{g.account.ID})
 }
@@ -671,4 +673,64 @@ func TestOnlyTheForgottenSubscriptionIsReestablished(t *testing.T) {
 	if g.registration(g.account.ID).Subscription != kept || g.registration(second.ID).Subscription == lost {
 		t.Fatal("wrong subscription replaced")
 	}
+}
+
+// An App Attest assertion that fails while push is made again (Apple's server busy, the phone in
+// the background) is passing: the account stays on and is made again by a later renewal.
+func TestAttestFailureWhileRestoringKeepsPushOn(t *testing.T) {
+	g, server := jmapRig(t)
+	g.service.SetDeviceToken(ctx, token)
+	g.must(g.service.Enable(ctx, g.account))
+	g.relay.forgetDevices()
+	g.attester.FailAsserts(errors.New("serverUnavailable"))
+	if !g.service.RenewAll(ctx).Deferred {
+		t.Fatal("not deferred")
+	}
+	if !g.service.IsEnabled(ctx, g.account.ID) {
+		t.Fatal("switched off")
+	}
+	g.attester.FailAsserts(nil)
+	g.clock.advance(FirstWait)
+	g.service.RenewAll(ctx)
+	expectActive(t, g, server, []model.AccountID{g.account.ID})
+}
+
+// A relay that refuses the assertion (403) while push is made again, even after a fresh key, keeps
+// the account on.
+func TestRelay403WhileRestoringKeepsPushOn(t *testing.T) {
+	g, server := jmapRig(t)
+	g.service.SetDeviceToken(ctx, token)
+	g.must(g.service.Enable(ctx, g.account))
+	g.relay.forgetDevices()
+	g.relay.refuse("POST", "subscriptions", 403, `{"error":"attest"}`)
+	if !g.service.RenewAll(ctx).Deferred {
+		t.Fatal("not deferred")
+	}
+	if !g.service.IsEnabled(ctx, g.account.ID) {
+		t.Fatal("switched off")
+	}
+	g.relay.refuse("POST", "subscriptions", 0, "")
+	g.clock.advance(FirstWait)
+	g.service.RenewAll(ctx)
+	expectActive(t, g, server, []model.AccountID{g.account.ID})
+}
+
+// A mail server that took the setup and did not prove itself once, while push is made again, keeps
+// the account on.
+func TestNotSetUpWhileRestoringKeepsPushOn(t *testing.T) {
+	g, server := jmapRig(t)
+	g.service.SetDeviceToken(ctx, token)
+	g.must(g.service.Enable(ctx, g.account))
+	g.relay.forgetDevices()
+	server.setDown(ErrNotSetUp)
+	if !g.service.RenewAll(ctx).Deferred {
+		t.Fatal("not deferred")
+	}
+	if !g.service.IsEnabled(ctx, g.account.ID) {
+		t.Fatal("switched off")
+	}
+	server.setDown(nil)
+	g.clock.advance(FirstWait)
+	g.service.RenewAll(ctx)
+	expectActive(t, g, server, []model.AccountID{g.account.ID})
 }

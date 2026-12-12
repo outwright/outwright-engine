@@ -31,8 +31,9 @@ type stub struct {
 	address map[model.AccountID]*url.URL
 	joined  *url.URL
 	renewed int
-	// deferred is what RenewAll answers.
+	// deferred and retryAt are what RenewAll answers.
 	deferred bool
+	retryAt  time.Time
 	fail     error
 	// pushed is the payloads and budgets Received was given; received what it answers.
 	pushed   [][]byte
@@ -45,6 +46,8 @@ type stub struct {
 	handed   []pushsvc.Handed
 	held     []model.Account
 	imported pushsvc.Imported
+	// included is what SetIncluded was last told (nil: never).
+	included *bool
 }
 
 // shownNote is one call of Shown.
@@ -75,6 +78,12 @@ func (s *stub) Address(_ context.Context, a model.AccountID) *url.URL {
 }
 func (s *stub) IsAddressActive(context.Context, model.AccountID) bool { return false }
 func (s *stub) AddressDropped(context.Context, model.AccountID) bool  { return true }
+func (s *stub) SetIncluded(_ context.Context, included bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.included = &included
+	return nil
+}
 func (s *stub) SetDeviceToken(_ context.Context, token []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -99,7 +108,7 @@ func (s *stub) RenewAll(context.Context) pushsvc.Renewed {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.renewed++
-	return pushsvc.Renewed{Deferred: s.deferred}
+	return pushsvc.Renewed{Deferred: s.deferred, RetryAt: s.retryAt}
 }
 func (s *stub) IssueAddress(_ context.Context, a model.Account, join *url.URL) (*url.URL, error) {
 	s.mu.Lock()
@@ -212,7 +221,8 @@ func (f *fixture) every() []struct {
 	}{
 		{"push.status", nil}, {"push.token", map[string]string{"token": base64.StdEncoding.EncodeToString([]byte{1, 2})}},
 		{"push.enable", map[string]string{"account": id}}, {"push.disable", map[string]string{"account": id}},
-		{"push.renew", nil}, {"push.address", map[string]string{"account": id}},
+		{"push.renew", nil}, {"push.included", map[string]string{"included": "yes"}},
+		{"push.address", map[string]string{"account": id}},
 		{"push.address_remove", map[string]string{"account": id}},
 		{"push.received", map[string]string{"payload": base64.StdEncoding.EncodeToString([]byte(`{"s":"sub-1"}`))}},
 		{"push.shown", map[string]string{"payload": base64.StdEncoding.EncodeToString([]byte(`{"s":"sub-1"}`)), "why": "found",
@@ -280,6 +290,27 @@ func TestTokenIsGivenToTheService(t *testing.T) {
 		if _, err := f.run("push.token", map[string]string{"token": bad}, true); code(err) != protocol.CodeResolveFailed {
 			t.Errorf("%q: %v", bad, err)
 		}
+	}
+}
+
+// The renewal says when an account waiting after a failure may be tried again, in RFC 3339, and
+// leaves it out when none waits.
+func TestRenewSaysWhenToTryAgain(t *testing.T) {
+	f := newFixture(t, true)
+	r, err := f.run("push.renew", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := payload[map[string]any](t, r)["retry_at"]; ok {
+		t.Fatal("retry_at with none waiting")
+	}
+	f.svc.retryAt = time.Date(2026, 12, 12, 10, 15, 0, 0, time.UTC)
+	r, err = f.run("push.renew", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := payload[map[string]any](t, r)["retry_at"]; got != "2026-12-12T10:15:00Z" {
+		t.Fatalf("retry_at %v", got)
 	}
 }
 
@@ -353,6 +384,23 @@ func TestWithoutPushNothingIsOffered(t *testing.T) {
 	for _, c := range f.every()[1:] {
 		if _, err := f.run(c.name, c.params, true); code(err) != pushsvc.CodeNotOffered {
 			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+}
+
+// push.included hands the service whether push is included for the owner, yes and no alike.
+func TestPushIncludedIsHandedToTheService(t *testing.T) {
+	f := newFixture(t, true)
+	for _, c := range []struct {
+		param string
+		want  bool
+	}{{"yes", true}, {"no", false}} {
+		r, err := f.run("push.included", map[string]string{"included": c.param}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f.svc.included == nil || *f.svc.included != c.want || payload[map[string]bool](t, r)["included"] != c.want {
+			t.Fatalf("%s: told %v, answered %v", c.param, f.svc.included, r.Payload)
 		}
 	}
 }

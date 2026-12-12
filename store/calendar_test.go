@@ -814,7 +814,7 @@ func TestAFailedChangeMarksTheEvent(t *testing.T) {
 	f.must(f.s.DeleteEvent(ctx, id, wholeEvent))
 	sent := f.firstPending()
 	for want := 1; want <= 2; want++ {
-		if n, err := f.s.EventChangeAttempted(ctx, id, sent.Revision); err != nil || n != want {
+		if n, err := f.s.EventChangeAttempted(ctx, id, sent.Revision, time.Unix(int64(want)*600, 0), 10*time.Minute); err != nil || n != want {
 			t.Fatalf("attempts %d %v", n, err)
 		}
 	}

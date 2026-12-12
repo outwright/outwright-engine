@@ -132,6 +132,7 @@ func TestDeleteTakesAnUnlistedSubfolder(t *testing.T) {
 	// Another client makes a subfolder the daemon never listed.
 	h.imap.AddFolder("Old/Theirs", "")
 	must(t, h.store.DeleteFolder(ctx(), old.ID))
+	t.Logf("DEBUG %+v", h.pending())
 	must(t, s.RunActions(ctx()))
 	if got := h.serverPaths(); slices.Contains(got, "Old") || slices.Contains(got, "Old/Theirs") {
 		t.Fatalf("server %q", got)
@@ -298,40 +299,56 @@ func (h *harness) syncerWithFolders(told func(added, changed, removed []model.Fo
 	return s
 }
 
-// A folder change the server keeps putting off (UNAVAILABLE) is tried on each run, a try counted
-// once a minute, and given up and undone after maxAttempts of them: the account's folder editing is
-// never locked for good, nor given up after a burst of runs.
-func TestAFolderChangeTheServerKeepsPuttingOffIsGivenUp(t *testing.T) {
+// A folder change the server keeps putting off (UNAVAILABLE: a passing refusal) is tried on each
+// run and never given up, however long it lasts: the change waits, and goes once the server takes
+// it (#274).
+func TestAFolderChangeTheServerKeepsPuttingOffIsNeverGivenUp(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	now := fixedNow
-	s := NewSyncer(Config{Account: h.account, Store: h.store, Accounts: h.accounts, Lock: h.lock,
-		Now: func() time.Time { return now }, Journal: h.journal})
-	t.Cleanup(s.Retire)
-	must(t, s.SyncFolders(ctx()))
+	s := h.clockedSyncer(&now)
 	box := h.makeFolder("Box", nil)
-	h.imap.Refuse("CREATE", "Box", "NO [UNAVAILABLE]", 0)
-	for burst := range 2 * maxAttempts {
+	h.imap.Refuse("CREATE", "Box", "NO [UNAVAILABLE]", 4*maxAttempts)
+	for run := range 4 * maxAttempts {
 		_ = s.RunActions(ctx())
 		if len(h.pending()) != 1 {
-			t.Fatalf("run %d within a minute: given up", burst)
+			t.Fatalf("run %d, %v on: given up", run, now.Sub(fixedNow))
 		}
-	}
-	for run := 2; run < maxAttempts; run++ {
 		now = now.Add(2 * time.Minute)
+	}
+	if _, err := h.store.Folder(ctx(), box.ID); err != nil {
+		t.Fatalf("the folder went: %v", err)
+	}
+	must(t, s.RunActions(ctx()))
+	if got := h.serverPaths(); !slices.Contains(got, "Box") {
+		t.Fatalf("the server has %q", got)
+	}
+	if n := len(h.pending()); n != 0 {
+		t.Fatalf("%d still queued", n)
+	}
+}
+
+// A folder change the server keeps failing (SERVERBUG: often lasting, a maildir it may not write)
+// counts once an hour, and is given up and undone after maxAttempts such counts: the account's
+// later folder changes are never held for good behind it.
+func TestAFolderChangeTheServerKeepsFailingIsGivenUpAfterHourlyTries(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	now := fixedNow
+	s := h.clockedSyncer(&now)
+	box := h.makeFolder("Box", nil)
+	h.imap.Refuse("CREATE", "Box", "NO [SERVERBUG]", 0)
+	// Every ten minutes for the hours of all its counts but the last.
+	for run := range 6 * (maxAttempts - 1) {
 		_ = s.RunActions(ctx())
 		if len(h.pending()) != 1 {
-			t.Fatalf("try %d: given up early", run)
+			t.Fatalf("run %d, %v on: given up early", run, now.Sub(fixedNow))
 		}
+		now = now.Add(10 * time.Minute)
 	}
-	now = now.Add(2 * time.Minute)
-	err := s.RunActions(ctx())
-	var se *SyncError
-	if !errors.As(err, &se) || se.Code() != "folder_change_refused" {
-		t.Fatalf("the last run: %v", err)
-	}
+	_ = s.RunActions(ctx())
 	if _, err := h.store.Folder(ctx(), box.ID); !errors.Is(err, store.ErrNoSuchFolder) {
-		t.Fatalf("the folder stays: %v", err)
+		t.Fatalf("never given up, the folder stays: %v", err)
 	}
 	if n := len(h.pending()); n != 0 {
 		t.Fatalf("%d still queued", n)
@@ -339,6 +356,69 @@ func TestAFolderChangeTheServerKeepsPuttingOffIsGivenUp(t *testing.T) {
 	if got, _ := h.store.FolderRefusals(ctx(), h.account.ID); len(got) != 1 || got[0].Name != "Box" || !got[0].GaveUp {
 		t.Fatalf("refusals %+v, want Box given up", got)
 	}
+}
+
+// A NO the server marks as for now (INUSE, OVERQUOTA, LIMIT) is no refusal for good: the rename
+// keeps its tries, a minute apart, and is undone only after maxAttempts of them.
+func TestARenameRefusedForNowKeepsItsTries(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.imap.AddFolder("Work", "")
+	now := fixedNow
+	s := h.clockedSyncer(&now)
+	work := h.folderAt("Work")
+	h.imap.Refuse("RENAME", "Work", "NO [INUSE]", 0)
+	_, err := h.store.RenameFolder(ctx(), work.ID, "Jobs", "Jobs", nil, "")
+	must(t, err)
+	for try := 1; try < maxAttempts; try++ {
+		_ = s.RunActions(ctx())
+		if f, err := h.store.Folder(ctx(), work.ID); err != nil || f.Path != "Jobs" || len(h.pending()) != 1 {
+			t.Fatalf("try %d: undone early: %+v %v", try, f, err)
+		}
+		now = now.Add(2 * time.Minute)
+	}
+	_ = s.RunActions(ctx())
+	if f, err := h.store.Folder(ctx(), work.ID); err != nil || f.Path != "Work" || len(h.pending()) != 0 {
+		t.Fatalf("not undone after its tries: %+v %v", f, err)
+	}
+}
+
+// A delete waiting for an earlier change to mail in its folder is no failure of the server's: its
+// tries count a minute apart as before, and it is given up after maxAttempts of them.
+func TestADeleteWaitingBehindAChangeInItsFolderIsGivenUpAfterItsTries(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	h.imap.AddFolder("Old", "")
+	h.imap.Deliver(mail("keep me"), "Old")
+	now := fixedNow
+	s := h.clockedSyncer(&now)
+	old := h.folderAt("Old")
+	must(t, s.SyncFolder(ctx(), old.ID))
+	row := h.rowsIn(old.ID)[0]
+	h.imap.Refuse("SELECT", "Old", "NO [UNAVAILABLE]", 0)
+	h.enqueue(model.MoveTo(row.ID, h.folder(model.FolderInbox).ID))
+	must(t, h.store.DeleteFolder(ctx(), old.ID))
+	for try := 1; try < maxAttempts; try++ {
+		_ = s.RunActions(ctx())
+		if len(h.pending()) != 2 {
+			t.Fatalf("try %d: given up early", try)
+		}
+		now = now.Add(2 * time.Minute)
+	}
+	_ = s.RunActions(ctx())
+	if _, err := h.store.Folder(ctx(), old.ID); err != nil || len(h.pending()) != 1 {
+		t.Fatalf("the delete never given up: %v, %d queued", err, len(h.pending()))
+	}
+}
+
+// clockedSyncer is a syncer on the clock at now, the folders read.
+func (h *harness) clockedSyncer(now *time.Time) *Syncer {
+	h.t.Helper()
+	s := NewSyncer(Config{Account: h.account, Store: h.store, Accounts: h.accounts, Lock: h.lock,
+		Now: func() time.Time { return *now }, Journal: h.journal})
+	h.t.Cleanup(s.Retire)
+	must(h.t, s.SyncFolders(ctx()))
+	return s
 }
 
 // A refusal is kept for the owner, named as the change named the folder.
