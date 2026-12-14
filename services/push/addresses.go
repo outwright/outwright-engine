@@ -229,6 +229,7 @@ func (s *Service) rejoin(ctx context.Context, r Registration, m AddressedMethod,
 	sub, device, err := s.subscribed(ctx, token)
 	if err != nil {
 		if ctx.Err() == nil && isFinalRefusal(err) {
+			s.noteFailure(r.Account.ID, err)
 			var stored *relay.Device
 			if d, _, ok, err := s.device(ctx); err == nil && ok {
 				stored = &d
@@ -266,6 +267,7 @@ func (s *Service) rejoin(ctx context.Context, r Registration, m AddressedMethod,
 		defer cancel()
 		_ = s.removeRegistration(clean, sub.ID)
 		if ctx.Err() == nil && isFinalRefusal(err) {
+			s.noteFailure(r.Account.ID, err)
 			s.dropAddressed(ctx, r, &device)
 			return false
 		}

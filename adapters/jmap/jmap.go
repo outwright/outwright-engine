@@ -46,8 +46,15 @@ var (
 	ErrCannotCalculate = errors.New("jmap: cannot calculate changes")
 )
 
+// httpError is resp's status as an HTTPError.
+func httpError(resp *http.Response) *HTTPError {
+	return &HTTPError{Status: resp.StatusCode}
+}
+
 // HTTPError is a status the server answered that no other error names.
-type HTTPError struct{ Status int }
+type HTTPError struct {
+	Status int
+}
 
 func (e *HTTPError) Error() string { return fmt.Sprintf("jmap: answered HTTP %d", e.Status) }
 
@@ -574,6 +581,11 @@ func (c *Client) do(ctx context.Context, r request) ([]byte, string, error) {
 	}
 	resp, err := h.Do(req)
 	if err != nil {
+		if errors.Is(err, httpx.ErrNotSent) && req.Context().Err() == nil {
+			// Ended waiting out the server's pause, never sent, the caller still waiting: the
+			// server asking to wait. A caller that ended is cancelled, below.
+			return nil, "", &HTTPError{Status: http.StatusTooManyRequests}
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, "", ErrTimeout
 		}
@@ -588,7 +600,7 @@ func (c *Client) do(ctx context.Context, r request) ([]byte, string, error) {
 	case 401, 403:
 		return nil, "", ErrAuth
 	default:
-		return nil, "", &HTTPError{Status: resp.StatusCode}
+		return nil, "", httpError(resp)
 	}
 	data, err := httpx.ReadCapped(resp, int64(r.limit))
 	switch {

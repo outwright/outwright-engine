@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"sync"
@@ -77,7 +78,7 @@ type Config struct {
 	Log *slog.Logger
 	// Refresh brings a pushed account's mail in (Received); nil fetches nothing.
 	Refresh Refresher
-	// Journal keeps each push's note (Shown); nil notes nothing.
+	// Journal keeps each push's note (Shown) and each failure renewal meets; nil notes nothing.
 	Journal Journal
 }
 
@@ -189,15 +190,6 @@ func (s *Service) IsEnabled(ctx context.Context, account model.AccountID) bool {
 	return ok
 }
 
-// OffersPush is whether a method offers push for the account, or an address was issued for it:
-// push can be switched on only then.
-func (s *Service) OffersPush(ctx context.Context, a model.Account) bool {
-	if _, ok := s.issued(ctx, a.ID); ok {
-		return true
-	}
-	return s.offering(ctx, a) != nil
-}
-
 // SetupGuide is where the account's server side is set up, from the method the last Enable for
 // it tried; nothing is asked of the servers again.
 func (s *Service) SetupGuide(ctx context.Context, a model.Account) *url.URL {
@@ -282,11 +274,16 @@ func (s *Service) Enable(ctx context.Context, a model.Account) error {
 	if _, ok := s.registrationOf(ctx, a.ID); ok {
 		return nil
 	}
+	// Asked before the token: a server with no push is said at once, with no wait for APNs.
+	m := s.offering(ctx, a)
+	if m == nil {
+		return ErrUnsupported
+	}
 	token := s.currentToken()
 	if token == nil {
 		return ErrNoDeviceToken
 	}
-	return s.enableHeld(ctx, a, token, nil)
+	return s.enableHeld(ctx, a, token, m)
 }
 
 // enableHeld is Enable with the operation held, through using or else the first method that
@@ -570,7 +567,7 @@ func (s *Service) subscribed(ctx context.Context, token []byte) (relay.Subscript
 func (s *Service) subscribe(ctx context.Context, device relay.Device) (relay.Subscription, error) {
 	keyID, err := s.cfg.Attest.KeyID(ctx)
 	if err != nil {
-		return relay.Subscription{}, errAttestHere
+		return relay.Subscription{}, attestFailed(err)
 	}
 	var sub relay.Subscription
 	err = s.retrying(ctx, func() error {
@@ -580,7 +577,7 @@ func (s *Service) subscribe(ctx context.Context, device relay.Device) (relay.Sub
 		}
 		assertion, err := s.cfg.Attest.Assert(ctx, keyID, challenge)
 		if err != nil {
-			return errAttestHere
+			return attestFailed(err)
 		}
 		sub, err = s.cfg.Relay.Subscribe(ctx, challenge, assertion, device)
 		return err
@@ -600,7 +597,7 @@ func (s *Service) registeredDevice(ctx context.Context, token []byte) (relay.Dev
 	}
 	keyID, err := s.cfg.Attest.KeyID(ctx)
 	if err != nil {
-		return relay.Device{}, false, relay.ErrAttest
+		return relay.Device{}, false, fmt.Errorf("%w: %w", relay.ErrAttest, err)
 	}
 	err = s.retrying(ctx, func() error {
 		challenge, err := s.cfg.Relay.Challenge(ctx)
@@ -609,7 +606,7 @@ func (s *Service) registeredDevice(ctx context.Context, token []byte) (relay.Dev
 		}
 		attestation, err := s.cfg.Attest.Attest(ctx, keyID, challenge)
 		if err != nil {
-			return relay.ErrAttest
+			return fmt.Errorf("%w: %w", relay.ErrAttest, err)
 		}
 		device, err = s.cfg.Relay.RegisterDevice(ctx, keyID, attestation, challenge, token, s.cfg.Environment)
 		return err

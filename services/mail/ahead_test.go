@@ -588,8 +588,15 @@ func TestALimitAnsweredToABodyFetchStopsAhead(t *testing.T) {
 	c, _ := h.coordinator()
 	h.imap.ForgetServedCommands()
 	c.prefetch(ctx(), s)
-	if sets := bodySets(h.imap.ServedCommands()); len(sets) != 1 {
+	// The one fetch, sent again by the client retry.Tries times before the LIMIT is the service's.
+	sets := bodySets(h.imap.ServedCommands())
+	if len(sets) != lastingNo {
 		t.Fatalf("fetching ahead went on past the limit: %v", sets)
+	}
+	for _, set := range sets {
+		if !slices.Equal(set, sets[0]) {
+			t.Fatalf("fetching ahead asked for another message: %v", sets)
+		}
 	}
 	h.imap.ForgetServedCommands()
 	c.prefetch(ctx(), s)

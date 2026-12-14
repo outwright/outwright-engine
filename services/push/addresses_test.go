@@ -442,6 +442,15 @@ func TestIssuedWhoseSubscriptionWentBeforeActivationIsDropped(t *testing.T) {
 	}
 }
 
+// OffersPush is whether push can be switched on for the account: an address was issued for it, or
+// a method offers push (what Enable asks).
+func (s *Service) OffersPush(ctx context.Context, a model.Account) bool {
+	if _, ok := s.issued(ctx, a.ID); ok {
+		return true
+	}
+	return s.offering(ctx, a) != nil
+}
+
 // AddressOffered is whether an addressed method offers this account.
 func (s *Service) AddressOffered(ctx context.Context, a model.Account) bool {
 	return s.addressed(ctx, a) != nil

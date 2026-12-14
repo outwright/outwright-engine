@@ -200,7 +200,7 @@ var readMail = Tool{
 		{Name: "save", Kind: protocol.KindBool, Default: protocol.BoolNo,
 			Help: "With attachment: save it as a file in Outwright's folder in Downloads instead of being given its bytes; the answer is the file's path"},
 		{Name: "html", Kind: protocol.KindBool, Default: protocol.BoolNo,
-			Help: "The HTML as sent, besides the text, whose long links are written short: their links in full"},
+			Help: "The HTML as sent, besides the text, and every link in full, a plain-text mail's too (without it, long links are written short)"},
 		{Name: "headers", Kind: protocol.KindBool, Default: protocol.BoolNo,
 			Help: "Every header field the message came with, in its order (such as Received, Authentication-Results and List-Unsubscribe)"},
 	},
@@ -227,9 +227,14 @@ var readMail = Tool{
 			body = "markdown+html"
 		}
 		p := map[string]string{"body": body}
-		c.reshape = shortLinks
+		// Asked for the HTML as sent, every link is given whole, a plain-text mail's included.
+		links := shortLinks
+		if c.Yes("html") {
+			links = func(v any) any { return v }
+		}
+		c.reshape = links
 		if !c.Yes("headers") {
-			c.reshape = func(v any) any { return shortLinks(withoutHeaders(v)) }
+			c.reshape = func(v any) any { return links(withoutHeaders(v)) }
 		}
 		if c.Has("id") {
 			p["id"] = c.Arg("id")

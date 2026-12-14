@@ -24,20 +24,23 @@ func NewHTTPClient(o lineconn.Options) *http.Client {
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-	return httpx.New(httpx.Config{Dial: timeout, Header: timeout, Total: 5 * timeout, RootCAs: o.RootCAs})
+	return httpx.New(httpx.Config{Protocol: "graph", Dial: timeout, Header: timeout, Total: 5 * timeout, RootCAs: o.RootCAs})
 }
 
-// fetched is one answer: its status, its Retry-After header as sent, and its body.
+// fetched is one answer: its status and its body.
 type fetched struct {
-	status     int
-	retryAfter string
-	body       []byte
+	status int
+	body   []byte
 }
 
 // cappedFetch sends one request and is its answer with at most limit bytes of body; past the
-// limit it is KindTooLarge, a transport failure KindNet (with the context's error when it ended).
+// limit it is KindTooLarge, a transport failure KindNet (with the context's error when it ended),
+// and a call that ended while it waited out Graph's pause, never sent, KindThrottled.
 func cappedFetch(ctx context.Context, c *http.Client, req *http.Request, limit int) (fetched, error) {
 	resp, err := c.Do(req)
+	if errors.Is(err, httpx.ErrNotSent) {
+		return fetched{}, &Error{Kind: KindThrottled, Err: ctx.Err()}
+	}
 	if err != nil {
 		return fetched{}, netErr(ctx)
 	}
@@ -49,7 +52,7 @@ func cappedFetch(ctx context.Context, c *http.Client, req *http.Request, limit i
 	case err != nil:
 		return fetched{}, netErr(ctx)
 	}
-	return fetched{status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After"), body: body}, nil
+	return fetched{status: resp.StatusCode, body: body}, nil
 }
 
 // netErr is KindNet, carrying the context's error when it ended (never the transport's, which

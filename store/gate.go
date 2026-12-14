@@ -230,16 +230,24 @@ func (s *Store) checkpoint(ctx context.Context, mode string) error {
 const maxHold = 20 * time.Millisecond
 
 // The rows a group of a bulk write takes: the first, and the least and most it adapts between. The
-// least is one: a message deleted costs its search entry's secure delete, milliseconds on a large
-// store, so a few rows may already take the whole bound.
+// first is small, as what a row of a new operation costs is not known yet: a message deleted
+// costs its search entry's secure delete, milliseconds on a large store, so a few rows may
+// already take the whole bound.
 const (
-	firstGroup = 500
+	firstGroup = 16
 	minGroup   = 1
 	maxGroup   = 4096
 )
 
-// groupSizer is how many rows the next group of a bulk write takes, following how long groups
-// took: halved after one over half of maxHold, doubled after one under an eighth of it, between
+// groupAim is how long a group of a bulk write is sized to take: a quarter of maxHold, so one
+// that costs twice what the last did still ends within half of it.
+const groupAim = maxHold / 4
+
+// groupGrowth is the most a group grows over the last: a quick group may have been quick by luck.
+const groupGrowth = 4
+
+// groupSizer is how many rows the next group of a bulk write takes, from what a row of the last
+// group cost: as many as groupAim takes at that cost, at most groupGrowth times the last, between
 // lo and hi.
 type groupSizer struct {
 	mu     sync.Mutex
@@ -259,20 +267,43 @@ func (g *groupSizer) size() int {
 	return g.rows
 }
 
-// group runs one group, timed, and sizes the next by how long it took.
-func (g *groupSizer) group(run func() error) error {
+// sizerKey names a bulk write's sizer: its class and its operation.
+type sizerKey struct {
+	class writeClass
+	op    string
+}
+
+// sizer is the group sizer of op's bulk writes in class c, made the first time it is asked for.
+func (s *Store) sizer(c writeClass, op string) *groupSizer {
+	s.sizersMu.Lock()
+	defer s.sizersMu.Unlock()
+	k := sizerKey{class: c, op: op}
+	g, ok := s.sizers[k]
+	if !ok {
+		if s.sizers == nil {
+			s.sizers = map[sizerKey]*groupSizer{}
+		}
+		g = s.newSizer()
+		s.sizers[k] = g
+	}
+	return g
+}
+
+// group runs one group of rows rows, timed, and sizes the next from what a row of it cost.
+func (g *groupSizer) group(rows int, run func() error) error {
 	start := g.now()
 	err := run()
 	took := g.now().Sub(start)
+	rows = max(rows, 1)
+	most := rows * groupGrowth
+	next := most
+	if took > 0 {
+		// In floating point: rows × groupAim overflows nothing there, and the clamp below bounds it.
+		next = int(min(float64(most), float64(rows)*float64(groupAim)/float64(took)))
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	switch {
-	case took > maxHold/2:
-		g.rows /= 2
-	case took < maxHold/8:
-		g.rows *= 2
-	}
-	g.rows = min(max(g.rows, g.lo), g.hi)
+	g.rows = min(max(next, g.lo), g.hi)
 	return err
 }
 

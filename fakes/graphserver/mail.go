@@ -103,8 +103,8 @@ type mail struct {
 	uploads     map[string]*upload
 	// uploadHost, when set, is the host upload sessions name (https, no port).
 	uploadHost string
-	// refuseSend is the failure the next send answers, after nothing is sent.
-	refuseSend *Failure
+	// refuseSend is the failures the next sends answer, in order, each sending nothing.
+	refuseSend []Failure
 	// loseSend: the next send is neither carried out nor answered.
 	loseSend bool
 	// outboxHolds: a send's copy waits in the Outbox, not yet in Sent Items.
@@ -195,20 +195,21 @@ func (s *Server) UploadsOn(host string) {
 	s.uploadHost = host
 }
 
-// RefuseNextSend makes the next send (sendMail, or a draft's send) answer f and send nothing.
+// RefuseNextSend makes the next send (sendMail, or a draft's send) answer f and send nothing
+// (several queue up).
 func (s *Server) RefuseNextSend(f Failure) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.refuseSend = &f
+	s.refuseSend = append(s.refuseSend, f)
 }
 
-// refusedSend is the refusal queued for a send, once.
+// refusedSend is the first refusal queued for a send, taken off the queue.
 func (s *Server) refusedSend() (response, bool) {
-	if s.refuseSend == nil {
+	if len(s.refuseSend) == 0 {
 		return response{}, false
 	}
-	f := *s.refuseSend
-	s.refuseSend = nil
+	f := s.refuseSend[0]
+	s.refuseSend = s.refuseSend[1:]
 	return failed(f), true
 }
 

@@ -330,6 +330,22 @@ func TestReadMailShortensLongLinks(t *testing.T) {
 	}
 }
 
+// A plain-text mail has no HTML to keep a long link whole: asked for the HTML as sent, read_mail
+// gives the text's links in full instead.
+func TestReadMailGivesAPlainTextMailsLinksInFullWithHTML(t *testing.T) {
+	long := "https://example.org/api/support/reports/" + strings.Repeat("a", 80)
+	cs, _ := openSession(t, map[string]protocol.Event{"mail.read": ok(`{"messages":[{"id":"m1","text":"Diagnostics: ` + long + `"}]}`)})
+	var got struct {
+		Result struct {
+			Messages []struct{ Text string } `json:"messages"`
+		} `json:"result"`
+	}
+	structured(t, call(t, cs, "read_mail", map[string]any{"id": "m1", "html": true}), &got)
+	if body := unframe(t, got.Result.Messages[0].Text); !strings.Contains(body, long) {
+		t.Errorf("the link is not whole: %s", body)
+	}
+}
+
 // An empty field, a no, a reply-to that is the sender and a folder of no kind of its own are
 // left out.
 func TestEmptyAndRepeatedFieldsAreLeftOut(t *testing.T) {

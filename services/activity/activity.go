@@ -39,6 +39,7 @@ const (
 	WaitBackoff    Wait = "backoff"
 	WaitNetwork    Wait = "network"
 	WaitSetting    Wait = "setting"
+	WaitSignIn     Wait = "sign_in"
 )
 
 // Area is the part of an account a piece of work is in when it is in no one folder.

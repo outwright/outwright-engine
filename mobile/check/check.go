@@ -20,6 +20,7 @@ import (
 	_ "github.com/outwright/outwright-engine/adapters/mime"
 	_ "github.com/outwright/outwright-engine/adapters/oauth"
 	_ "github.com/outwright/outwright-engine/adapters/relay"
+	_ "github.com/outwright/outwright-engine/adapters/retry"
 	_ "github.com/outwright/outwright-engine/adapters/setup"
 	_ "github.com/outwright/outwright-engine/adapters/smtp"
 	_ "github.com/outwright/outwright-engine/adapters/vcard"

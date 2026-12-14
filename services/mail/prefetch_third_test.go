@@ -157,7 +157,8 @@ func (c *countingSyncer) asked(folder model.FolderID, st *store.Store) int {
 	return n
 }
 
-// Passes of two accounts at once keep the total between them, give or take one message each.
+// Passes of two accounts at once keep the total between them, give or take one message each. The
+// accounts are on two servers: two on one take turns (TestAccountsOnOneServerTakeTurnsFetchingAhead).
 func TestPassesOfTwoAccountsAtOnceKeepTheTotal(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
@@ -173,7 +174,9 @@ func TestPassesOfTwoAccountsAtOnceKeepTheTotal(t *testing.T) {
 		mine = append(mine, heldRow{kind: kind, uid: uint32(i + 1), days: float64(i + 1), read: i%3 != 0})
 	}
 	h.hold(mine...)
-	other := model.NewAccount(model.NewAccountID(), "bo@example.org", h.account.IMAP, h.account.SMTP)
+	elsewhere := h.account.IMAP
+	elsewhere.Host = "mail.example.org"
+	other := model.NewAccount(model.NewAccountID(), "bo@example.org", elsewhere, h.account.SMTP)
 	must(t, h.store.SaveAccount(ctx(), other))
 	must(t, h.store.ReplaceFolders(ctx(), other.ID, []model.Folder{
 		{Account: other.ID, Path: "INBOX", Name: "Inbox", Kind: model.FolderInbox, UIDValidity: 1}}))

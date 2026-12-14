@@ -173,7 +173,7 @@ func TestABodyFoundHeldDoesNotStartTheUnfitPausesOver(t *testing.T) {
 	clock := &testClock{now: fixedNow}
 	c, _ := h.coordinator(clock.shape)
 	c.prefetch(ctx(), s)
-	clock.add(prefetchBackoff)
+	clock.add(unfitBackoff)
 	h.hold(heldRow{kind: model.FolderInbox, uid: 9, days: 0.5})
 	c.prefetch(ctx(), &heldMeanwhile{s})
 	c.mu.Lock()

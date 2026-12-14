@@ -170,7 +170,9 @@ func TestAGraphChangeGraphKeepsPuttingOffNeverFails(t *testing.T) {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			h, s, c := graphRenamed(t)
 			for range 3 * serverAttempts {
-				h.graph.FailNext(status)
+				for range lastingPost(status) {
+					h.graph.FailNext(status)
+				}
 				_ = s.RunChanges(h.ctx)
 				c.pass(time.Hour)
 			}

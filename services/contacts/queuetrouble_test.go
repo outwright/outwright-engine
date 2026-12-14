@@ -50,7 +50,7 @@ func TestADAVContactChangeTheServerKeepsPuttingOffNeverFails(t *testing.T) {
 	for _, status := range []int{503, 429, 408} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			h, s, c := queuedEditOnAClock(t)
-			h.server.FailWrites(status, 3*serverAttempts)
+			h.server.FailWrites(status, 3*serverAttempts*lasting(status))
 			for range 3 * serverAttempts {
 				_ = s.RunChanges(h.ctx)
 				c.pass(time.Hour)
@@ -141,7 +141,9 @@ func TestAGraphContactChangeGraphKeepsPuttingOffNeverFails(t *testing.T) {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			h, s := graphEdited(t)
 			for range 3 * serverAttempts {
-				h.graph.FailNext(status)
+				for range lastingPost(status) {
+					h.graph.FailNext(status)
+				}
 				_ = s.RunChanges(h.ctx)
 				h.clock.offset.Add(int64(11 * time.Minute))
 			}

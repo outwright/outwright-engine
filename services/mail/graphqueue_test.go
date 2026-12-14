@@ -593,7 +593,9 @@ func TestAGraphSendIsNotedAsRetriedOnlyWhenItWillBe(t *testing.T) {
 		g := newGraphMail(t)
 		s := g.queueOn(nil)
 		g.enqueue(model.Send(g.draft(0)))
-		g.graph.RefuseNextSend(c.failure)
+		for range lasting(c.failure.Status) {
+			g.graph.RefuseNextSend(c.failure)
+		}
 		_ = s.RunActions(ctx())
 		if got := g.journal.retried(); !slices.Equal(got, []bool{c.retried}) {
 			t.Errorf("%d %s: noted %v, codes %v", c.failure.Status, c.failure.Code, got, g.journal.sends())
@@ -978,7 +980,9 @@ func TestALostDraftSendThrottledWhenTriedAgainIsSentOnce(t *testing.T) {
 	if err := s.RunActions(ctx()); err == nil {
 		t.Fatal("the lost answer went unnoticed")
 	}
-	throttles := 2
+	// The test's HTTP client (uploads) sends each request once: its one throttle reaches the
+	// service.
+	throttles := 1
 	answersFirst(s, func(r *http.Request) *http.Response {
 		if throttles > 0 && isSend(r) {
 			throttles--
@@ -1015,7 +1019,8 @@ func TestADraftLeftByAnEarlierTryIsNotTakenForTheOwners(t *testing.T) {
 	g.uploads(s)
 	id := g.largeDraft(bytes.Repeat([]byte("0123456789abcdef"), 3_300_000/16))
 	g.enqueue(model.Send(id))
-	sends, deletes := 2, 1
+	// The test's HTTP client (uploads) sends each request once: each throttle reaches the service.
+	sends, deletes := 1, 1
 	answersFirst(s, func(r *http.Request) *http.Response {
 		switch {
 		case sends > 0 && isSend(r):
@@ -1056,7 +1061,8 @@ func TestADraftLeftByAFailedTryIsTakenAwayByTheNext(t *testing.T) {
 	g.uploads(s)
 	id := g.largeDraft(bytes.Repeat([]byte("0123456789abcdef"), 3_300_000/16))
 	g.enqueue(model.Send(id))
-	sends, deletes := 2, 1
+	// The test's HTTP client (uploads) sends each request once: each throttle reaches the service.
+	sends, deletes := 1, 1
 	answersFirst(s, func(r *http.Request) *http.Response {
 		switch {
 		case sends > 0 && isSend(r):

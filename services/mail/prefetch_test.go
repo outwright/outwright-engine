@@ -178,7 +178,6 @@ func TestFetchingAheadStopsWhenTheServerAsksToWaitAndGoesOnFromThereNextTime(t *
 	for name, stop := range map[string]error{
 		"unavailable": &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind: imap.KindUnavailable, Code: "UNAVAILABLE"}},
 		"lost":        &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind: imap.KindNet}},
-		"sign-in":     &SyncError{Kind: KindNeedsSignIn},
 		// A NO the server says itself, a limit or a quota, is no failure of one message.
 		"limit": &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind: imap.KindNo, Code: "LIMIT", Text: "Too much downloaded"}},
 		"alert": &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind: imap.KindNo, Code: "ALERT", Text: "Bandwidth exceeded"}},
@@ -209,7 +208,7 @@ func TestFetchingAheadStopsWhenTheServerAsksToWaitAndGoesOnFromThereNextTime(t *
 			if got := s.askedFor(); len(got) != 0 {
 				t.Fatalf("asked again at once after the stop: %v", got)
 			}
-			clock.add(prefetchBackoff)
+			clock.add(time.Second)
 			c.prefetch(ctx(), s)
 			if got, want := s.askedFor(), ids[1:]; !slices.Equal(got, want) {
 				t.Fatalf("the next time fetched %v, want %v", got, want)

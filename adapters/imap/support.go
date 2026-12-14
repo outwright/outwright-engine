@@ -17,14 +17,19 @@ func failure(done *completion) error {
 	if done.status == statusBad {
 		return &Error{Kind: KindBad, Text: done.text}
 	}
-	code := ""
-	if ws := words(done.code); done.hasCode && len(ws) > 0 && len(ws[0]) <= maxCode {
-		code = upper(ws[0])
-	}
+	code := responseCode(done.code, done.hasCode)
 	if code == "UNAVAILABLE" || code == "SERVERBUG" {
 		return &Error{Kind: KindUnavailable, Text: done.text, Code: code}
 	}
 	return &Error{Kind: KindNo, Text: done.text, Code: code}
+}
+
+// responseCode is a response code's name, upper case; empty for none or one past maxCode.
+func responseCode(code string, hasCode bool) string {
+	if ws := words(code); hasCode && len(ws) > 0 && len(ws[0]) <= maxCode {
+		return upper(ws[0])
+	}
+	return ""
 }
 
 // maxCode is the longest response code a NO keeps.

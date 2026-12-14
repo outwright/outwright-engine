@@ -18,7 +18,7 @@ import (
 
 // smallFillGroups has the store's fill take groups of n rows or threads.
 func smallFillGroups(s *Store, n int) {
-	s.groups[classUpkeep] = &groupSizer{rows: n, lo: n, hi: n, now: time.Now}
+	fixGroups(s, n)
 }
 
 // fillProgress is each account's fill: the thread it passed, and whether it is done and cleared.

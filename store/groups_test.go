@@ -15,39 +15,75 @@ import (
 	"github.com/outwright/outwright-engine/model"
 )
 
-// A group's size follows how long groups take: halved after a slow one, doubled after a quick
-// one, never under the least or over the most.
-func TestGroupSizerAdapts(t *testing.T) {
+// A group's next size follows what a row of the last one cost, aiming at a quarter of the bound:
+// a group far over it shrinks in proportion, one far under grows, at most fourfold, never under
+// the least or over the most. A new operation's first group is small.
+func TestGroupSizerSizesFromWhatARowCost(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	clock := func() time.Time { return now }
-	g := newGroupSizer(clock)
-	took := func(d time.Duration) { _ = g.group(func() error { now = now.Add(d); return nil }) }
+	if got := newGroupSizer(clock).size(); got > 16 {
+		t.Fatalf("a new operation's first group is %d rows, want at most 16", got)
+	}
+	g := &groupSizer{rows: 1000, lo: minGroup, hi: maxGroup, now: clock}
+	took := func(rows int, d time.Duration) { _ = g.group(rows, func() error { now = now.Add(d); return nil }) }
 
-	first := g.size()
-	took(maxHold) // over half the bound: halved
-	if got := g.size(); got != first/2 {
-		t.Fatalf("after a slow group %d rows, want %d", got, first/2)
+	took(1000, 2*maxHold) // eight times the aim: an eighth of the rows
+	if got := g.size(); got != 125 {
+		t.Fatalf("after a group eight times over %d rows, want 125", got)
 	}
-	took(maxHold / 4) // between: kept
-	if got := g.size(); got != first/2 {
-		t.Fatalf("after a group in bounds %d rows, want %d", got, first/2)
+	took(125, maxHold/4) // on the aim: kept
+	if got := g.size(); got != 125 {
+		t.Fatalf("after a group on the aim %d rows, want 125", got)
 	}
-	took(maxHold / 16) // under an eighth: doubled
-	if got := g.size(); got != first {
-		t.Fatalf("after a quick group %d rows, want %d", got, first)
+	took(125, maxHold/400) // a hundredth of the aim: fourfold at most
+	if got := g.size(); got != 500 {
+		t.Fatalf("after a quick group %d rows, want 500", got)
 	}
-	for range 30 {
-		took(time.Second)
-	}
+	took(500, 100*time.Second)
 	if got := g.size(); got != minGroup {
-		t.Fatalf("after slow groups %d rows, want the least, %d", got, minGroup)
+		t.Fatalf("after a very slow group %d rows, want the least, %d", got, minGroup)
 	}
 	for range 30 {
-		took(0)
+		took(g.size(), 0)
 	}
 	if got := g.size(); got != maxGroup {
 		t.Fatalf("after quick groups %d rows, want the most, %d", got, maxGroup)
 	}
+}
+
+// A removal's first group is small, however large the owner's cheap bulk writes have grown
+// their own: a message deleted costs far more than one sorted, so a size learned from another
+// write would hold the write gate for minutes on a phone.
+func TestARemovalsFirstGroupIsSmallAfterCheapWritesGrewTheirs(t *testing.T) {
+	ctx := OwnerFirst(context.Background())
+	s := largeStore(t)
+	frozen := time.Unix(1_700_000_000, 0)
+	s.sizersMu.Lock()
+	s.sizers, s.newSizer = nil, func() *groupSizer { return newGroupSizer(func() time.Time { return frozen }) }
+	s.sizersMu.Unlock()
+	p := places(t, s)
+	const sender = "bulk@example.org"
+	addMail(t, s, p[1].folders["INBOX"].ID, 450, 900_000, sender, "bulk", model.InboxFocused)
+	for i := range 6 {
+		class := model.InboxOther
+		if i%2 == 1 {
+			class = model.InboxFocused
+		}
+		mustOK(t, s.SetOverride(ctx, sender, class))
+	}
+	w := watch(s)
+	mustOK(t, s.RemoveAccount(ctx, p[0].account))
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, e := range w.seen {
+		if e.Op == "remove account" && e.Rows > 0 {
+			if e.Rows > 16 {
+				t.Fatalf("the removal's first group held %d rows, want at most 16", e.Rows)
+			}
+			return
+		}
+	}
+	t.Fatal("the removal wrote no group")
 }
 
 // largeStore is a store of three accounts, each with an Inbox, Sent, Archive and two folders of
@@ -73,9 +109,7 @@ func largeStore(t *testing.T) *Store {
 			addMail(t, s, f.ID, n, 1, fmt.Sprintf("p%d@example.org", k), fmt.Sprintf("a%d-%s", i, f.Path), model.InboxFocused)
 		}
 	}
-	for c := range s.groups {
-		s.groups[c] = &groupSizer{rows: 100, lo: 100, hi: 100, now: time.Now}
-	}
+	fixGroups(s, 100)
 	return s
 }
 
@@ -413,4 +447,12 @@ func TestBulkPathsRunInGroups(t *testing.T) {
 			t.Error("the folder was not numbered anew")
 		}
 	})
+}
+
+// fixGroups has every bulk write of the store take groups of n rows.
+func fixGroups(s *Store, n int) {
+	s.sizersMu.Lock()
+	defer s.sizersMu.Unlock()
+	s.sizers = nil
+	s.newSizer = func() *groupSizer { return &groupSizer{rows: n, lo: n, hi: n, now: time.Now} }
 }

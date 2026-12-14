@@ -73,6 +73,9 @@ type aheadAsk struct {
 	Yield <-chan struct{}
 	Admit func(id model.MessageID) aheadVerdict
 	Each  func(id model.MessageID, k kept, err error) bool
+	// Turn waits for the server's turn at fetching ahead before each fetch, never while the
+	// account itself gives way: ok is false when ctx ended first, and end gives the turn back.
+	Turn func(ctx context.Context) (end func(), ok bool)
 }
 
 func (a aheadAsk) admit(id model.MessageID) aheadVerdict {
@@ -80,6 +83,14 @@ func (a aheadAsk) admit(id model.MessageID) aheadVerdict {
 		return aheadTake
 	}
 	return a.Admit(id)
+}
+
+// turn waits for the server's turn (Turn); a nil Turn is always this account's.
+func (a aheadAsk) turn(ctx context.Context) (end func(), ok bool) {
+	if a.Turn == nil {
+		return func() {}, true
+	}
+	return a.Turn(ctx)
 }
 
 func (a aheadAsk) each(id model.MessageID, k kept, err error) bool {
@@ -113,7 +124,12 @@ func aheadOneByOne(ctx context.Context, ids []model.MessageID, ask aheadAsk,
 		case aheadStop:
 			return fetched, errAheadStopped
 		}
+		end, ok := ask.turn(ctx)
+		if !ok {
+			return fetched, nil
+		}
 		k, err := fetch(ctx, id, ask.Limit)
+		end()
 		if err == nil && len(k.ids) > 0 {
 			fetched++
 		}
@@ -161,12 +177,18 @@ func (s *Syncer) FetchAhead(ctx context.Context, folder model.FolderID, ids []mo
 		if len(set) == 0 {
 			continue
 		}
+		// The server's turn is waited for only now: giving way above holds no other account up.
+		end, ok := ask.turn(ctx)
+		if !ok {
+			return fetched, &SyncError{Kind: KindCancelled, Err: ctx.Err()}
+		}
 		var n int
 		if len(set) == 1 && sizeOf(set[0]) > s.aheadBudget() {
 			n, err = s.aheadLarge(ctx, set[0], ask)
 		} else {
 			n, err = s.fetchSet(ctx, f, set, ask)
 		}
+		end()
 		fetched += n
 		if err != nil {
 			return fetched, err

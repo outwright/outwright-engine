@@ -62,9 +62,6 @@ type Error struct {
 	Kind Kind
 	// Status is the HTTP status, for KindStatus and KindThrottled.
 	Status int
-	// RetryAfter is whether a throttle's answer asked to come back after a while (a Retry-After
-	// header): the server did not take the call.
-	RetryAfter bool
 	// Code is the error body's error.code, at most maxErrorCode of its letters, digits, dots,
 	// dashes and underscores; empty when it had none or another character. It is not in Error().
 	Code string
@@ -127,8 +124,9 @@ var (
 func fail(k Kind) error { return &Error{Kind: k} }
 
 // MayHaveBeenDone is whether a failed call may still have been carried out: its answer lost, or
-// a server failure (5xx) that may have come after the server took it. A 503 or 429 that asks to
-// come back after a while (Retry-After) did not take it, nor did any other refusal.
+// a server failure (5xx, a 503 too, Retry-After or not: a gateway may answer so after the server
+// behind it took the call) that may have come after the server took it. A 429 did not take it,
+// nor did any other refusal, nor a call never sent.
 func MayHaveBeenDone(err error) bool {
 	var e *Error
 	if !errors.As(err, &e) {
@@ -140,7 +138,7 @@ func MayHaveBeenDone(err error) bool {
 	case KindStatus:
 		return e.Status >= 500
 	case KindThrottled:
-		return e.Status == 503 && !e.RetryAfter
+		return e.Status == 503
 	}
 	return false
 }

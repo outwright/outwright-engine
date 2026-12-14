@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -617,34 +616,6 @@ func TestFetchingAheadIsOnePieceAFolderAcrossBatches(t *testing.T) {
 	}
 	if w := seen[i]; w.Done != n-1 || w.Total != n || w.PerMinute == 0 {
 		t.Errorf("fetching ahead at %d of %d, %d a minute; want %d of %d and a rate", w.Done, w.Total, w.PerMinute, n-1, n)
-	}
-}
-
-// A server that asks to wait (NO [UNAVAILABLE]) is told to the broker once: for a while sync and
-// fetching ahead borrow nothing (ErrThrottled, the server not asked again), while the owner's opens
-// go on.
-func TestAServerAskingToWaitThrottlesTheBackground(t *testing.T) {
-	t.Parallel()
-	h := newHarness(t)
-	h.deliverMany(2, 6000)
-	s := h.budgetSyncer(4)
-	rows := h.rows(model.FolderInbox)
-	h.imap.Refuse("SELECT", "INBOX", "NO [UNAVAILABLE] Try again later", 1)
-	if err := s.SyncFolder(ctx(), rows[0].Folder); !asksToWait(err) {
-		t.Fatalf("the sync the server refused: %v", err)
-	}
-	h.imap.ForgetServedCommands()
-	if err := s.SyncFolder(ctx(), rows[0].Folder); !errors.Is(err, ErrThrottled) {
-		t.Errorf("a sync while the server asked to wait: %v", err)
-	}
-	if _, err := s.FetchAhead(ctx(), rows[0].Folder, []model.MessageID{rows[0].ID}, aheadAsk{Limit: 1 << 20}); !errors.Is(err, ErrThrottled) {
-		t.Errorf("fetching ahead while the server asked to wait: %v", err)
-	}
-	if n := selectsOf(h.imap.ServedCommands(), "INBOX"); n != 0 {
-		t.Errorf("the server was asked %d times while it asked to wait", n)
-	}
-	if _, err := s.TakeBody(ctx(), rows[1].ID); err != nil {
-		t.Errorf("the owner's open while the server asked to wait: %v", err)
 	}
 }
 

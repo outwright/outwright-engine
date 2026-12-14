@@ -13,40 +13,18 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/fakes/graphserver"
 )
-
-// waits records what the client waited for, and waits for nothing.
-type waits struct {
-	mu   sync.Mutex
-	took []time.Duration
-}
-
-func (w *waits) sleep(_ context.Context, d time.Duration) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.took = append(w.took, d)
-	return nil
-}
-
-func (w *waits) all() []time.Duration {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return slices.Clone(w.took)
-}
 
 // withMail is a fake Graph and a client whose waits are recorded.
 func withMail(t *testing.T) (*graphserver.Server, *Client, *waits) {
 	t.Helper()
-	server, client, _ := withGraph(t)
-	w := &waits{}
-	client.sleep = w.sleep
+	server, client, _, w := withGraphWaits(t)
 	return server, client, w
 }
 
@@ -293,6 +271,9 @@ func TestMailHeadersBatchesTwentyWithPreferInEach(t *testing.T) {
 	}
 }
 
+// A throttled $batch sub-request is asked again once its Retry-After is waited out, however long,
+// and again while it is throttled, at most retry.Tries times; throttled still, the call is
+// KindThrottled.
 func TestABatchSubAnswerThrottledIsRetried(t *testing.T) {
 	server, client, w := withMail(t)
 	inbox := server.AddMailFolder(graphserver.MailFolder{Name: "Inbox", WellKnown: "inbox"})
@@ -303,41 +284,53 @@ func TestABatchSubAnswerThrottledIsRetried(t *testing.T) {
 	if err != nil || len(headers) != 3 {
 		t.Fatalf("got %d, %v", len(headers), err)
 	}
-	if got := w.all(); !slices.Equal(got, []time.Duration{maxRetryAfter}) {
+	if got := w.all(); !slices.Equal(got, []time.Duration{time.Hour}) {
 		t.Errorf("waited %v", got)
 	}
 
-	server.ThrottleBatch(100, "1")
+	server.ThrottleBatch(10, "1")
+	if headers, err := client.MailHeaders(context.Background(), ids); err != nil || len(headers) != 3 {
+		t.Errorf("throttled again and again: %d, %v", len(headers), err)
+	}
+	server.ThrottleBatch(3*(retry.Tries+1), "1")
 	_, err = client.MailHeaders(context.Background(), ids)
 	var e *Error
 	if !errors.As(err, &e) || e.Kind != KindThrottled || !e.Retryable() {
-		t.Errorf("throttled again: %v", err)
+		t.Errorf("throttled past the tries: %v", err)
 	}
 }
 
-// Each $batch of a call throttled once waits; together the waits of one call stay within the
-// longest single wait, so a call never holds the account for many minutes.
-func TestThrottledBatchesWaitAtMostOneLongWaitPerCall(t *testing.T) {
+// Sub-requests throttled again and again without a Retry-After wait longer each time, though the
+// $batch around them is answered: the backoff grows as for any ask to wait.
+func TestABatchThrottledAgainWithoutRetryAfterWaitsLongerEachTime(t *testing.T) {
 	server, client, w := withMail(t)
 	inbox := server.AddMailFolder(graphserver.MailFolder{Name: "Inbox", WellKnown: "inbox"})
-	var ids []string
-	for i := range 3 * batchSize {
-		ids = append(ids, server.PutMail(inbox, mailOn(fmt.Sprintf("m%d", i), day)))
+	ids := []string{server.PutMail(inbox, mailOn("a", day))}
+	server.ThrottleBatch(3, "")
+	if headers, err := client.MailHeaders(context.Background(), ids); err != nil || len(headers) != 1 {
+		t.Fatalf("got %d, %v", len(headers), err)
 	}
-	for i := 0; i < len(ids); i += batchSize {
-		server.FailSubRequestFor(ids[i], graphserver.Failure{Status: 429, RetryAfter: "3600"})
+	got := w.all()
+	if len(got) != 3 || got[2] <= got[0] {
+		t.Errorf("waited %v, want three waits, the last longer than the first", got)
 	}
-	_, err := client.MailHeaders(context.Background(), ids)
+}
+
+// A call whose context ends while a throttled sub-request waits ends with the context's error.
+func TestABatchWaitingOutAThrottleEndsWithItsContext(t *testing.T) {
+	server, client, _ := withMail(t)
+	inbox := server.AddMailFolder(graphserver.MailFolder{Name: "Inbox", WellKnown: "inbox"})
+	ids := []string{server.PutMail(inbox, mailOn("a", day))}
+	ctx, cancel := context.WithCancel(context.Background())
+	client.waits.After = func(time.Duration, func()) func() bool {
+		cancel()
+		return func() bool { return true }
+	}
+	server.ThrottleBatch(1, "3600")
+	_, err := client.MailHeaders(ctx, ids)
 	var e *Error
-	if !errors.As(err, &e) || e.Kind != KindThrottled {
-		t.Errorf("throttled in every batch: %v", err)
-	}
-	var total time.Duration
-	for _, d := range w.all() {
-		total += d
-	}
-	if total > maxRetryAfter {
-		t.Errorf("waited %v in all", total)
+	if !errors.As(err, &e) || e.Kind != KindNet || !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v", err)
 	}
 }
 
@@ -564,32 +557,6 @@ func TestEveryMailCallAsksImmutableIDsAndPageSize(t *testing.T) {
 	}
 	if listings < 5 {
 		t.Errorf("%d listings", listings)
-	}
-}
-
-func TestRetryAfterIsCapped(t *testing.T) {
-	server, client, w := withMail(t)
-	inbox := server.AddMailFolder(graphserver.MailFolder{Name: "Inbox", WellKnown: "inbox"})
-	m := mailOn("a", day)
-	m.MIME = []byte("Subject: a\r\n\r\nbody")
-	id := server.PutMail(inbox, m)
-	server.FailNextWith(graphserver.Failure{Status: 429, RetryAfter: "3600"})
-	if _, err := client.MailMIME(context.Background(), id, 1<<20); err != nil {
-		t.Fatalf("after a long Retry-After: %v", err)
-	}
-	server.FailNextWith(graphserver.Failure{Status: 503, RetryAfter: "soon"})
-	if _, err := client.MailMIME(context.Background(), id, 1<<20); err != nil {
-		t.Fatalf("after a garbage Retry-After: %v", err)
-	}
-	if got := w.all(); !slices.Equal(got, []time.Duration{maxRetryAfter, 0}) {
-		t.Errorf("waited %v", got)
-	}
-	server.FailNextWith(graphserver.Failure{Status: 429, RetryAfter: "1"})
-	server.FailNextWith(graphserver.Failure{Status: 429, RetryAfter: "1"})
-	_, err := client.MailMIME(context.Background(), id, 1<<20)
-	var e *Error
-	if !errors.As(err, &e) || e.Kind != KindThrottled || !e.Retryable() {
-		t.Errorf("throttled twice: %v", err)
 	}
 }
 
@@ -1011,102 +978,9 @@ func TestMailWithMessageIDFindsOnlyThatOneInTheFolder(t *testing.T) {
 	}
 }
 
-// throttlesFirstTries answers the first try of each request (by method, URL and Content-Range)
-// with a 429 asking for an hour's wait, and passes the rest to the fake.
-func throttlesFirstTries(client *Client) {
-	throttlesFirstTriesAsking(client, func(*http.Request) string { return "3600" })
-}
-
-// throttlesFirstTriesAsking is throttlesFirstTries, each 429 asking for the wait ask gives.
-func throttlesFirstTriesAsking(client *Client, ask func(*http.Request) string) {
-	var mu sync.Mutex
-	seen := map[string]bool{}
-	client.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
-		key := r.Method + " " + r.URL.String() + " " + r.Header.Get("Content-Range")
-		mu.Lock()
-		first := !seen[key]
-		seen[key] = true
-		mu.Unlock()
-		if first {
-			return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {ask(r)}},
-				Body: http.NoBody, Request: r}, nil
-		}
-		return http.DefaultTransport.RoundTrip(r)
-	})}
-}
-
-type roundTrip func(*http.Request) (*http.Response, error)
-
-func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-func (w *waits) total() time.Duration {
-	var total time.Duration
-	for _, d := range w.all() {
-		total += d
-	}
-	return total
-}
-
-// A listing whose every page is throttled once waits no longer in all than one long wait, then
-// is throttled: one call never holds the account for many minutes.
-func TestAThrottledListingWaitsAtMostOneLongWaitInAll(t *testing.T) {
-	server, client, w := withMail(t)
-	server.SetMailPageSize(1)
-	for _, name := range []string{"Inbox", "Receipts", "Bills", "Trips"} {
-		server.AddMailFolder(graphserver.MailFolder{Name: name})
-	}
-	throttlesFirstTries(client)
-	_, err := client.MailFolders(context.Background())
-	var e *Error
-	if !errors.As(err, &e) || e.Kind != KindThrottled {
-		t.Errorf("throttled on every page: %v", err)
-	}
-	if total := w.total(); total > maxRetryAfter {
-		t.Errorf("waited %v in all", total)
-	}
-}
-
-// So does an upload whose every chunk is throttled once; the half-made draft's delete after it
-// has CleanupLimit of its own.
-func TestAThrottledUploadWaitsAtMostItsBudgetAndItsCleanupsInAll(t *testing.T) {
-	server, client := withUploads(t)
-	server.AddMailFolder(graphserver.MailFolder{Name: "Drafts", WellKnown: "drafts"})
-	w := &waits{}
-	client.sleep = w.sleep
-	throttlesFirstTries(client)
-	_, err := client.CreateDraftParts(context.Background(), largeDraft(10<<20))
-	var e *Error
-	if !errors.As(err, &e) || e.Kind != KindThrottled {
-		t.Errorf("throttled on every chunk: %v", err)
-	}
-	if total := w.total(); total > maxRetryAfter+CleanupLimit {
-		t.Errorf("waited %v in all", total)
-	}
-}
-
-// A draft whose upload was throttled past its call's wait budget is still taken away, though
-// its delete is throttled too (asking a wait within the cleanup's limit): the cleanup has a wait
-// budget of its own.
-func TestAThrottledUploadLeavesNoDraftThoughItsDeleteIsThrottled(t *testing.T) {
-	server, client := withUploads(t)
-	drafts := server.AddMailFolder(graphserver.MailFolder{Name: "Drafts", WellKnown: "drafts"})
-	client.sleep = (&waits{}).sleep
-	throttlesFirstTriesAsking(client, func(r *http.Request) string {
-		if r.Method == http.MethodDelete {
-			return strconv.Itoa(int(CleanupLimit / time.Second / 2))
-		}
-		return "3600"
-	})
-	if _, err := client.CreateDraftParts(context.Background(), largeDraft(10<<20)); err == nil {
-		t.Fatal("no error")
-	}
-	if held, err := olderMail(client, drafts, day.AddDate(10, 0, 0), false, 10); err != nil || len(held) != 0 {
-		t.Errorf("drafts left %+v, %v", held, err)
-	}
-}
-
 // What a failed call may still have done: a lost answer, or a server's failure that may have
-// come after it took the call, may; a refusal, or a throttle that asked to come back, may not.
+// come after it took the call (a 503 too, whatever it says of coming back: a gateway's 503 may come
+// after the server behind it took a send), may; a refusal, or a 429, may not.
 func TestWhetherAFailedCallMayHaveBeenDone(t *testing.T) {
 	for _, c := range []struct {
 		failures []graphserver.Failure
@@ -1116,12 +990,14 @@ func TestWhetherAFailedCallMayHaveBeenDone(t *testing.T) {
 		{[]graphserver.Failure{{Status: 502}}, true},
 		{[]graphserver.Failure{{Status: 504}}, true},
 		{[]graphserver.Failure{{Status: 503}}, true},
-		{[]graphserver.Failure{{Status: 503, RetryAfter: "1"}, {Status: 503, RetryAfter: "1"}}, false},
-		{[]graphserver.Failure{{Status: 429, RetryAfter: "1"}, {Status: 429, RetryAfter: "1"}}, false},
+		{[]graphserver.Failure{{Status: 503, RetryAfter: "1"}}, true},
+		{[]graphserver.Failure{{Status: 429, RetryAfter: "1"}}, false},
 		{[]graphserver.Failure{{Status: 429}}, false},
 		{[]graphserver.Failure{{Status: 400, Code: "ErrorInvalidRecipients"}}, false},
 	} {
 		server, client, _ := withMail(t)
+		// A throttle as the client sees it when its HTTP client did not wait it out.
+		client.HTTP = &http.Client{}
 		for _, f := range c.failures {
 			server.FailNextWith(f)
 		}
@@ -1135,22 +1011,12 @@ func TestWhetherAFailedCallMayHaveBeenDone(t *testing.T) {
 	}
 }
 
-// A cleanup after a call whose run was stopped ends within CleanupLimit in all: its throttle
-// waits (one asked within the limit is taken), and its time.
+// A cleanup after a call whose run was stopped goes on, and ends within CleanupLimit (its waits
+// for a throttling server included).
 func TestACleanupOfAStoppedRunEndsWithinItsLimit(t *testing.T) {
-	server, client, w := withMail(t)
+	server, client, _ := withMail(t)
 	drafts := server.AddMailFolder(graphserver.MailFolder{Name: "Drafts", WellKnown: "drafts"})
 	id := server.PutMail(drafts, mailOn("half made", day))
-	unbounded := false
-	client.sleep = func(ctx context.Context, d time.Duration) error {
-		if at, ok := ctx.Deadline(); !ok || at.After(time.Now().Add(CleanupLimit)) {
-			unbounded = true
-		}
-		return w.sleep(ctx, d)
-	}
-	throttlesFirstTriesAsking(client, func(*http.Request) string {
-		return strconv.Itoa(int(CleanupLimit / time.Second / 2))
-	})
 	stopped, stop := context.WithCancel(context.Background())
 	stop()
 	cleanup, cancel := ForCleanup(stopped)
@@ -1158,15 +1024,11 @@ func TestACleanupOfAStoppedRunEndsWithinItsLimit(t *testing.T) {
 	if at, ok := cleanup.Deadline(); !ok || at.After(time.Now().Add(CleanupLimit)) {
 		t.Errorf("the cleanup may last until %v", at)
 	}
-	_ = client.DeleteMessage(cleanup, id)
-	if len(w.all()) == 0 {
-		t.Fatal("the cleanup took no wait")
+	if err := client.DeleteMessage(cleanup, id); err != nil {
+		t.Fatalf("the cleanup: %v", err)
 	}
-	if unbounded {
-		t.Error("a throttle wait of the cleanup may outlast its limit")
-	}
-	if total := w.total(); total > CleanupLimit {
-		t.Errorf("waited %v in all", total)
+	if held, err := olderMail(client, drafts, day.AddDate(10, 0, 0), false, 10); err != nil || len(held) != 0 {
+		t.Errorf("drafts left %+v, %v", held, err)
 	}
 }
 

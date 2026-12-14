@@ -16,6 +16,7 @@ import (
 	"github.com/outwright/outwright-engine/adapters/dav"
 	"github.com/outwright/outwright-engine/adapters/graph"
 	"github.com/outwright/outwright-engine/adapters/imap"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/adapters/smtp"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/accounts"
@@ -114,6 +115,12 @@ type CoordinatorConfig struct {
 	// idleTimer, when set (by tests), starts each IMAP IDLE's timers in place of time.AfterFunc
 	// (Config.idleTimer).
 	idleTimer func(d time.Duration, f func()) (stop func() bool)
+	// aheadTimer, when set (by tests), starts the wait after which fetching ahead a server paused
+	// starts again, in place of time.AfterFunc.
+	aheadTimer func(d time.Duration, f func()) (stop func() bool)
+	// aheadJitter, when set (by tests), picks a number in [0, n) for a paused server's jitter in
+	// place of rand.Int64N.
+	aheadJitter func(n int64) int64
 	// WatchInterval is how often the watch set's folders besides the Inbox are polled.
 	WatchInterval time.Duration
 	// Log takes codes and ids, never message text or secrets; nil logs nowhere.
@@ -243,6 +250,24 @@ type Coordinator struct {
 	// aheadPaused is until when each account's bodies are not fetched ahead, after a pass the
 	// server stopped.
 	aheadPaused map[model.AccountID]time.Time
+	// aheadRestart stops the wait after which each paused account's fetching ahead starts again.
+	aheadRestart map[model.AccountID]func() bool
+	// aheadBackoff is each account's pause after its server stopped a pass (pauseAhead), started over
+	// by a body fetched.
+	aheadBackoff *retry.Waits
+	// aheadSignIn is each account whose server refused its sign-in while fetching ahead: nothing is
+	// fetched ahead, nor tried again on a timer, until a sync of it goes through.
+	aheadSignIn map[model.AccountID]bool
+	// signInHeld is each account whose server refused its sign-in: the watch, the poll and the
+	// background passes ask it nothing until the owner acts (AccountsChanged) or a sync of it goes
+	// through, when its channel is closed. Signing in again and again with what the server refused
+	// can get the account or the address blocked (fail2ban, Microsoft's lockout).
+	signInHeld map[model.AccountID]chan struct{}
+	// aheadNoted is each account whose fetching ahead was noted as going through this run, since
+	// its last failure noted (resumeAhead).
+	aheadNoted map[model.AccountID]bool
+	// aheadTurns is each server's turn at fetching ahead (aheadServer): one account at a time.
+	aheadTurns map[string]chan struct{}
 	// afterPrefetch, when set (by tests), runs after each pass of fetching ahead an account's bodies.
 	afterPrefetch func(model.AccountID)
 	// afterDecide, when set (by tests), runs after each decision of the accounts' protocols
@@ -328,6 +353,7 @@ func NewCoordinator(c CoordinatorConfig) *Coordinator {
 		journaled: map[model.AccountID]note{}, kicks: map[model.AccountID]int{}, behind: map[model.AccountID]bool{},
 		prefetching: map[model.AccountID]bool{}, prefetchAgain: map[model.AccountID]bool{},
 		refused: map[model.AccountID]map[model.MessageID]time.Time{}, aheadPaused: map[model.AccountID]time.Time{},
+		aheadRestart: map[model.AccountID]func() bool{}, aheadBackoff: &retry.Waits{Jitter: c.aheadJitter, Now: c.Now}, aheadSignIn: map[model.AccountID]bool{}, signInHeld: map[model.AccountID]chan struct{}{}, aheadNoted: map[model.AccountID]bool{}, aheadTurns: map[string]chan struct{}{},
 		unfitPauses: map[model.AccountID]int{}, shown: map[model.AccountID]model.FolderID{},
 		shownSynced: map[model.AccountID]time.Time{}, wholeComing: map[model.MessageID]bool{}, listing: map[model.AccountID]int{},
 		yields: map[model.AccountID]chan struct{}{}, aheadSpent: map[model.AccountID]daySpent{},
@@ -413,7 +439,7 @@ func (c *Coordinator) wake(run context.Context) {
 	var wg sync.WaitGroup
 	for id, s := range c.current(run) {
 		w, ok := s.(waker)
-		if !ok {
+		if _, held := c.heldForSignIn(id); !ok || held {
 			continue
 		}
 		shown, _ := c.ShownFolder(id)
@@ -427,6 +453,12 @@ func (c *Coordinator) wake(run context.Context) {
 // short), and the watch waits its turn behind it.
 func (c *Coordinator) replay(run context.Context) {
 	syncers := c.current(run)
+	for id := range syncers {
+		if _, held := c.heldForSignIn(id); held {
+			// Its queue waits for the owner: sending it would sign in with what was refused.
+			delete(syncers, id)
+		}
+	}
 	ended := make(chan struct{}, len(syncers))
 	for id, s := range syncers {
 		c.wg.Go(func() {
@@ -461,6 +493,11 @@ func (c *Coordinator) Stop() {
 	// the end and is not begun.
 	c.mu.Lock()
 	c.stopAll()
+	// No paused account's fetching ahead is started again after the end.
+	for id, stop := range c.aheadRestart {
+		stop()
+		delete(c.aheadRestart, id)
+	}
 	c.mu.Unlock()
 	c.Wait()
 }
@@ -510,6 +547,11 @@ func (c *Coordinator) AccountsChanged(ctx context.Context) error {
 	known := map[model.AccountID]bool{}
 	for id := range c.entries {
 		known[id] = true
+	}
+	// The owner acted on the accounts (an edit, a password, a sign-in, a setup brought in): a
+	// refused sign-in is tried again, once.
+	for id := range c.signInHeld {
+		c.releaseSignIn(id)
 	}
 	c.mu.Unlock()
 	added := map[model.AccountID]bool{}
@@ -632,6 +674,12 @@ func (c *Coordinator) Later(ctx context.Context, work func(context.Context)) boo
 // new day the events are laid out again first, and the reminders are planned once everything is
 // in. A ctx that ends stops before the next folder, and what the account last failed with stays.
 func (c *Coordinator) RefreshAll(ctx context.Context) {
+	c.refreshAll(ctx, false)
+}
+
+// refreshAll is RefreshAll; background is the poll's own pass, which leaves an account held for
+// its sign-in alone.
+func (c *Coordinator) refreshAll(ctx context.Context, background bool) {
 	ctx = model.BackgroundOf(ctx)
 	comp := c.cfg.Companion
 	if comp != nil {
@@ -643,6 +691,9 @@ func (c *Coordinator) RefreshAll(ctx context.Context) {
 		wg.Go(func() { comp.RefreshShared(ctx) })
 	}
 	for id, s := range c.current(ctx) {
+		if _, held := c.heldForSignIn(id); background && held {
+			continue
+		}
 		wg.Go(func() {
 			c.begin(ctx, id)
 			err := c.refresh(ctx, id, s)
@@ -1293,9 +1344,18 @@ func (c *Coordinator) reconcile(list []model.Account) (gone, moved []model.Accou
 		delete(c.probed, id)
 		delete(c.remailed, id)
 		delete(c.unfitPauses, id)
+		c.aheadBackoff.Answered(string(id))
+		delete(c.aheadSignIn, id)
+		c.releaseSignIn(id)
+		delete(c.aheadNoted, id)
 		// Its bodies went with it: what the bodies held come to is read again.
 		c.bodyBytesDeleted = true
 		delete(c.aheadPaused, id)
+		if stop := c.aheadRestart[id]; stop != nil {
+			stop()
+		}
+		delete(c.aheadRestart, id)
+		delete(c.aheadTurns, aheadOwnServer(id))
 	}
 	for _, a := range carried {
 		old, ok := c.entries[a.ID]
@@ -1407,6 +1467,11 @@ func (c *Coordinator) watch(ctx context.Context, id model.AccountID, s mailSynce
 	piece := c.cfg.Board.Start(id, activity.KindWatch, 0)
 	defer func() { piece.End(endReason(ctx, nil), 0, 0) }()
 	for ctx.Err() == nil {
+		if held, ok := c.heldForSignIn(id); ok && !c.waitForSignIn(ctx, piece, held) {
+			// A watch started anew (a network change, a wake) for an account held asks nothing
+			// either.
+			return
+		}
 		// inTurn is whether a turn begun is still to be recorded.
 		inTurn := false
 		err := func() error {
@@ -1478,19 +1543,63 @@ func (c *Coordinator) watch(ctx context.Context, id model.AccountID, s mailSynce
 			delay = c.cfg.BackoffMin
 			continue
 		}
+		var held <-chan struct{}
 		if inTurn {
-			c.record(ctx, id, err)
+			held = c.record(ctx, id, err)
 		} else {
-			c.recordFailure(ctx, id, err)
+			held = c.recordFailure(ctx, id, err)
 		}
 		c.journalSync(ctx, id, err)
 		needsSync = true
+		if held != nil {
+			// Refused: nothing is asked again until the owner acts or a sync signs in.
+			if !c.waitForSignIn(ctx, piece, held) {
+				return
+			}
+			delay = c.cfg.BackoffMin
+			continue
+		}
 		piece.Wait(waitFor(err))
 		if !c.backOff(ctx, delay) {
 			return
 		}
 		piece.Resume()
 		delay = min(delay*2, c.cfg.BackoffMax)
+	}
+}
+
+// heldForSignIn is the channel closed when the account's hold for a refused sign-in is lifted;
+// false for an account not held.
+func (c *Coordinator) heldForSignIn(id model.AccountID) (<-chan struct{}, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	held, ok := c.signInHeld[id]
+	return held, ok
+}
+
+// waitForSignIn waits, shown on piece, until the account's hold for a refused sign-in is lifted;
+// false when ctx ended first.
+func (c *Coordinator) waitForSignIn(ctx context.Context, piece *activity.Piece, held <-chan struct{}) bool {
+	select {
+	case <-held:
+		return true
+	default:
+	}
+	piece.Wait(activity.WaitSignIn)
+	select {
+	case <-ctx.Done():
+		return false
+	case <-held:
+		piece.Resume()
+		return true
+	}
+}
+
+// releaseSignIn lifts the account's hold for a refused sign-in, if it has one. With c.mu held.
+func (c *Coordinator) releaseSignIn(id model.AccountID) {
+	if held, ok := c.signInHeld[id]; ok {
+		close(held)
+		delete(c.signInHeld, id)
 	}
 }
 
@@ -1561,7 +1670,7 @@ func (c *Coordinator) poll(ctx context.Context) {
 			// poll after the start's, never faster than the poll goes.
 			c.decideProtocols(nil)
 		}
-		c.RefreshAll(ctx)
+		c.refreshAll(ctx, true)
 		t.Reset(c.cfg.PollInterval)
 	}
 }
@@ -1691,7 +1800,10 @@ func (c *Coordinator) tellLocked(ctx context.Context, id model.AccountID, state 
 // failure met outside a turn is recordFailure's. A first failure to reach the servers in a row is passed over (the retry
 // decides): the state settled before it is told again. From the second on it is kept, and the
 // account is offline. A ctx that ended, or a turn that was cancelled, tells nothing.
-func (c *Coordinator) record(ctx context.Context, id model.AccountID, err error) {
+//
+// It returns the account's hold for a refused sign-in when err is one (signInHeld): a channel
+// closed once the hold is lifted, already closed when it was lifted meanwhile; nil otherwise.
+func (c *Coordinator) record(ctx context.Context, id model.AccountID, err error) <-chan struct{} {
 	c.mu.Lock()
 	if c.turns[id] > 1 {
 		c.turns[id]--
@@ -1699,26 +1811,27 @@ func (c *Coordinator) record(ctx context.Context, id model.AccountID, err error)
 		delete(c.turns, id)
 	}
 	c.mu.Unlock()
-	c.outcome(ctx, id, err)
+	held := c.outcome(ctx, id, err)
 	c.noteRefusal(ctx, id, err)
+	return held
 }
 
 // recordFailure keeps a failure met outside a turn (a search, older mail, a watch's IDLE) as
 // record does, and tells the state it leaves the account in.
-func (c *Coordinator) recordFailure(ctx context.Context, id model.AccountID, err error) {
-	c.outcome(ctx, id, err)
+func (c *Coordinator) recordFailure(ctx context.Context, id model.AccountID, err error) <-chan struct{} {
+	return c.outcome(ctx, id, err)
 }
 
-// outcome is record's work past ending the turn.
-func (c *Coordinator) outcome(ctx context.Context, id model.AccountID, err error) {
+// outcome is record's work past ending the turn, and returns what record does.
+func (c *Coordinator) outcome(ctx context.Context, id model.AccountID, err error) <-chan struct{} {
 	if ctx.Err() != nil {
-		return
+		return nil
 	}
 	var se *SyncError
 	if err != nil {
 		se = asSync(err)
 		if se.Kind == KindCancelled {
-			return
+			return nil
 		}
 	}
 	c.tellMu.Lock()
@@ -1727,11 +1840,16 @@ func (c *Coordinator) outcome(ctx context.Context, id model.AccountID, err error
 	if _, ok := c.entries[id]; !ok {
 		// Removed meanwhile, or never synced here.
 		c.mu.Unlock()
-		return
+		return nil
 	}
 	var state string
+	var held chan struct{}
+	signedIn := false
 	switch {
 	case se == nil:
+		signedIn = c.aheadSignIn[id]
+		delete(c.aheadSignIn, id)
+		c.releaseSignIn(id)
 		c.syncedAt[id] = c.cfg.Now()
 		delete(c.lastErrors, id)
 		delete(c.unreachable, id)
@@ -1743,7 +1861,7 @@ func (c *Coordinator) outcome(ctx context.Context, id model.AccountID, err error
 			c.mu.Unlock()
 			c.log.Info("sync failed", append([]any{"account", string(id)}, se.logged()...)...)
 			c.tellLocked(ctx, id, state)
-			return
+			return nil
 		}
 		c.lastErrors[id] = se
 		state = StateOffline
@@ -1751,12 +1869,26 @@ func (c *Coordinator) outcome(ctx context.Context, id model.AccountID, err error
 		delete(c.unreachable, id)
 		c.lastErrors[id] = se
 		state = stateOf(se)
+		// Only the mail's own sign-in holds its mail: a calendar or contacts server refusing
+		// leaves the mail alone.
+		if state == StateSignInNeeded && cmp.Or(se.Area, AreaMail) == AreaMail {
+			var ok bool
+			if held, ok = c.signInHeld[id]; !ok {
+				held = make(chan struct{})
+				c.signInHeld[id] = held
+			}
+		}
 	}
 	c.mu.Unlock()
+	if signedIn {
+		// Fetching ahead held for a refused sign-in goes on now that the account signs in.
+		c.prefetchSoon(id)
+	}
 	if se != nil {
 		c.log.Warn("sync failed", append([]any{"account", string(id)}, se.logged()...)...)
 	}
 	c.tellLocked(ctx, id, state)
+	return held
 }
 
 // stateOf is the state a failure other than an unreachable server leaves the account in. A send

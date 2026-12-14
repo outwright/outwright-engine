@@ -318,23 +318,26 @@ func OutsideHosts(email string, servers ...model.Endpoint) []string {
 // List is every account, in the owner's order.
 func (s *Service) List(ctx context.Context) ([]model.Account, error) { return s.Store.Accounts(ctx) }
 
-// Remove removes the account with its folders, messages and queued changes, then its password,
-// its refresh token and the access tokens held for it. It takes the account's turn (Change), so a
-// change under way ends first and none leaves a password behind it.
-func (s *Service) Remove(ctx context.Context, id model.AccountID) error {
-	return s.RemoveTelling(ctx, id, nil)
-}
-
-// RemoveTelling is Remove, told (when not nil) how far the deletion of its mail has got.
-func (s *Service) RemoveTelling(ctx context.Context, id model.AccountID, told func(done, total int)) error {
+// Leave starts the account's removal: its password, refresh token and the access tokens held for
+// it go, then it is marked leaving, so nothing syncs it and Accounts leaves it out. What is kept of
+// it goes after (FinishRemoval, or the store's upkeep). The secrets go first, so no removal, cut
+// off or failed, leaves one behind: a secret that cannot be taken leaves the account as it was,
+// and the removal failed. It takes the account's turn (Change), so a change under way ends first.
+func (s *Service) Leave(ctx context.Context, id model.AccountID) error {
 	release, err := s.turn(ctx, id)
 	if err != nil {
 		return err
 	}
 	defer release()
-	if err := s.Store.RemoveAccountTelling(ctx, id, told); err != nil {
+	if err := s.forget(id); err != nil {
 		return err
 	}
+	return s.Store.LeaveAccount(ctx, id)
+}
+
+// forget takes everything the account kept outside the store: its JMAP sessions, its sources' and
+// providers' tokens, its password and its refresh token.
+func (s *Service) forget(id model.AccountID) error {
 	s.ForgetJMAP(id)
 	for _, src := range s.Sources {
 		if f, ok := src.(interface{ Forget(model.AccountID) }); ok {
@@ -349,6 +352,22 @@ func (s *Service) RemoveTelling(ctx context.Context, id model.AccountID, told fu
 		}
 	}
 	return errors.Join(s.Secrets.Remove(PasswordKey(id)), s.Secrets.Remove(RefreshKey(id)))
+}
+
+// FinishRemoval deletes what is kept of an account leaving (Leave) and the account, told (when not
+// nil) how far the deletion of its mail has got; cut off, it leaves the account leaving, for the
+// next removal of it or the store's upkeep to go on with.
+func (s *Service) FinishRemoval(ctx context.Context, id model.AccountID, told func(done, total int)) error {
+	return s.Store.FinishRemovingAccount(ctx, id, told)
+}
+
+// Remove removes the account with its folders, messages and queued changes, then its password,
+// its refresh token and the access tokens held for it (Leave, then FinishRemoval).
+func (s *Service) Remove(ctx context.Context, id model.AccountID) error {
+	if err := s.Leave(ctx, id); err != nil {
+		return err
+	}
+	return s.FinishRemoval(ctx, id, nil)
 }
 
 // addPreset is Add for a password provider's account: its servers as the provider has them,

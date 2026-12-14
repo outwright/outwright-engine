@@ -576,6 +576,14 @@ var ensured = []string{
 		contact    INTEGER PRIMARY KEY REFERENCES contact(id) ON DELETE CASCADE,
 		counted_at INTEGER NOT NULL
 	)`,
+	// Each account being removed: how many messages it had when its removal began, and how many of
+	// them are deleted (RemoveAccountTelling), kept as the groups go so a list of the accounts reads
+	// them rather than counting; the row goes with the account.
+	`CREATE TABLE IF NOT EXISTS account_leaving (
+		account TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+		total   INTEGER NOT NULL,
+		deleted INTEGER NOT NULL DEFAULT 0
+	)`,
 }
 
 // ErrNewerSchema is a database a newer Outwright has migrated: this one does not know its schema

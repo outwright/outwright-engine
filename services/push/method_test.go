@@ -117,6 +117,15 @@ func TestAMethodGetsRelayAccessForItsOwnSubscription(t *testing.T) {
 	}
 }
 
+// A server none of the methods offers push for is answered so before any device token is wanted:
+// the app turns local notices on at once, with no wait for APNs.
+func TestNoMethodOffersIsSaidWithoutADeviceToken(t *testing.T) {
+	g := newRig(t, func(*fakeRelay) []Method { return []Method{&standIn{kind: "first"}} })
+	if err := g.service.Enable(ctx, g.account); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("enable without a token where no method offers push: %v, want ErrUnsupported", err)
+	}
+}
+
 func TestNoMethodOffersMeansNoPush(t *testing.T) {
 	g := methodsRig(t, &standIn{kind: "first"})
 	if g.service.OffersPush(ctx, g.account) {

@@ -342,7 +342,9 @@ func TestARefreshIsTheBackgrounds(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	held := heldMail(h, 50)
-	for i := range 1200 {
+	// Three of the sync's writes (batch): an owner's change that waited for every write of the
+	// refresh would wait for two after the one held.
+	for i := range 3 * batch {
 		h.imap.Deliver(mail(fmt.Sprintf("Waiting %d", i)), "INBOX")
 	}
 	c, _ := h.coordinator()

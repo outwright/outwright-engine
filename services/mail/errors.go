@@ -234,7 +234,7 @@ func (e *SyncError) Retryable() bool {
 }
 
 // asksToWait is whether the server asked to come back later, which is what a throttle (Graph's 429
-// or 503) and an IMAP NO [UNAVAILABLE] say by contract: what it was asked is tried again, and
+// or 503) and an IMAP NO [UNAVAILABLE], [LIMIT] or [INUSE] say by contract: what it was asked is tried again, and
 // nothing more is asked of it now. A 5xx or a SERVERBUG is an ordinary failure, which may last.
 func asksToWait(err error) bool {
 	var se *SyncError
@@ -248,8 +248,7 @@ func asksToWait(err error) bool {
 		var h *jmap.HTTPError
 		return errors.As(se.Err, &h) && (h.Status == 429 || h.Status == 503)
 	case KindIMAP:
-		var ie *imap.Error
-		return errors.As(se.Err, &ie) && ie.Kind == imap.KindUnavailable && ie.Code == "UNAVAILABLE"
+		return imap.AsksToWait(se.Err)
 	}
 	return false
 }

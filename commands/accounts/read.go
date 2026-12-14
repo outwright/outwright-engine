@@ -146,11 +146,22 @@ func sendersOf(a model.Account) []Sender {
 // ListAnswer is accounts.list's answer, in the owner's order.
 type ListAnswer struct {
 	Accounts []Account `json:"accounts"`
+	// Leaving is the accounts being removed, none of them among Accounts.
+	Leaving []LeavingAccount `json:"leaving,omitempty"`
+}
+
+// LeavingAccount is an account being removed: its address, and how many of its messages are
+// deleted of all it had.
+type LeavingAccount struct {
+	ID      string `json:"id"`
+	Address string `json:"address"`
+	Deleted int    `json:"deleted"`
+	Total   int    `json:"total"`
 }
 
 // accountTrusted are the fields of an account answered that are ours: its id, provider and how
 // its sync stands.
-var accountTrusted = []string{"id", "provider", "state", "area", "code", "synced_at", "kind", "folder", "waiting", "at"}
+var accountTrusted = []string{"id", "provider", "state", "area", "code", "synced_at", "kind", "folder", "waiting", "at", "deleted", "total"}
 
 // Read is the read commands: accounts.list, each account with what needs the owner's attention
 // about it (attention; nil: nothing).
@@ -182,6 +193,13 @@ func Read(mail *mailservice.Coordinator, attention *accountservice.Attention) []
 					row.Attention = attentionOf(attention.Items(ctx, a.ID))
 				}
 				answer.Accounts = append(answer.Accounts, row)
+			}
+			leaving, err := mail.Leaving(ctx)
+			if err != nil {
+				return commands.Result{}, err
+			}
+			for _, l := range leaving {
+				answer.Leaving = append(answer.Leaving, LeavingAccount{ID: string(l.ID), Address: l.Email, Deleted: l.Deleted, Total: l.Total})
 			}
 			text := strconv.Itoa(len(list)) + " accounts."
 			if len(list) == 1 {

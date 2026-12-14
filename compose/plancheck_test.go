@@ -328,7 +328,7 @@ func (c recordingConn) IsValid() bool {
 // subscriptions, the senders whose pictures load): a scan or a sort of one is a page or a few. Every other table of ours grows
 // with the mail, the calendars or the contacts.
 var smallTables = map[string]bool{
-	"folder": true, "account": true, "account_setting": true, "setting": true,
+	"folder": true, "account": true, "account_leaving": true, "account_setting": true, "setting": true,
 	"schema_migrations": true, "address_book": true, "calendar": true, "calendar_meta": true,
 	"calendar_subscription": true, "picture_sender": true, "folder_refusal": true, "conversation_fill": true,
 	"conversation_filled": true, "store_fill": true,

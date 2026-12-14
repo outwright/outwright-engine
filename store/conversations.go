@@ -252,7 +252,7 @@ const filledColumn = `(COALESCE(cf.done, 0) OR COALESCE(ff.done, 0))`
 
 // listedFolders is the folder a list reads, or (folder 0) every account's Inbox.
 func (s *Store) listedFolders(ctx context.Context, folder model.FolderID) ([]listedFolder, error) {
-	q, args := `SELECT f.id, f.account, `+filledColumn+` FROM folder f`+fillJoin+` WHERE f.kind = 'inbox' ORDER BY f.id LIMIT ?`,
+	q, args := `SELECT f.id, f.account, `+filledColumn+` FROM folder f`+fillJoin+` WHERE f.kind = 'inbox' AND f.account NOT IN `+leavingAccounts+` ORDER BY f.id LIMIT ?`,
 		[]any{maxFolders}
 	if folder != 0 {
 		q, args = `SELECT f.id, f.account, `+filledColumn+` FROM folder f`+fillJoin+` WHERE f.id = ?`, []any{int64(folder)}
@@ -565,7 +565,7 @@ func (s *Store) UnreadMessages(ctx context.Context, folder model.FolderID, limit
 		return nil, nil
 	}
 	if slices.ContainsFunc(folders, func(f listedFolder) bool { return !f.filled }) {
-		q, args := `SELECT id FROM message WHERE is_read = 0 AND folder IN (SELECT id FROM folder WHERE kind = 'inbox')
+		q, args := `SELECT id FROM message WHERE is_read = 0 AND folder IN (SELECT id FROM folder WHERE kind = 'inbox' AND account NOT IN `+leavingAccounts+`)
 			ORDER BY date DESC, id DESC LIMIT ?`, []any{most}
 		if folder != 0 {
 			q, args = `SELECT id FROM message WHERE is_read = 0 AND folder = ? ORDER BY date DESC, id DESC LIMIT ?`, []any{int64(folder), most}

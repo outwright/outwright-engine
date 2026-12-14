@@ -92,3 +92,19 @@ func TestRestoreOnceIncluded(t *testing.T) {
 	g.service.RenewAll(ctx)
 	expectActive(t, g, server, []model.AccountID{g.account.ID})
 }
+
+// Before the app has told whether push is included (the update's first launch), a switched-on
+// account may still be one push is set up for: renewal asks to be called again. Told it is not,
+// nothing waits.
+func TestRestoreWaitsUntilPushIncludedIsTold(t *testing.T) {
+	g, _ := jmapRig(t)
+	g.must(g.store.SetNotifies(ctx, g.account.ID, true))
+	g.service.SetDeviceToken(ctx, token)
+	if !g.service.RenewAll(ctx).Deferred {
+		t.Fatal("not deferred before push.included was told")
+	}
+	g.must(g.service.SetIncluded(ctx, false))
+	if g.service.RenewAll(ctx).Deferred {
+		t.Fatal("deferred after told not included")
+	}
+}

@@ -66,7 +66,7 @@ func (s *stub) IsEnabled(_ context.Context, a model.AccountID) bool {
 	defer s.mu.Unlock()
 	return s.enabled[a]
 }
-func (s *stub) OffersPush(context.Context, model.Account) bool { return true }
+
 func (s *stub) SetupGuide(context.Context, model.Account) *url.URL {
 	u, _ := url.Parse("https://example.org/guide")
 	return u
@@ -268,7 +268,7 @@ func TestStatusSaysWhatEachAccountHas(t *testing.T) {
 		t.Fatalf("status %+v", got)
 	}
 	a := got.Accounts[0]
-	if a.Account != string(f.account.ID) || !a.Enabled || !a.Offered || a.Guide != "https://example.org/guide" ||
+	if a.Account != string(f.account.ID) || !a.Enabled || a.Guide != "https://example.org/guide" ||
 		a.Address != "" || a.AddressActive || !a.AddressDropped {
 		t.Fatalf("account %+v", a)
 	}
@@ -378,7 +378,7 @@ func TestAddressIsIssuedJoinedAndRemoved(t *testing.T) {
 func TestWithoutPushNothingIsOffered(t *testing.T) {
 	f := newFixture(t, false)
 	r, err := f.run("push.status", nil, true)
-	if got := payload[StatusAnswer](t, r); err != nil || got.Offered || len(got.Accounts) != 1 || got.Accounts[0].Offered {
+	if got := payload[StatusAnswer](t, r); err != nil || got.Offered || len(got.Accounts) != 1 {
 		t.Fatalf("status %+v %v", got, err)
 	}
 	for _, c := range f.every()[1:] {

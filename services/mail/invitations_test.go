@@ -294,7 +294,9 @@ func TestAThrottleAnsweredToAQueuedChangeFetchesNoInvitationBodies(t *testing.T)
 			g.enqueue(model.SetRead(r.ID, true))
 		}
 	}
-	g.graph.FailNextWith(graphserver.Failure{Status: 429})
+	for range lasting(429) {
+		g.graph.FailNextWith(graphserver.Failure{Status: 429})
+	}
 	err := g.c.syncFolder(ctx(), g.account.ID, s, g.folder(model.FolderInbox))
 	var refusal *queueRefusal
 	if err == nil || errors.As(err, &refusal) {
@@ -318,6 +320,9 @@ func TestFetchingInvitationBodiesStopsWhenTheServerAsksToWait(t *testing.T) {
 	}{
 		{"a Graph throttle", &SyncError{Kind: KindGraph, Err: graph.ErrThrottled}, true},
 		{"an IMAP unavailable", &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind: imap.KindUnavailable, Code: "UNAVAILABLE"}}, true},
+		{"an IMAP limit", &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind: imap.KindNo, Code: "LIMIT"}}, true},
+		{"an IMAP mailbox in use", &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind: imap.KindNo, Code: "INUSE"}}, true},
+		{"an IMAP over quota", &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind: imap.KindNo, Code: "OVERQUOTA"}}, false},
 		{"an IMAP server bug", &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind: imap.KindUnavailable, Code: "SERVERBUG"}}, false},
 		{"a Graph 500", &SyncError{Kind: KindGraph, Err: &graph.Error{Kind: graph.KindStatus, Status: 500}}, false},
 		{"another failure", &SyncError{Kind: KindIMAP, Err: imap.ErrNo}, false},

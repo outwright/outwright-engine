@@ -360,17 +360,39 @@ func (d Deps) confirmRemove(req commands.Request) protocol.Ask {
 }
 
 func (d Deps) remove(ctx context.Context, req commands.Request, sink commands.Sink) (commands.Result, error) {
-	a, err := d.account(ctx, req.Params["id"])
+	id, email, err := d.removable(ctx, req.Params["id"])
 	if err != nil {
 		return commands.Result{}, err
 	}
-	if err := d.Accounts.RemoveTelling(ctx, a.ID, removeReporter(sink)); err != nil {
+	// Marked leaving and its secrets gone first, so its sync stops before any of it is deleted; a
+	// removal cut off after that is finished by the next, or by the store's upkeep.
+	if err := d.Accounts.Leave(ctx, id); err != nil {
 		return commands.Result{}, err
 	}
 	if err := d.Mail.AccountsChanged(ctx); err != nil {
 		return commands.Result{}, err
 	}
-	return commands.Result{Payload: RemoveAnswer{ID: string(a.ID)}, Answer: "Removed " + a.Email + "."}, nil
+	if err := d.Accounts.FinishRemoval(ctx, id, removeReporter(sink)); err != nil {
+		return commands.Result{}, err
+	}
+	return commands.Result{Payload: RemoveAnswer{ID: string(id)}, Answer: "Removed " + email + "."}, nil
+}
+
+// removable is the account a removal names: one of the accounts, or one being removed already.
+func (d Deps) removable(ctx context.Context, id string) (model.AccountID, string, error) {
+	if a, err := d.account(ctx, id); err == nil {
+		return a.ID, a.Email, nil
+	}
+	leaving, err := d.Mail.Leaving(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	for _, l := range leaving {
+		if string(l.ID) == id {
+			return l.ID, l.Email, nil
+		}
+	}
+	return "", "", commands.Fail(protocol.CodeNotFound, "you have no such account")
 }
 
 func (d Deps) check(ctx context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {

@@ -94,10 +94,6 @@ const (
 	holdsTurn
 )
 
-// ErrThrottled is a borrow for sync or fetching ahead while the server asked the account to wait
-// (Throttle).
-var ErrThrottled = &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind: imap.KindUnavailable, Code: "UNAVAILABLE"}}
-
 // Broker lends an account's IMAP connections to the work that needs them, the owner first: it
 // keeps those returned (with the folder each has selected), opens new ones within its budget, and
 // leaves one always for the owner. Every connection to the account's server is the broker's.
@@ -124,9 +120,8 @@ type Broker struct {
 	// role waiting); a new one is made when that ends.
 	yield chan struct{}
 	// calm is closed while fetching ahead need not give way: yield's other side.
-	calm      chan struct{}
-	throttled time.Time
-	closed    bool
+	calm   chan struct{}
+	closed bool
 	// heir is the broker that took this one's place (Syncer.Disconnect): this one's leases still
 	// out count in its budget until they are returned.
 	heir *Broker
@@ -200,10 +195,6 @@ func (l *Lease) Return(err error) {
 		return
 	}
 	l.done = true
-	if asksToWait(err) {
-		// The server asked to wait: told here once, for every user of the account.
-		l.b.Throttle(l.b.now().Add(throttleWait))
-	}
 	if breaks(err) && !l.fresh {
 		// A kept connection found dead: the server let it go while it was unused (a restart, an
 		// idle timeout), and so, most likely, the others kept beside it. They are let go at once,
@@ -269,8 +260,8 @@ func (b *Broker) roomFor(r Role, at turnPlace) bool {
 
 // Borrow lends a connection for r's work in folder (a path, "" for none): one kept with folder
 // selected when there is, else any kept, else a new one within the budget; else it waits for one,
-// served before work of a lower role. Sync and fetching ahead are refused with ErrThrottled while
-// the server asked to wait.
+// served before work of a lower role. A server asking to wait is waited out by the IMAP client
+// itself (adapters/retry).
 func (b *Broker) Borrow(ctx context.Context, r Role, folder string) (*Lease, error) {
 	return b.borrow(ctx, r, folder, apart)
 }
@@ -290,10 +281,6 @@ func (b *Broker) borrowAs(ctx context.Context, r Role, folder string, at turnPla
 	if b.closed {
 		b.mu.Unlock()
 		return nil, closedErr()
-	}
-	if (r == RoleSync || r == RoleAhead) && b.now().Before(b.throttled) {
-		b.mu.Unlock()
-		return nil, ErrThrottled
 	}
 	if c, ok := b.takeIdle(r, folder); ok {
 		b.mu.Unlock()
@@ -599,22 +586,6 @@ func (b *Broker) Calm() <-chan struct{} {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.calm
-}
-
-// throttleWait is how long sync and fetching ahead borrow nothing after the server asked to wait
-// (IMAP's NO [UNAVAILABLE], RFC 5530): a server that is busy is mostly back within a minute, and
-// the owner's own work keeps trying meanwhile.
-const throttleWait = time.Minute
-
-// Throttle stops sync and fetching ahead from borrowing until until (the server asked to wait);
-// the owner, the queue and search go on. Every lease returned with the server's ask to wait comes
-// here (Lease.Return): the one place the account waits for it.
-func (b *Broker) Throttle(until time.Time) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if until.After(b.throttled) {
-		b.throttled = until
-	}
 }
 
 // Wake opens the owner's connection first, with shown (the folder on screen, a path) selected,

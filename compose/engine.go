@@ -20,6 +20,7 @@ import (
 
 	"github.com/outwright/outwright-engine/adapters/mime"
 	"github.com/outwright/outwright-engine/adapters/relay"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/commands"
 	"github.com/outwright/outwright-engine/commands/settings"
 	"github.com/outwright/outwright-engine/model"
@@ -42,8 +43,10 @@ import (
 // services and protocol server. The daemon serves it on its socket (Listen); an app links it and
 // talks to it in process (Pipe), and suspends and resumes it as its system does.
 type Engine struct {
-	log         *slog.Logger
-	logFile     *logFile
+	log     *slog.Logger
+	logFile *logFile
+	// unnote takes the log away from the protocol clients' asks to wait (retry.Shared).
+	unnote      func()
 	lock        *transport.HomeLock
 	db          *store.Store
 	stores      Stores
@@ -118,6 +121,11 @@ func start(ctx context.Context, o Options, home string, syncing bool) (*Engine, 
 		return nil, err
 	}
 	e := &Engine{logFile: logFile, log: slog.New(slog.NewJSONHandler(logFile, nil))}
+	// A server asking to wait, as the protocol clients wait it out: its command, code and wait (the
+	// log names no server).
+	e.unnote = retry.Shared.SetNoted(func(n retry.Note) {
+		e.log.Info("server asked to wait", "protocol", n.Protocol, "command", n.Command, "code", n.Code, "ms", n.Pause.Milliseconds())
+	})
 	if err := e.open(ctx, o, home, syncing); err != nil {
 		e.Close()
 		return nil, err
@@ -802,6 +810,9 @@ func (e *Engine) openFiles() error {
 // Close stops the engine and closes what it opened; a second call does nothing.
 func (e *Engine) Close() {
 	e.closeOnce.Do(func() {
+		if e.unnote != nil {
+			e.unnote()
+		}
 		if e.stopAnnouncing != nil {
 			e.stopAnnouncing()
 		}

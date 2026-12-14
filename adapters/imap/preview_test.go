@@ -78,7 +78,7 @@ func TestAPartsStartIsAskedForAndKeptWithinBounds(t *testing.T) {
 		return `* ` + uid + ` FETCH (UID ` + uid + ` FLAGS () RFC822.SIZE 99999 BODYSTRUCTURE ("TEXT" "HTML" ("CHARSET" "utf-8") NIL NIL "7BIT" 99999 9)` +
 			` BODY[HEADER] "Content-Type: text/html; charset=utf-8\r\n\r\n" BODY[TEXT]<0> {4096}` + "\r\n" + sample + `)`
 	}
-	for _, answer := range []string{"NO [SERVERBUG] Internal error", "NO [UNAVAILABLE] Later", "NO no", "BAD what"} {
+	for _, answer := range []string{"NO [SERVERBUG] Internal error", "NO [ALERT] Later", "NO no", "BAD what"} {
 		e := scripted(t, []string{ready}, func(tag, line string) []string {
 			switch {
 			case strings.Contains(line, "BODY.PEEK[1]<0."):

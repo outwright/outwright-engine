@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/outwright/outwright-engine/adapters/relay"
 )
@@ -125,4 +127,70 @@ func Code(err error) string {
 		return CodeRefused
 	}
 	return ""
+}
+
+// maxAttestCode bounds an attester's code.
+const maxAttestCode = 64
+
+// attestCode is the App Attest failure's code at the end of err's text ("attest.<call>.<reason>"
+// in square brackets, the platform's): lower-case letters, digits, '_', '.' and '-' only; "" for
+// none.
+func attestCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	text := strings.TrimRight(err.Error(), " \n")
+	if !strings.HasSuffix(text, "]") {
+		return ""
+	}
+	text = text[:len(text)-1]
+	open := strings.LastIndexByte(text, '[')
+	if open < 0 {
+		return ""
+	}
+	code := text[open+1:]
+	if len(code) > maxAttestCode || !strings.HasPrefix(code, "attest.") {
+		return ""
+	}
+	for _, r := range code {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' && r != '.' && r != '-' {
+			return ""
+		}
+	}
+	return code
+}
+
+// isInvalidKey is an attester's failure for a key the system no longer has.
+func isInvalidKey(err error) bool {
+	return strings.HasSuffix(attestCode(err), ".invalid_key")
+}
+
+// attestFailed is the attester's err as push fails with it, its text (and code) kept: App Attest
+// failing on this device (errAttestHere), but a key the system no longer has is the relay's device
+// refused (relay.ErrAttest), registered again with a fresh key.
+func attestFailed(err error) error {
+	if isInvalidKey(err) {
+		return fmt.Errorf("%w: %w", relay.ErrAttest, err)
+	}
+	return fmt.Errorf("%w: %w", errAttestHere, err)
+}
+
+// renewCode is the journal's code of a failure renewal met: renew.<cause>.
+func renewCode(err error) string {
+	if code := attestCode(err); code != "" {
+		return "renew." + code
+	}
+	switch {
+	case errors.Is(err, relay.ErrLimit):
+		return "renew.limit"
+	case httpStatus(err) != 0:
+		return "renew.relay." + strconv.Itoa(httpStatus(err))
+	case errors.Is(err, ErrMailServer):
+		return "renew.mail_server"
+	case errors.Is(err, ErrNotSetUp):
+		return "renew.not_set_up"
+	case IsRefusal(err):
+		return "renew.refused"
+	}
+	return "renew.unknown"
 }

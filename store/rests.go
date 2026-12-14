@@ -85,7 +85,7 @@ func (s *Store) UnreadHeld(ctx context.Context, folder model.FolderID, below mod
 	if most == 0 || below <= 0 {
 		return nil, nil
 	}
-	q, args := `SELECT id FROM message WHERE id < ? AND is_read = 0 AND folder IN (SELECT id FROM folder WHERE kind = 'inbox')
+	q, args := `SELECT id FROM message WHERE id < ? AND is_read = 0 AND folder IN (SELECT id FROM folder WHERE kind = 'inbox' AND account NOT IN `+leavingAccounts+`)
 		ORDER BY id DESC LIMIT ?`, []any{int64(min(below, math.MaxInt64))}
 	if folder != 0 {
 		q, args = `SELECT id FROM message WHERE id < ? AND is_read = 0 AND folder = ? ORDER BY id DESC LIMIT ?`,

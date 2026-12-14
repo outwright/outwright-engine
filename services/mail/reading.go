@@ -48,6 +48,12 @@ func (c *Coordinator) Accounts(ctx context.Context) ([]model.Account, error) {
 	return list, storeErr(err)
 }
 
+// Leaving is every account being removed, none of them among Accounts.
+func (c *Coordinator) Leaving(ctx context.Context) ([]store.LeavingAccount, error) {
+	list, err := c.cfg.Store.Leaving(ctx)
+	return list, storeErr(err)
+}
+
 // Standing is how an account's sync stands: its state as last told (protocol.md's sync states)
 // and the changes waiting, and the part of the account now failing with that failure's code (both "" when
 // none is): its mail, else its contacts, else its calendar.

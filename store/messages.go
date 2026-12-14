@@ -1150,7 +1150,7 @@ type Cursor struct {
 // collapsed to its newest message with ThreadCount the messages it has in the list's folder or
 // folders: the list of a folder whose conversations are not filled yet (List).
 func (s *Store) listToday(ctx context.Context, q ListQuery, before Cursor, limit int) ([]model.MessageRow, error) {
-	scope, args := `m.folder IN (SELECT id FROM folder WHERE kind = 'inbox')`, []any{}
+	scope, args := `m.folder IN (SELECT id FROM folder WHERE kind = 'inbox' AND account NOT IN `+leavingAccounts+`)`, []any{}
 	if q.Folder != 0 {
 		scope, args = `m.folder = ?`, append(args, int64(q.Folder))
 	}

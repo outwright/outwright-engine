@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/fakes/imapserver"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/accounts"
@@ -182,7 +183,9 @@ func TestJMAPSourceAsksAgainAfterAFailure(t *testing.T) {
 	for range 2 {
 		_, _, _ = source.Addresses(context.Background(), a)
 	}
-	if n := asked.Load(); n != 2 {
+	// Each time, the client sends the ask again retry.Tries times before the server's answer is
+	// the source's.
+	if n := asked.Load(); n != 2*(retry.Tries+1) {
 		t.Errorf("a failing server was asked %d times, want each time", n)
 	}
 	// A server the connection to which fails (offline), then answers.

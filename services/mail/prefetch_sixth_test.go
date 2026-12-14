@@ -208,8 +208,8 @@ func TestOnlyUnfitMailLeftIsNoSuccess(t *testing.T) {
 	s.answer = func(model.MessageID) (int, error) { return 0, errUnfitAhead }
 	clock := &testClock{now: fixedNow}
 	c, _ := h.coordinator(clock.shape)
-	c.prefetch(ctx(), s) // paused prefetchBackoff
-	clock.add(prefetchBackoff)
+	c.prefetch(ctx(), s) // paused unfitBackoff
+	clock.add(unfitBackoff)
 	c.prefetch(ctx(), s) // nothing left but unfit mail
 	var more []heldRow
 	for i := range refusalsInARow {
@@ -218,7 +218,7 @@ func TestOnlyUnfitMailLeftIsNoSuccess(t *testing.T) {
 	h.hold(more...)
 	s.askedFor()
 	c.prefetch(ctx(), s) // paused twice as long
-	clock.add(prefetchBackoff)
+	clock.add(unfitBackoff)
 	h.hold(heldRow{kind: model.FolderInbox, uid: 20, days: 0.01})
 	c.prefetch(ctx(), s)
 	if got := s.askedFor(); len(got) != refusalsInARow {

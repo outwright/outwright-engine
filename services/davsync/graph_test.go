@@ -115,7 +115,9 @@ func TestAGraphSignInGoneIsTheAccountsNeedsSignIn(t *testing.T) {
 func TestAGraphFailureIsTheAccountsErrorByItsCode(t *testing.T) {
 	h := newHarness(t, options{noCalDAV: true, noCardDAV: true})
 	g, _ := withGraph(t, h)
-	g.FailNext(429)
+	for range lasting(429) {
+		g.FailNext(429)
+	}
 	err := h.graphService(g.URL).Refresh(h.ctx, h.account)
 	var se *mail.SyncError
 	if !errors.As(err, &se) || se.Code() != "graph.throttled" {
@@ -129,7 +131,9 @@ func TestAGraphCalendarFailureIsTheAccountsErrorByItsCode(t *testing.T) {
 	g, _ := withGraph(t, h)
 	h.account.ContactsVia = model.ContactsViaCardDAV
 	h.must(h.store.SaveAccount(h.ctx, h.account))
-	g.FailNext(429)
+	for range lasting(429) {
+		g.FailNext(429)
+	}
 	err := h.graphService(g.URL).Refresh(h.ctx, h.account)
 	var se *mail.SyncError
 	if !errors.As(err, &se) || se.Code() != "graph.throttled" {

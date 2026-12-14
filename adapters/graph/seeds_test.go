@@ -132,9 +132,6 @@ func checkMailBatch(t *testing.T, data []byte) {
 		if lines := bytes.Count(block, []byte("\n")); lines > maxHeaders || bytes.Count(block, []byte("\r")) != lines {
 			t.Fatalf("%d lines", lines)
 		}
-		if _, d := retryAfter(a.retryAfter); d < 0 || d > maxRetryAfter {
-			t.Fatalf("waits %v", d)
-		}
 		if m, ok := mailMessage(a.body); ok {
 			mailWithinCaps(t, m)
 		}

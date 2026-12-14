@@ -285,7 +285,9 @@ func TestRenewalTroubleAfterAGraph401IsNotSignIn(t *testing.T) {
 	s := h.syncer()
 	h.must(s.Sync(h.ctx))
 	h.graph.FailNext(401)
-	h.oauth.Script(httpserver.Response{Status: 503})
+	for range lastingPost(503) {
+		h.oauth.Script(httpserver.Response{Status: 503})
+	}
 	err := s.Sync(h.ctx)
 	var se *SyncError
 	if !errors.As(err, &se) || se.Code() != "graph.net" || !se.Retryable() {

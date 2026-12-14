@@ -424,6 +424,8 @@ func TestConditionalAccessNeedsSignIn(t *testing.T) {
 
 func TestAnUnreachableTokenEndpointIsTriedAgainNextTime(t *testing.T) {
 	h := newOAuth(t)
+	// A token POST answered 503 without a Retry-After is not sent again (the server may have
+	// taken it), so the 503 reaches the source.
 	h.server.Script(httpserver.JSON(503, "busy"))
 	s := h.source()
 	_, err := s.AccessToken(context.Background(), h.account, accounts.ResourceMail)

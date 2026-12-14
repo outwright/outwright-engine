@@ -238,10 +238,15 @@ func (s *Store) SetDefaultSignature(ctx context.Context, text string) error {
 	return s.SetSetting(ctx, SettingDefaultSignature, jsonOf(text))
 }
 
-// PushIncluded is whether push is included for the owner, as the app last told it; false until told.
-func (s *Store) PushIncluded(ctx context.Context) (bool, error) {
+// PushIncludedTold is whether push is included for the owner, as the app last told it, and
+// whether it ever told it (included is false until then).
+func (s *Store) PushIncludedTold(ctx context.Context) (included, told bool, err error) {
 	v, ok, err := s.Setting(ctx, SettingPushIncluded)
-	return boolSetting(v, ok, err, false)
+	if err != nil || !ok {
+		return false, false, err
+	}
+	included, err = boolSetting(v, ok, err, false)
+	return included, true, err
 }
 
 // SetPushIncluded keeps whether push is included for the owner.

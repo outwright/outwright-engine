@@ -98,11 +98,11 @@ func (s *Store) inGroups(ctx context.Context, op string, n int, step func(tx exe
 // inGroupsThen is inGroups, landed (when not nil) told of each group's rows once it is committed.
 func (s *Store) inGroupsThen(ctx context.Context, op string, n int, step func(tx execer, from, to int) error,
 	landed func(from, to int)) error {
-	sizer := s.groups[classOf(ctx)]
+	sizer := s.sizer(classOf(ctx), op)
 	for from := 0; from < n; {
 		to := min(n, from+max(1, sizer.size()))
 		err := s.writeRows(ctx, op, to-from, func(tx execer) error {
-			return sizer.group(func() error { return step(tx, from, to) })
+			return sizer.group(to-from, func() error { return step(tx, from, to) })
 		})
 		if err != nil {
 			return err

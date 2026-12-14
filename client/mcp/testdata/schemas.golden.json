@@ -358,7 +358,7 @@
         },
         "html": {
           "default": false,
-          "description": "The HTML as sent, besides the text, whose long links are written short: their links in full",
+          "description": "The HTML as sent, besides the text, and every link in full, a plain-text mail's too (without it, long links are written short)",
           "type": "boolean"
         },
         "id": {

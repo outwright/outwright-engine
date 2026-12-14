@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/outwright/outwright-engine/adapters/httpx"
 )
 
 // The event source (RFC 8620 §7.3): a text/event-stream the server writes a state event to
@@ -76,6 +78,9 @@ func (c *Client) Watch(ctx context.Context, types []string, ping time.Duration, 
 		if ctx.Err() != nil {
 			return ErrCancelled
 		}
+		if errors.Is(err, httpx.ErrNotSent) {
+			return &HTTPError{Status: http.StatusTooManyRequests}
+		}
 		return ErrTransport
 	}
 	defer resp.Body.Close()
@@ -84,7 +89,7 @@ func (c *Client) Watch(ctx context.Context, types []string, ping time.Duration, 
 	case 401, 403:
 		return ErrAuth
 	default:
-		return &HTTPError{Status: resp.StatusCode}
+		return httpError(resp)
 	}
 	quiet := time.Duration(pingSeconds)*time.Second + eventSlack
 	timer := time.AfterFunc(quiet, cancel)

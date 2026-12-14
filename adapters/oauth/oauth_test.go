@@ -275,6 +275,8 @@ func TestARevokedRefreshIsInvalidGrant(t *testing.T) {
 
 func TestScriptedAnswersAreTypedErrors(t *testing.T) {
 	s, c := withServer(t)
+	// A 503 as the client sees it when its HTTP client did not wait it out.
+	c.HTTP = &http.Client{}
 	s.Script(
 		httpserver.JSON(400, `{"error":"invalid_scope","error_description":"no"}`),
 		httpserver.JSON(503, "busy"),

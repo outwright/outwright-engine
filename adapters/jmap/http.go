@@ -18,7 +18,9 @@ const dialTimeout = 30 * time.Second
 // gives up on a connection or TLS handshake that does not come, caps the answer's headers, and
 // follows no redirect of its own (each request decides). It has no overall timeout, so the event
 // source can stay open; every request carries its own deadline.
-func NewHTTPClient() *http.Client { return httpx.New(httpx.Config{Dial: dialTimeout}) }
+func NewHTTPClient() *http.Client {
+	return httpx.New(httpx.Config{Protocol: "jmap", Dial: dialTimeout})
+}
 
 // defaultHTTP is the client a caller that names none is given.
 var defaultHTTP = sync.OnceValue(NewHTTPClient)

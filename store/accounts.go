@@ -47,7 +47,7 @@ func (s *Store) ChangeAccountWith(ctx context.Context, id model.AccountID, chang
 	}
 	return s.write(ctx, "change account", func(tx execer) error {
 		var data string
-		err := tx.QueryRowContext(ctx, `SELECT data FROM account WHERE id = ?`, string(id)).Scan(&data)
+		err := tx.QueryRowContext(ctx, `SELECT data FROM account WHERE id = ? AND id NOT IN (SELECT account FROM account_leaving)`, string(id)).Scan(&data)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNoSuchAccount
 		}
@@ -162,7 +162,7 @@ func putAccount(ctx context.Context, tx execer, a model.Account) error {
 
 // Accounts is every account, in the owner's order. One whose row cannot be read is left out.
 func (s *Store) Accounts(ctx context.Context) ([]model.Account, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT data FROM account ORDER BY sort_order, email, id LIMIT ?`, maxAccounts)
+	rows, err := s.db.QueryContext(ctx, `SELECT data FROM account WHERE id NOT IN (SELECT account FROM account_leaving) ORDER BY sort_order, email, id LIMIT ?`, maxAccounts)
 	if err != nil {
 		return nil, wrap("accounts", err)
 	}
@@ -183,7 +183,7 @@ func (s *Store) Accounts(ctx context.Context) ([]model.Account, error) {
 // Account is one account; ErrNoSuchAccount when there is none, or its row cannot be read.
 func (s *Store) Account(ctx context.Context, id model.AccountID) (model.Account, error) {
 	var data string
-	err := s.db.QueryRowContext(ctx, `SELECT data FROM account WHERE id = ?`, string(id)).Scan(&data)
+	err := s.db.QueryRowContext(ctx, `SELECT data FROM account WHERE id = ? AND id NOT IN (SELECT account FROM account_leaving)`, string(id)).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Account{}, ErrNoSuchAccount
 	}
@@ -211,7 +211,7 @@ func decodeAccount(data string) (model.Account, bool) {
 func (s *Store) SetAccountTenant(ctx context.Context, id model.AccountID, tenant string) error {
 	return s.write(ctx, "set account tenant", func(tx execer) error {
 		var data string
-		err := tx.QueryRowContext(ctx, `SELECT data FROM account WHERE id = ?`, string(id)).Scan(&data)
+		err := tx.QueryRowContext(ctx, `SELECT data FROM account WHERE id = ? AND id NOT IN (SELECT account FROM account_leaving)`, string(id)).Scan(&data)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNoSuchAccount
 		}
@@ -235,60 +235,227 @@ func (s *Store) SetAccountTenant(ctx context.Context, id model.AccountID, tenant
 	})
 }
 
+// LeavingAccount is an account being removed: gone from Accounts, its mail deleted in groups.
+// Deleted is how many of its messages are gone, of the Total it had when its removal began.
+type LeavingAccount struct {
+	ID             model.AccountID
+	Email          string
+	Deleted, Total int
+}
+
+// opRemove is the write gate's name of a group of an account's removal.
+const opRemove = "remove account"
+
+// leavingAccounts is the ids of the accounts being removed, for the reads that span every account
+// to leave out: the account table is small, so it costs them nothing that grows with the mailbox.
+const leavingAccounts = `(SELECT account FROM account_leaving)`
+
+// LeaveAccount marks the account as leaving, in one short write, before any of it is deleted: from
+// then on Accounts and Account leave it out, so nothing syncs it, and its removal goes on
+// (RemoveAccountTelling, or the store's upkeep) until it is gone. An account already leaving
+// stays as it was; one not here is ErrNoSuchAccount.
+func (s *Store) LeaveAccount(ctx context.Context, id model.AccountID) error {
+	err := s.write(ctx, "leave account", func(tx execer) error {
+		var one int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM account WHERE id = ?`, string(id)).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNoSuchAccount
+		}
+		if err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `INSERT INTO account_leaving (account, total)
+			SELECT ?, (SELECT COUNT(*) FROM message WHERE account = ?)
+			WHERE NOT EXISTS (SELECT 1 FROM account_leaving WHERE account = ?)`, string(id), string(id), string(id))
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		// Its calendars and address books go from every view at once; they go for good with it.
+		if _, err := tx.ExecContext(ctx, `UPDATE calendar SET gone = 1 WHERE account = ?`, string(id)); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE address_book SET gone = 1 WHERE account = ?`, string(id))
+		return err
+	})
+	if err == nil {
+		s.wantUpkeep()
+	}
+	return err
+}
+
+// Leaving is every account being removed, with how far its removal has got.
+func (s *Store) Leaving(ctx context.Context) ([]LeavingAccount, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT a.id, a.email, l.total, l.deleted
+		FROM account a JOIN account_leaving l ON l.account = a.id ORDER BY a.sort_order, a.email, a.id LIMIT ?`, maxAccounts)
+	if err != nil {
+		return nil, wrap("leaving accounts", err)
+	}
+	defer rows.Close()
+	var out []LeavingAccount
+	for rows.Next() {
+		var (
+			l  LeavingAccount
+			id string
+		)
+		if err := rows.Scan(&id, &l.Email, &l.Total, &l.Deleted); err != nil {
+			return nil, wrap("leaving accounts", err)
+		}
+		l.ID = model.AccountID(id)
+		// Mail a sync brought in as the removal began goes too: the total grows with it.
+		l.Total = max(l.Total, l.Deleted)
+		out = append(out, l)
+	}
+	return out, wrap("leaving accounts", rows.Err())
+}
+
 // RemoveAccount removes the account with its folders, messages, queued changes and standing rules.
 func (s *Store) RemoveAccount(ctx context.Context, id model.AccountID) error {
 	return s.RemoveAccountTelling(ctx, id, nil)
 }
 
 // RemoveAccountTelling is RemoveAccount, told (when not nil) how far it has got, the account's
-// messages deleted of all it had: before the first goes, and after every group of them.
+// messages deleted of all it had: before the first group goes, and after every group. It marks
+// the account leaving first (LeaveAccount), then deletes it a group at a time (removeGroup), each
+// group its own transaction: a removal cut off (its ctx ended) leaves the account leaving, and the
+// next removal of it, or the store's upkeep, goes on from there.
 func (s *Store) RemoveAccountTelling(ctx context.Context, id model.AccountID, told func(done, total int)) error {
+	if err := s.LeaveAccount(ctx, id); err != nil {
+		return err
+	}
+	return s.FinishRemovingAccount(ctx, id, told)
+}
+
+// FinishRemovingAccount deletes what is left of an account leaving (LeaveAccount) and the account,
+// told as RemoveAccountTelling is; an account the upkeep finished meanwhile is done.
+func (s *Store) FinishRemovingAccount(ctx context.Context, id model.AccountID, told func(done, total int)) error {
 	if told == nil {
 		told = func(int, int) {}
 	}
-	var done, total int
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM message WHERE account = ?`, string(id)).
-		Scan(&total); err != nil {
+	// One removal at a time: the upkeep's holds it for one group at most (leavingStep).
+	s.removing.Lock()
+	defer s.removing.Unlock()
+	done, total, err := s.removalProgress(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		// The upkeep finished it meanwhile.
+		return nil
+	}
+	if err != nil {
 		return wrap("remove account", err)
 	}
 	told(done, total)
-	// Its mail, events and contacts first, in groups, so the account goes after in one short write.
-	for _, table := range []string{"message", "event", "contact"} {
-		step := func(ids []int64) func(tx execer, from, to int) error {
-			return func(tx execer, from, to int) error {
-				_, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE id IN (SELECT value FROM json_each(?)) AND account = ?`,
-					jsonOf(ids[from:to]), string(id))
-				return err
-			}
-		}
-		err := s.eachPage(ctx, "remove account", `SELECT id FROM `+table+` WHERE account = ?`, []any{string(id)},
-			func(ids []int64) error {
-				return s.inGroupsThen(ctx, "remove account", len(ids), step(ids), func(from, to int) {
-					if table != "message" {
-						return
-					}
-					// Mail the sync brought in meanwhile goes too: the total grows with it.
-					done += to - from
-					total = max(total, done)
-					told(done, total)
-				})
-			})
+	for {
+		deleted, gone, err := s.removeGroup(ctx, id)
 		if err != nil {
 			return err
 		}
-		// Mail that left the account meanwhile (a sync's expunge) was never deleted here: what was
-		// deleted is all there was.
-		if table == "message" && done != total {
-			told(done, done)
+		if gone {
+			// Mail that left the account meanwhile (a sync's expunge) was never deleted here: what
+			// was deleted is all there was.
+			if done != total {
+				told(done, done)
+			}
+			return nil
 		}
+		if deleted > 0 {
+			done += deleted
+			total = max(total, done)
+			told(done, total)
+		}
+	}
+}
+
+// removalProgress is how far a leaving account's removal has got: its messages deleted of all it
+// had. sql.ErrNoRows when it is gone.
+func (s *Store) removalProgress(ctx context.Context, id model.AccountID) (done, total int, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(l.total, 0), COALESCE(l.deleted, 0)
+		FROM account a LEFT JOIN account_leaving l ON l.account = a.id WHERE a.id = ?`,
+		string(id)).Scan(&total, &done)
+	return done, max(total, done), err
+}
+
+// removeGroup deletes the next group of a leaving account: its events, then its contacts (few, and
+// cheap, so none of them lingers where reminders or contacts are read), then its messages, as many as the removal's sizer gives, in one transaction; then, with none left, its
+// standing rules and the account itself, in one short write (gone). deleted is how many of its
+// messages the group took.
+func (s *Store) removeGroup(ctx context.Context, id model.AccountID) (deleted int, gone bool, err error) {
+	sizer := s.sizer(classOf(ctx), opRemove)
+	n := max(1, sizer.size())
+	for _, table := range []string{"event", "contact", "message"} {
+		ids, err := s.someIDs(ctx, `SELECT id FROM `+table+` WHERE account = ? ORDER BY id LIMIT ?`, string(id), n)
+		if err != nil {
+			return 0, false, wrap("remove account", err)
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		err = s.writeRows(ctx, opRemove, len(ids), func(tx execer) error {
+			return sizer.group(len(ids), func() error {
+				res, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE id IN (SELECT value FROM json_each(?)) AND account = ?`,
+					jsonOf(ids), string(id))
+				if err != nil || table != "message" {
+					return err
+				}
+				// Mail that left the account meanwhile (a sync's expunge) is not counted.
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				deleted = int(n)
+				_, err = tx.ExecContext(ctx, `UPDATE account_leaving SET deleted = deleted + ? WHERE account = ?`, n, string(id))
+				return err
+			})
+		})
+		return deleted, false, err
 	}
 	// The gate's standing rules name the account by id alone: they go with it, so an account
 	// brought back under its id (a setup keeps the file's) asks again.
-	return s.write(ctx, "remove account", func(tx execer) error {
+	return 0, true, s.write(ctx, "remove account", func(tx execer) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM gate_rules WHERE account = ?`, string(id)); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM account WHERE id = ?`, string(id))
 		return err
 	})
+}
+
+// someIDs is the ids query selects, its last argument the most it gives.
+func (s *Store) someIDs(ctx context.Context, query string, args ...any) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// leavingStep is one group of the upkeep's removals: the next group of an account left leaving by a
+// removal cut off (removeGroup), in the class of the rest of the owner's change, so it goes after
+// the owner's writes and before sync's. done when no account is leaving, or a removal of the
+// owner's holds it (that removal finishes it).
+func (s *Store) leavingStep(ctx context.Context) (bool, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, `SELECT account FROM account_leaving ORDER BY account LIMIT 1`).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, wrap("remove account", err)
+	}
+	if !s.removing.TryLock() {
+		return true, nil
+	}
+	defer s.removing.Unlock()
+	_, _, err = s.removeGroup(OwnersRest(ctx), model.AccountID(id))
+	return false, err
 }

@@ -5,7 +5,6 @@ package mail
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -176,28 +175,6 @@ func TestReuseSelectedFolder(t *testing.T) {
 		if strings.Contains(strings.ToUpper(cmd), "SELECT") || strings.Contains(strings.ToUpper(cmd), "LOGIN") {
 			t.Errorf("served %q for a connection already in the Inbox", cmd)
 		}
-	}
-}
-
-// A server that asks to wait stops fetching ahead and sync until then; the owner, the queue and
-// search still borrow.
-func TestThrottleStopsBackgroundOnly(t *testing.T) {
-	t.Parallel()
-	s := imapserver.Start(t, imapserver.Options{})
-	b := brokerOn(t, s, 3)
-	b.Throttle(time.Now().Add(time.Hour))
-	for _, r := range []Role{RoleAhead, RoleSync} {
-		if _, err := borrowed(t, b, r, "INBOX"); !errors.Is(err, ErrThrottled) {
-			t.Errorf("role %d borrowed while throttled: %v", r, err)
-		}
-	}
-	for _, r := range []Role{RoleOwner, RoleQueue, RoleSearch} {
-		l, err := borrowed(t, b, r, "INBOX")
-		if err != nil {
-			t.Errorf("role %d could not borrow while throttled: %v", r, err)
-			continue
-		}
-		l.Return(nil)
 	}
 }
 

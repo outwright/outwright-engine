@@ -562,3 +562,72 @@ func TestAChangeWaitingForItsTurnCanBeCancelled(t *testing.T) {
 		t.Errorf("accounts = %+v", all)
 	}
 }
+
+// Leaving an account takes its secrets at once, before what is kept of it goes: it is no longer
+// among the accounts, and is among those leaving.
+func TestLeaveTakesItsSecretsAtOnce(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	a, err := h.service.Add(ctx, h.request(imapserver.Password))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.secrets.Set(accounts.RefreshKey(a.ID), model.NewSecret("refresh")); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.service.Leave(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if keys := h.secrets.Keys(); len(keys) != 0 {
+		t.Errorf("secrets left: %v", keys)
+	}
+	if all := h.list(t); len(all) != 0 {
+		t.Errorf("accounts = %+v", all)
+	}
+	leaving, err := h.service.Store.Leaving(ctx)
+	if err != nil || len(leaving) != 1 || leaving[0].ID != a.ID {
+		t.Errorf("leaving %+v, %v", leaving, err)
+	}
+}
+
+// A removal whose account the store's upkeep finished while the command went on (a small account,
+// the upkeep woken by the leaving) is done, not an account not found.
+func TestFinishingARemovalTheUpkeepFinishedIsDone(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	a, err := h.service.Add(ctx, h.request(imapserver.Password))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.service.Leave(ctx, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.service.Store.RunUpkeep(ctx, store.UpkeepOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.service.FinishRemoval(ctx, a.ID, nil); err != nil {
+		t.Fatalf("finishing a removal the upkeep finished: %v", err)
+	}
+}
+
+// A secret that cannot be taken leaves the account as it was, not leaving with its password kept,
+// and the removal fails.
+func TestASecretThatCannotBeTakenLeavesTheAccountAsItWas(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	a, err := h.service.Add(ctx, h.request(imapserver.Password))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.secrets.Err = errors.New("the keychain refused")
+	if err := h.service.Leave(ctx, a.ID); err == nil {
+		t.Fatal("leaving with a secret that cannot be taken answered no error")
+	}
+	h.secrets.Err = nil
+	if all := h.list(t); len(all) != 1 || all[0].ID != a.ID {
+		t.Errorf("accounts = %+v, want the account as it was", all)
+	}
+	if leaving, err := h.service.Store.Leaving(ctx); err != nil || len(leaving) != 0 {
+		t.Errorf("leaving %+v, %v", leaving, err)
+	}
+}

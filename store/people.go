@@ -245,10 +245,10 @@ func nextIDs(ctx context.Context, tx execer, r fillRange, n int) (last int64, go
 
 // stepGroup runs one group of a fill step in the upkeep's class, n rows at most.
 func (s *Store) stepGroup(ctx context.Context, op string, run func(tx execer, n int) (bool, error)) (done bool, err error) {
-	sizer := s.groups[classUpkeep]
+	sizer := s.sizer(classUpkeep, op)
 	n := max(1, sizer.size())
 	err = s.writeClassRows(ctx, classUpkeep, op, n, func(tx execer) error {
-		return sizer.group(func() error {
+		return sizer.group(n, func() error {
 			var stepErr error
 			done, stepErr = run(tx, n)
 			return stepErr

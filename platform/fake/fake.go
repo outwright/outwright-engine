@@ -331,6 +331,9 @@ type Attester struct {
 	// AssertErr, while set, is what every assertion fails with.
 	AssertErr error
 	asserted  int
+	// keyErr, while set, is what every assertion with the key held now fails with, until it is
+	// forgotten (a key the system no longer has).
+	keyErr error
 }
 
 // KeyID is the attester's key, made on first use.
@@ -353,6 +356,9 @@ func (a *Attester) Attest(_ context.Context, _, challenge string) ([]byte, error
 func (a *Attester) Assert(_ context.Context, _, challenge string) ([]byte, error) {
 	a.mu.Lock()
 	err := a.AssertErr
+	if err == nil {
+		err = a.keyErr
+	}
 	a.asserted++
 	a.mu.Unlock()
 	if err != nil {
@@ -375,11 +381,20 @@ func (a *Attester) FailAsserts(err error) {
 	a.AssertErr = err
 }
 
+// FailAssertsUntilForgotten has every assertion fail with err until the key is forgotten: the
+// system no longer has the key the relay knows.
+func (a *Attester) FailAssertsUntilForgotten(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.keyErr = err
+}
+
 // ForgetKey drops the key; the next KeyID makes a new one.
 func (a *Attester) ForgetKey(context.Context) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.key = ""
+	a.keyErr = nil
 	a.forgot++
 }
 

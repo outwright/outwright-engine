@@ -110,3 +110,10 @@ func IsTemporary(err error) bool {
 }
 
 func netError(err error) error { return &Error{Kind: KindNet, Net: err} }
+
+// AsksToWait is whether err is a NO that asks to wait (RFC 5530 UNAVAILABLE, LIMIT, INUSE: the
+// codes the client waits out itself), still so after the client's tries.
+func AsksToWait(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && (e.Kind == KindNo || e.Kind == KindUnavailable) && waitCodes[e.Code]
+}

@@ -301,7 +301,7 @@ func TestAPieceOfWorkNamesItsFolder(t *testing.T) {
 // each wait its own.
 func TestAWaitIsSaidInWords(t *testing.T) {
 	seen := map[string]string{}
-	for _, wait := range []string{"server", "connection", "backoff", "network", "setting"} {
+	for _, wait := range []string{"server", "connection", "backoff", "network", "setting", "sign_in"} {
 		payload := `{"accounts":[{"id":"a2","name":"Home","address":"h@example.org","provider":"own","sync":{"state":"syncing","pending":0,"work":[` +
 			`{"kind":"sync","waiting":"` + wait + `"}]}}]}`
 		_, out, _ := runCLI(t, answering("accounts.list", payload), "x")

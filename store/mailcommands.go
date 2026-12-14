@@ -108,7 +108,7 @@ func (q MailSearch) filters(recipients bool) ([]string, []any) {
 	}
 	if q.Class != "" {
 		// Focused and Other are the Inbox's: mail in another folder is stored Focused unless sorted.
-		sql, args = append(sql, "m.inbox_class = ?", "m.folder IN (SELECT id FROM folder WHERE kind = 'inbox')"), append(args, string(q.Class))
+		sql, args = append(sql, "m.inbox_class = ?", "m.folder IN (SELECT id FROM folder WHERE kind = 'inbox' AND account NOT IN "+leavingAccounts+")"), append(args, string(q.Class))
 	}
 	return sql, args
 }

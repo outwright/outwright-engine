@@ -94,7 +94,7 @@ func TestMetadataRefusedWriteIsNo(t *testing.T) {
 
 func TestMetadataPassingNoIsUnavailableAndOtherNoIsNo(t *testing.T) {
 	s, c := metadataServer(t)
-	s.FailMetadata("[UNAVAILABLE] Try again later")
+	s.FailMetadata("[SERVERBUG] Try again later")
 	if err := c.SetServerMetadata(bg, map[string]*string{metadataEntry: text("x")}); kindOf(err) != KindUnavailable {
 		t.Fatalf("got %v", err)
 	}
@@ -105,15 +105,22 @@ func TestMetadataPassingNoIsUnavailableAndOtherNoIsNo(t *testing.T) {
 }
 
 // A NO keeps its response code, and RFC 5530's passing ones are temporary: a full mailbox, a
-// resource in use, a limit reached, besides UNAVAILABLE and SERVERBUG. Any other NO is not.
+// resource in use, a limit reached, besides UNAVAILABLE and SERVERBUG. Any other NO is not. The
+// client itself waits out a NO asking to wait (busy_test.go), so those are read off the completion.
 func TestANoKeepsItsCodeAndTheTemporaryOnesAreKnown(t *testing.T) {
+	for _, tc := range []struct{ code string }{{"INUSE"}, {"LIMIT"}, {"UNAVAILABLE"}} {
+		err := failure(&completion{status: statusNo, code: tc.code, hasCode: true, text: "Later"})
+		var e *Error
+		if !errors.As(err, &e) || e.Code != tc.code || !IsTemporary(err) {
+			t.Errorf("%s: %#v, temporary %v", tc.code, err, IsTemporary(err))
+		}
+	}
 	s, c := metadataServer(t)
 	for _, tc := range []struct {
 		answer, code string
 		temporary    bool
 	}{
-		{"[OVERQUOTA] Mailbox is full", "OVERQUOTA", true}, {"[INUSE] Locked", "INUSE", true},
-		{"[LIMIT] Too many", "LIMIT", true}, {"[UNAVAILABLE] Try again later", "UNAVAILABLE", true},
+		{"[OVERQUOTA] Mailbox is full", "OVERQUOTA", true},
 		{"[SERVERBUG] Oops", "SERVERBUG", true}, {"[NOPERM] Not yours", "NOPERM", false}, {"Not now", "", false},
 	} {
 		s.FailMetadata(tc.answer)

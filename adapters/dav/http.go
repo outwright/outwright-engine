@@ -32,7 +32,7 @@ func NewHTTPClient(o lineconn.Options) *http.Client {
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-	return httpx.New(httpx.Config{Dial: timeout, Header: timeout, Total: 5 * timeout, RootCAs: o.RootCAs})
+	return httpx.New(httpx.Config{Protocol: "dav", Dial: timeout, Header: timeout, Total: 5 * timeout, RootCAs: o.RootCAs})
 }
 
 var defaultHTTP = sync.OnceValue(func() *http.Client { return NewHTTPClient(lineconn.Options{}) })
@@ -149,6 +149,11 @@ func (c *Client) once(ctx context.Context, method string, u *url.URL, header map
 		req.Header.Set("Authorization", auth)
 	}
 	resp, err := c.http().Do(req)
+	if errors.Is(err, httpx.ErrNotSent) && ctx.Err() == nil {
+		// Ended waiting out the server's pause, never sent, the caller still waiting: the server
+		// asking to wait. A caller that ended keeps its context's error.
+		return Reply{}, statusError(http.StatusTooManyRequests)
+	}
 	if err != nil {
 		return Reply{}, netError(err)
 	}

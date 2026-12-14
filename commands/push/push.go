@@ -38,7 +38,6 @@ const (
 // Service is the push service the commands work on (services/push.Service).
 type Service interface {
 	IsEnabled(ctx context.Context, account model.AccountID) bool
-	OffersPush(ctx context.Context, a model.Account) bool
 	SetupGuide(ctx context.Context, a model.Account) *url.URL
 	Address(ctx context.Context, account model.AccountID) *url.URL
 	IsAddressActive(ctx context.Context, account model.AccountID) bool
@@ -79,7 +78,8 @@ type RenewAnswer struct {
 	RetryAt string `json:"retry_at,omitempty"`
 }
 
-// StatusAnswer is push.status' payload.
+// StatusAnswer is push.status' payload, from what this device holds: no account's server is asked
+// (push.enable asks whether one offers push).
 type StatusAnswer struct {
 	// Offered is whether this build offers push at all.
 	Offered  bool            `json:"offered"`
@@ -90,8 +90,6 @@ type StatusAnswer struct {
 type AccountStatus struct {
 	Account string `json:"account"`
 	Enabled bool   `json:"enabled"`
-	// Offered is whether push can be switched on for the account.
-	Offered bool `json:"offered"`
 	// Guide is where the account's server side is set up, after a switch on found it is not.
 	Guide          string `json:"guide"`
 	Address        string `json:"address"`
@@ -213,7 +211,7 @@ func (d Deps) status(ctx context.Context, req commands.Request, _ commands.Sink)
 	for _, a := range list {
 		st := AccountStatus{Account: string(a.ID)}
 		if d.Push != nil {
-			st.Enabled, st.Offered = d.Push.IsEnabled(ctx, a.ID), d.Push.OffersPush(ctx, a)
+			st.Enabled = d.Push.IsEnabled(ctx, a.ID)
 			st.Guide, st.Address = text(d.Push.SetupGuide(ctx, a)), text(d.Push.Address(ctx, a.ID))
 			st.AddressActive, st.AddressDropped = d.Push.IsAddressActive(ctx, a.ID), d.Push.AddressDropped(ctx, a.ID)
 		}

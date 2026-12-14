@@ -144,6 +144,20 @@ func (r *recorder) syncNotes() []string {
 	return slices.Clone(r.notes)
 }
 
+// mailNotes counts the notes of the mail sync, leaving out the other areas' (fetching ahead notes
+// a pass that goes through once a run).
+func (r *recorder) mailNotes() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, note := range r.notes {
+		if strings.HasPrefix(note, AreaMail+":") {
+			n++
+		}
+	}
+	return n
+}
+
 // coordinator is a coordinator of the harness's store, not yet started; its long waits (the
 // queue's delay, the polling) are an hour unless a test shortens them.
 func (h *harness) coordinator(shape ...func(*CoordinatorConfig)) (*Coordinator, *recorder) {
@@ -494,7 +508,7 @@ func TestPendingIsToldAsTheQueueChanges(t *testing.T) {
 	// the account told synced once neither runs.
 	wait.Until(t, "the start never settled: states", func() bool {
 		states := r.stateList()
-		return len(r.syncNotes()) == 3 && states[len(states)-1] == "synced:0"
+		return r.mailNotes() == 3 && states[len(states)-1] == "synced:0"
 	})
 	id := h.rows(model.FolderInbox)[0].ID
 	told := len(r.stateList())
@@ -522,7 +536,7 @@ func TestAnIdleThatEndsWithNothingQueuedTellsNothing(t *testing.T) {
 	// and the account told synced once neither runs.
 	wait.Until(t, "the start to settle", func() bool {
 		states := r.stateList()
-		return len(r.syncNotes()) == 2 && len(states) > 0 && states[len(states)-1] == "synced:0"
+		return r.mailNotes() == 2 && len(states) > 0 && states[len(states)-1] == "synced:0"
 	})
 	told := len(r.stateList())
 	// Three IDLEs that ran their time: the watch went on past each (a turn told would come before
@@ -791,15 +805,15 @@ func TestADisplayNameChangeKeepsTheConnectionsAndSignsNewMail(t *testing.T) {
 	h := newHarness(t)
 	c, r := h.coordinator()
 	c.RefreshAll(ctx())
-	told, notes := len(r.stateList()), len(r.syncNotes())
+	told, notes := len(r.stateList()), r.mailNotes()
 	h.start(c)
 	h.idling()
 	// The start's own refresh (the poll's first) and the watch's first sync run behind the test:
-	// both end first (each notes its sync, and the account is told synced once neither runs), or
-	// their logins, their send of the queue and the old name would be counted as this test's.
+	// both end first (each notes its mail sync, and the account is told synced once neither runs),
+	// or their logins, their send of the queue and the old name would be counted as this test's.
 	wait.Until(t, "the start's refresh and the watch's first sync to end", func() bool {
 		states := r.stateList()
-		return len(r.syncNotes()) == notes+2 && len(states) > told && states[len(states)-1] == StateSynced+":0"
+		return r.mailNotes() == notes+2 && len(states) > told && states[len(states)-1] == StateSynced+":0"
 	})
 	logins := h.imap.LoginAttempts()
 	renamed := h.account
@@ -1016,11 +1030,12 @@ func TestAWatcherThatIsIdlingClearsTheEarlierError(t *testing.T) {
 }
 
 // LockTests.reconnectsWaitLongerEachTimeUpToTheCap: here 400 ms, then 800 ms and no longer. Each
-// wait is the watch's after a refusal, ended by the test, and the next try follows it.
+// wait is the watch's after its server could not be reached, ended by the test, and the next try
+// follows it. (A refused sign-in is not tried again at all: signin_hold_test.go.)
 func TestReconnectsWaitLongerEachTimeUpToTheCap(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
-	must(t, h.secrets.Set(accounts.PasswordKey(h.account.ID), model.NewSecret("wrong")))
+	h.imap.Stop()
 	c, _ := h.coordinator(func(cfg *CoordinatorConfig) {
 		cfg.BackoffMin, cfg.BackoffMax = 400*time.Millisecond, 800*time.Millisecond
 	})
@@ -1033,16 +1048,11 @@ func TestReconnectsWaitLongerEachTimeUpToTheCap(t *testing.T) {
 	h.start(c)
 	var waits []time.Duration
 	for range 4 {
-		refusals := len(h.imap.LoginRefusals())
-		waits = append(waits, wait.Recv(t, "the watch's wait after a refusal", asked))
+		// Each wait follows a try that failed; ending it brings the next try, and its wait.
+		waits = append(waits, wait.Recv(t, "the watch's wait after a failure", asked))
 		ends <- time.Time{}
-		// The wait over, the watch tries again, and is refused again.
-		wait.Until(t, "the next try", func() bool { return len(h.imap.LoginRefusals()) > refusals })
 	}
 	c.Stop()
-	if code := asSync(c.LastError(h.account.ID)).Code(); code != "imap.authentication_failed" {
-		t.Errorf("recorded %s", code)
-	}
 	if want := []time.Duration{400 * time.Millisecond, 800 * time.Millisecond, 800 * time.Millisecond, 800 * time.Millisecond}; !slices.Equal(waits, want) {
 		t.Errorf("waits %v, want %v: twice as long each time, capped at 800 ms", waits, want)
 	}

@@ -17,7 +17,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/outwright/outwright-engine/adapters/httpx"
 	"github.com/outwright/outwright-engine/adapters/lineconn"
+	"github.com/outwright/outwright-engine/adapters/retry"
 )
 
 // The caps on what is read of mail.
@@ -92,7 +94,6 @@ const messageSelect = "id,parentFolderId,subject,from,toRecipients,ccRecipients,
 // MailFolders is every mail folder, child folders walked (at most maxMailFolders, maxFolderDepth
 // deep), each well-known folder named.
 func (c *Client) MailFolders(ctx context.Context) ([]MailFolder, error) {
-	ctx = withWaitBudget(ctx)
 	type level struct {
 		path  string
 		depth int
@@ -419,7 +420,6 @@ func (c *Client) immutable(ctx context.Context, messages []MailMessage) ([]MailM
 // turn (already immutable, or gone) is looked up, which answers with the immutable id where
 // Prefer is honoured. An id Graph no longer has is left out.
 func (c *Client) ImmutableIDs(ctx context.Context, ids []string) (map[string]string, error) {
-	ctx = withWaitBudget(ctx)
 	var todo []string
 	asked := map[string]bool{}
 	for _, id := range ids {
@@ -584,7 +584,6 @@ func (c *Client) messages(ctx context.Context, first *url.URL, n int) ([]MailMes
 // messagePages hands a listing's pages, from first on, to page until it answers false; whether the
 // listing ended (no next link), at most maxPages pages.
 func (c *Client) messagePages(ctx context.Context, first *url.URL, page func([]MailMessage) (bool, error)) (bool, error) {
-	ctx = withWaitBudget(ctx)
 	next := first
 	seen := map[string]bool{first.String(): true}
 	for range maxPages {
@@ -676,12 +675,11 @@ type subAnswer struct {
 }
 
 // batchGet asks GET me/messages/{id}?$select=selection of each id, batchSize per $batch, and
-// hands each answer but a throttled one to each. A throttled sub-request is asked again once,
-// after the longest Retry-After of its batch (capped); throttled again, or throttled when the
-// call's waits together would pass maxRetryAfter, the call is KindThrottled: one call never holds
-// the account for longer than one wait.
+// hands each answer but a throttled one to each. A throttled sub-request is a server's ask to wait
+// as a 429 of the whole request is: noted on the server's pause (the longest Retry-After of its
+// batch) and asked again once the pause is over, at most retry.Tries times: throttled still, the
+// call is KindThrottled. A context that ends during a wait ends the call (KindNet).
 func (c *Client) batchGet(ctx context.Context, ids []string, selection string, each func(id string, status int, body []byte)) error {
-	ctx = withWaitBudget(ctx)
 	var todo []string
 	unique := map[string]bool{}
 	for _, id := range ids {
@@ -692,18 +690,20 @@ func (c *Client) batchGet(ctx context.Context, ids []string, selection string, e
 	}
 	for start := 0; start < len(todo); start += batchSize {
 		chunk := todo[start:min(len(todo), start+batchSize)]
-		for attempt := 0; len(chunk) > 0; attempt++ {
+		for tries := 0; len(chunk) > 0; tries++ {
 			answers, err := c.batch(ctx, chunk, selection)
 			if err != nil {
 				return err
 			}
 			var throttled []string
-			var wait time.Duration
+			var asked time.Duration
+			code := ""
 			for _, a := range answers {
 				if a.status == http.StatusTooManyRequests || a.status == http.StatusServiceUnavailable {
 					throttled = append(throttled, a.id)
-					_, d := retryAfter(a.retryAfter)
-					wait = max(wait, d)
+					d, _ := httpx.RetryAfter(a.retryAfter, time.Now())
+					asked = max(asked, d)
+					code = strconv.Itoa(a.status)
 					continue
 				}
 				each(a.id, a.status, a.body)
@@ -711,16 +711,33 @@ func (c *Client) batchGet(ctx context.Context, ids []string, selection string, e
 			if len(throttled) == 0 {
 				break
 			}
-			if attempt > 0 {
+			if asked == 0 {
+				// The $batch itself was answered, which starts the server's backoff over: the
+				// sub-requests' own asks in a row decide it.
+				asked = c.pauses().Backoff(tries)
+			}
+			server := c.pauseKey(ctx)
+			c.pauses().Busy("graph", server, http.MethodPost, code, asked)
+			if tries >= retry.Tries {
 				return fail(KindThrottled)
 			}
-			if err := c.wait(ctx, wait); err != nil {
-				return err
+			if err := c.pauses().Wait(ctx, server); err != nil {
+				return netErr(ctx)
 			}
 			chunk = throttled
 		}
 	}
 	return nil
+}
+
+// pauseKey is the key the HTTP client pauses this account's requests to Graph under
+// (httpx.PauseKey): Graph throttles each mailbox apart.
+func (c *Client) pauseKey(ctx context.Context) string {
+	bearer, err := c.token(ctx)
+	if err != nil {
+		return httpx.Server(c.base)
+	}
+	return httpx.PauseKey(c.base, "Bearer "+lineconn.Clean(bearer.Reveal()))
 }
 
 // batch posts one $batch of GETs of ids (at most batchSize) and is the answers, each under its id.
@@ -1154,7 +1171,6 @@ func attachmentJSON(a OutgoingAttachment) map[string]any {
 // request of its own, and those past uploadThreshold by an upload session. A draft left half
 // made is deleted. Its id.
 func (c *Client) CreateDraftParts(ctx context.Context, p OutgoingParts) (string, error) {
-	ctx = withWaitBudget(ctx)
 	message := draftJSON(p)
 	base, err := json.Marshal(message)
 	if err != nil {
@@ -1252,7 +1268,6 @@ func uploadURL(data []byte) (*url.URL, error) {
 // upload puts data to an upload session's URL in chunks of uploadChunk. The URL authorizes the
 // upload itself: no bearer token goes with it, and only to a Microsoft upload host.
 func (c *Client) upload(ctx context.Context, u *url.URL, data []byte) error {
-	ctx = withWaitBudget(ctx)
 	allowed := c.uploadAllowed
 	if allowed == nil {
 		allowed = microsoftUpload
@@ -1269,28 +1284,20 @@ func (c *Client) upload(ctx context.Context, u *url.URL, data []byte) error {
 	return nil
 }
 
-// putChunk puts one chunk, tried once more after a throttle's Retry-After.
+// putChunk puts one chunk (a throttle is waited out by the HTTP client).
 func (c *Client) putChunk(ctx context.Context, u *url.URL, chunk []byte, start, total int) error {
-	for waited := false; ; waited = true {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), bytes.NewReader(chunk))
-		if err != nil {
-			return fail(KindMalformed)
-		}
-		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("Content-Range", lineconn.Clean("bytes "+strconv.Itoa(start)+"-"+strconv.Itoa(start+len(chunk)-1)+"/"+strconv.Itoa(total)))
-		answer, err := cappedFetch(ctx, c.http(), req, maxUploadAnswer)
-		if err != nil {
-			return err
-		}
-		if answer.status >= 200 && answer.status < 300 {
-			return nil
-		}
-		given, wait := retryAfter(answer.retryAfter)
-		if waited || !given || (answer.status != http.StatusTooManyRequests && answer.status != http.StatusServiceUnavailable) {
-			return failureWith(answer.status, answer.body)
-		}
-		if err := c.wait(ctx, wait); err != nil {
-			return err
-		}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), bytes.NewReader(chunk))
+	if err != nil {
+		return fail(KindMalformed)
 	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Content-Range", lineconn.Clean("bytes "+strconv.Itoa(start)+"-"+strconv.Itoa(start+len(chunk)-1)+"/"+strconv.Itoa(total)))
+	answer, err := cappedFetch(ctx, c.http(), req, maxUploadAnswer)
+	if err != nil {
+		return err
+	}
+	if answer.status >= 200 && answer.status < 300 {
+		return nil
+	}
+	return failureWith(answer.status, answer.body)
 }

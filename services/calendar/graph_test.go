@@ -389,7 +389,9 @@ func TestASecondGraph401OnTheCalendarNeedsSignIn(t *testing.T) {
 func TestAGraph429StopsTheRun(t *testing.T) {
 	h := withGraphCalendar(t)
 	h.graph.AddCalendar(graphserver.Calendar{Name: "Calendar"})
-	h.graph.FailNext(429)
+	for range lasting(429) {
+		h.graph.FailNext(429)
+	}
 	var se *SyncError
 	if err := h.syncer().Sync(h.ctx); !errors.As(err, &se) || se.Code() != "graph.throttled" {
 		t.Fatalf("err = %v", err)

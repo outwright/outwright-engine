@@ -363,7 +363,7 @@ func hasContacts(a model.Account) bool {
 // accountIn is the account in a transaction; false when it is not held or cannot be read.
 func accountIn(ctx context.Context, tx execer, id string) (model.Account, bool, error) {
 	var data string
-	err := tx.QueryRowContext(ctx, `SELECT data FROM account WHERE id = ?`, id).Scan(&data)
+	err := tx.QueryRowContext(ctx, `SELECT data FROM account WHERE id = ? AND id NOT IN (SELECT account FROM account_leaving)`, id).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Account{}, false, nil
 	}

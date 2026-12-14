@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/outwright/outwright-engine/adapters/httpx"
 	"github.com/outwright/outwright-engine/model"
 )
 
@@ -208,6 +210,8 @@ func TestStatusCodesMap(t *testing.T) {
 	}
 	for _, c := range cases {
 		server, client, _ := withGraph(t)
+		// A 429 or 503 as the client sees it when its HTTP client did not wait it out.
+		client.HTTP = &http.Client{}
 		server.FailNext(c.status)
 		_, err := client.Folders(context.Background())
 		if !errors.Is(err, c.want) {
@@ -294,4 +298,25 @@ func arbitraryJSON(n int, pieces []string) [][]byte {
 		out = append(out, []byte(sb.String()))
 	}
 	return out
+}
+
+// notSent is a transport whose every request ended waiting out its server's pause, unsent.
+type notSent struct{}
+
+func (notSent) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("%w: %w", httpx.ErrNotSent, context.Canceled)
+}
+
+// A call that ended while it waited out its server's pause, before it was sent, was not carried
+// out: a throttle, never a lost answer that may have been done (a send is not held as maybe sent).
+func TestACallEndedBeforeItWasSentWasNotDone(t *testing.T) {
+	req, err := http.NewRequest(http.MethodPost, "https://graph.example.org/v1.0/me/sendMail", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cappedFetch(context.Background(), &http.Client{Transport: notSent{}}, req, 1<<10)
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindThrottled || MayHaveBeenDone(err) {
+		t.Fatalf("a call never sent: %v", err)
+	}
 }

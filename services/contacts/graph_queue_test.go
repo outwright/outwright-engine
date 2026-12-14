@@ -220,7 +220,9 @@ func TestGraphThrottlingStopsTheQueueWithoutCounting(t *testing.T) {
 	s, _ := h.syncedBo()
 	bo := h.only()
 	h.must(h.store.UpdateContact(h.ctx, bo.ID, model.ContactDetails{GivenName: "Bo", FamilyName: "Later"}))
-	h.graph.FailNext(429)
+	for range lasting(429) {
+		h.graph.FailNext(429)
+	}
 	err := s.RunChanges(h.ctx)
 	var se *SyncError
 	if !errors.As(err, &se) || se.Code() != "graph.throttled" {
@@ -571,7 +573,9 @@ func TestThrottlingThenARefusedGraphTokenIsSurvived(t *testing.T) {
 	h := withGraphContacts(t)
 	s, _ := h.syncedBo()
 	h.must(h.store.UpdateContact(h.ctx, h.only().ID, model.ContactDetails{GivenName: "Bo", FamilyName: "Through"}))
-	h.graph.FailNext(429)
+	for range lasting(429) {
+		h.graph.FailNext(429)
+	}
 	h.graph.FailNext(401)
 	var se *SyncError
 	if err := s.Sync(h.ctx); !errors.As(err, &se) || se.Code() != "graph.throttled" {

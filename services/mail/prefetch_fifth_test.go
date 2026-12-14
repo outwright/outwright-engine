@@ -79,10 +79,10 @@ func TestAnAccountPausedForUnfitMailWaitsLongerEachTime(t *testing.T) {
 	s.answer = func(model.MessageID) (int, error) { return 0, errUnfitAhead }
 	clock := &testClock{now: fixedNow}
 	c, _ := h.coordinator(clock.shape)
-	c.prefetch(ctx(), s) // marked a day, paused prefetchBackoff
-	clock.add(prefetchBackoff)
+	c.prefetch(ctx(), s) // marked a day, paused unfitBackoff
+	clock.add(unfitBackoff)
 	c.prefetch(ctx(), s) // marked a week, paused twice as long
-	clock.add(prefetchBackoff)
+	clock.add(unfitBackoff)
 	c.prefetch(ctx(), s)
 	if got := s.askedFor(); len(got) != 2*refusalsInARow {
 		t.Fatalf("asked %d, want the second pause to last longer", len(got))

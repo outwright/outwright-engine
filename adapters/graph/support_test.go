@@ -8,10 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/outwright/outwright-engine/adapters/httpx"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/fakes/graphserver"
 	"github.com/outwright/outwright-engine/model"
 )
@@ -35,9 +39,52 @@ func (r *renewals) setToken(t string) {
 	r.token = t
 }
 
+// waits is the servers' pauses of a test's client, on a clock of its own: each wait moves the clock
+// on and is over at once, and is kept.
+type waits struct {
+	mu     sync.Mutex
+	now    time.Time
+	took   []time.Duration
+	pauses *retry.Waits
+}
+
+func newWaits() *waits {
+	w := &waits{now: time.Unix(1e9, 0)}
+	w.pauses = &retry.Waits{
+		Jitter: func(n int64) int64 { return n - 1 },
+		Now: func() time.Time {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return w.now
+		},
+		After: func(d time.Duration, f func()) func() bool {
+			w.mu.Lock()
+			w.took = append(w.took, d)
+			w.now = w.now.Add(d)
+			w.mu.Unlock()
+			f()
+			return func() bool { return false }
+		},
+	}
+	return w
+}
+
+func (w *waits) all() []time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.took)
+}
+
 // withGraph is a fake Graph server and a client for it whose token is renewals.token; a renewal
 // makes it "token-2".
 func withGraph(t *testing.T) (*graphserver.Server, *Client, *renewals) {
+	t.Helper()
+	server, client, r, _ := withGraphWaits(t)
+	return server, client, r
+}
+
+// withGraphWaits is withGraph, its client's waits for a throttling server on w.
+func withGraphWaits(t *testing.T) (*graphserver.Server, *Client, *renewals, *waits) {
 	t.Helper()
 	server := graphserver.Start(t)
 	r := &renewals{token: "token-1"}
@@ -57,7 +104,10 @@ func withGraph(t *testing.T) (*graphserver.Server, *Client, *renewals) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return server, client, r
+	w := newWaits()
+	client.HTTP = httpx.New(httpx.Config{Dial: 10 * time.Second, Waits: w.pauses})
+	client.waits = w.pauses
+	return server, client, r, w
 }
 
 func jsonOf(t testing.TB, v any) []byte {

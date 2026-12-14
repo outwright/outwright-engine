@@ -1424,6 +1424,12 @@ func (s *JMAPSyncer) FetchAhead(ctx context.Context, _ model.FolderID, ids []mod
 		return 0, err
 	}
 	ask.Limit = max(1, min(ask.Limit, maxJMAPBody))
+	// The downloads run side by side under one turn of the server's.
+	end, ok := ask.turn(ctx)
+	if !ok {
+		return 0, &SyncError{Kind: KindCancelled, Err: ctx.Err()}
+	}
+	defer end()
 	// One request of the session's is left to the owner, the queue and the sync: fetching ahead
 	// never has them wait behind its downloads.
 	width := max(1, c.Session().Limits.MaxConcurrentRequests-1)

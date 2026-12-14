@@ -14,8 +14,11 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/outwright/outwright-engine/adapters/retry"
 )
 
 // Config is how long a client waits, and whom it trusts.
@@ -29,6 +32,12 @@ type Config struct {
 	Total time.Duration
 	// RootCAs is the trust; nil is the system's (set only in tests).
 	RootCAs *x509.CertPool
+	// Protocol names the protocol the client speaks (jmap, graph, dav, oauth) in the log of a
+	// server's ask to wait.
+	Protocol string
+	// Waits is the servers' pauses a 429 or 503 is waited out with; nil is retry.Shared (tests set
+	// their own).
+	Waits *retry.Waits
 }
 
 // maxHeaderBytes caps an answer's header fields.
@@ -36,11 +45,16 @@ const maxHeaderBytes = 64 << 10
 
 // New is a client with TLS 1.2 or later, no proxy (one named in the environment never sees a
 // credential or the mail), no cookies, the answer's headers capped, and no redirect followed by
-// itself: each caller decides where a 3xx may go.
+// itself: each caller decides where a 3xx may go. A server's ask to wait (429 or 503) is waited
+// out and the request sent again (Retrying).
 func New(c Config) *http.Client {
 	dialer := &net.Dialer{Timeout: c.Dial, KeepAlive: 30 * time.Second}
+	waits := c.Waits
+	if waits == nil {
+		waits = retry.Shared
+	}
 	return &http.Client{
-		Transport: &http.Transport{
+		Transport: &retrying{waits: waits, protocol: c.Protocol, next: &http.Transport{
 			Proxy:                  nil,
 			DialContext:            dialer.DialContext,
 			TLSClientConfig:        &tls.Config{RootCAs: c.RootCAs, MinVersion: tls.VersionTLS12},
@@ -49,7 +63,7 @@ func New(c Config) *http.Client {
 			MaxResponseHeaderBytes: maxHeaderBytes,
 			ForceAttemptHTTP2:      true,
 			IdleConnTimeout:        90 * time.Second,
-		},
+		}},
 		Timeout:       c.Total,
 		CheckRedirect: refuseRedirect,
 	}
@@ -103,4 +117,32 @@ func ReadCapped(resp *http.Response, limit int64) ([]byte, error) {
 		return nil, ErrTooLarge
 	}
 	return body, nil
+}
+
+// MaxRetryAfterText is the longest Retry-After value read: a number of seconds or an HTTP date
+// is far shorter.
+const MaxRetryAfterText = 64
+
+// longestRetryAfter bounds the wait a Retry-After may ask for, so no value overflows a duration.
+const longestRetryAfter = 365 * 24 * time.Hour
+
+// RetryAfter is the wait a Retry-After value asks for (RFC 9110 section 10.2.3) at now: its
+// seconds, or the time until its HTTP date, never below zero nor above a year. given is false for
+// no value; one longer than MaxRetryAfterText, or neither seconds nor a date, is given with no wait.
+func RetryAfter(value string, now time.Time) (wait time.Duration, given bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, false
+	}
+	if len(value) > MaxRetryAfterText {
+		return 0, true
+	}
+	if secs, err := strconv.ParseInt(value, 10, 64); err == nil {
+		secs = min(max(secs, 0), int64(longestRetryAfter/time.Second))
+		return time.Duration(secs) * time.Second, true
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return min(max(at.Sub(now), 0), longestRetryAfter), true
+	}
+	return 0, true
 }

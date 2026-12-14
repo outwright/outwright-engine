@@ -70,6 +70,22 @@ func (s *Store) RunUpkeep(ctx context.Context, o UpkeepOptions) error {
 	}
 	steps := []func(context.Context) (bool, error){s.fillStep, s.copiesStep, s.peopleStep, s.namesStep(o.DecodeName, o.NamesFromBody), s.mergeStep, statistics,
 		roomy(s.moveStep), roomy(s.compactStep), statistics}
+	// Removals cut off go first; one that fails is tried again at the next run, and keeps none of
+	// the other steps from theirs.
+	var leavingErr error
+	for ctx.Err() == nil {
+		done, err := s.leavingStep(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			leavingErr = err
+			break
+		}
+		if done {
+			break
+		}
+	}
 	for _, step := range steps {
 		for groups := 0; ctx.Err() == nil; groups++ {
 			done, err := step(ctx)
@@ -85,7 +101,7 @@ func (s *Store) RunUpkeep(ctx context.Context, o UpkeepOptions) error {
 			}
 		}
 	}
-	return nil
+	return leavingErr
 }
 
 // roomFor waits while the store's disk has less free than four times the body move's last group
@@ -177,10 +193,10 @@ func (s *Store) fillStep(ctx context.Context) (done bool, err error) {
 	if err := s.readAhead(ctx, s.warmFill); err != nil {
 		return false, err
 	}
-	sizer := s.groups[classUpkeep]
+	sizer := s.sizer(classUpkeep, opFill)
 	n := max(1, sizer.size())
 	err = s.writeClassRows(ctx, classUpkeep, opFill, n, func(tx execer) error {
-		return sizer.group(func() error {
+		return sizer.group(n, func() error {
 			var stepErr error
 			done, stepErr = fillGroup(ctx, tx, n)
 			return stepErr

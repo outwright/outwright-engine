@@ -9,13 +9,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/httpx"
 	"github.com/outwright/outwright-engine/adapters/lineconn"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 )
 
@@ -27,8 +27,6 @@ const (
 	maxPages = 200
 	// maxListing is all the pages of one listing together.
 	maxListing = 32 << 20
-	// maxRetryAfter is the longest one call waits for throttles, all its waits together.
-	maxRetryAfter = 60 * time.Second
 	// maxErrorCode is the longest error code read from an error body.
 	maxErrorCode = 64
 )
@@ -43,17 +41,18 @@ type RenewFunc func(ctx context.Context, refused model.Secret) bool
 // scheme, host and port (@odata.nextLink included); redirects are not followed; answers are
 // capped at 4 MiB and listings at 200 pages and 32 MiB in all, and a listing whose next link
 // leads back to a page it gave ends. A 401 asks Renew once with the refused token and, when it
-// says so, is tried again with a fresh one. A 429 or 503 that gives a Retry-After is tried again
-// once after it; one without stays a failure. The waits of one call (a request, a whole listing, a
-// whole upload) come to at most a minute in all, past which it is KindThrottled.
+// says so, is tried again with a fresh one. A 429 or 503 is waited out by the HTTP client
+// (httpx.New), up to retry.Tries times and as long as the call's context and timeout allow; one
+// that reaches the client then is KindThrottled.
 type Client struct {
 	base  *url.URL
 	token TokenFunc
 	renew RenewFunc
 	// HTTP is the client to send with; nil is NewHTTPClient with no options.
 	HTTP *http.Client
-	// sleep waits before a throttled call is tried again; nil waits on a timer (tests set it).
-	sleep func(ctx context.Context, d time.Duration) error
+	// waits is the servers' pauses a throttled $batch sub-request is waited out with; nil is
+	// retry.Shared (tests set the one their HTTP client has).
+	waits *retry.Waits
 	// uploadAllowed is whether an upload session's URL may be sent to; nil is microsoftUpload
 	// (tests allow loopback).
 	uploadAllowed func(u *url.URL) bool
@@ -138,7 +137,6 @@ type request struct {
 
 // send is the body of a 2xx answer to method on u.
 func (c *Client) send(ctx context.Context, method string, u *url.URL, r request) ([]byte, error) {
-	ctx = withWaitBudget(ctx)
 	if err := c.check(u); err != nil {
 		return nil, err
 	}
@@ -151,7 +149,7 @@ func (c *Client) send(ctx context.Context, method string, u *url.URL, r request)
 	if r.contentType == "" {
 		r.contentType = "application/json"
 	}
-	renewed, waited := false, false
+	renewed := false
 	for {
 		bearer, err := c.token(ctx)
 		if err != nil {
@@ -180,109 +178,31 @@ func (c *Client) send(ctx context.Context, method string, u *url.URL, r request)
 		if status >= 200 && status < 300 {
 			return answer.body, nil
 		}
-		throttled := status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable
 		switch {
 		case status == http.StatusUnauthorized && !renewed && c.renew(ctx, bearer):
 			renewed = true
-		case throttled:
-			given, wait := retryAfter(answer.retryAfter)
-			if !given || waited {
-				return nil, throttledWith(status, given, answer.body)
-			}
-			waited = true
-			if err := c.wait(ctx, wait); err != nil {
-				return nil, err
-			}
 		default:
 			return nil, failureWith(status, answer.body)
 		}
 	}
 }
 
-// waitBudget is what one call (a request, a whole listing, a whole upload) has left to wait for
-// throttles: maxRetryAfter in all.
-type waitBudget struct {
-	mu   sync.Mutex
-	left time.Duration
-}
-
-type waitBudgetKey struct{}
-
-// withWaitBudget is ctx carrying a call's wait budget: the one it carries already, else a new one.
-// A call of several requests takes one first, so its requests share it.
-func withWaitBudget(ctx context.Context) context.Context {
-	if _, ok := ctx.Value(waitBudgetKey{}).(*waitBudget); ok {
-		return ctx
-	}
-	return context.WithValue(ctx, waitBudgetKey{}, &waitBudget{left: maxRetryAfter})
-}
-
-// CleanupLimit is the longest a cleanup after a failed call takes in all, its throttle waits
-// included.
+// CleanupLimit is the longest a cleanup after a failed call takes in all, its waits for a
+// throttling server included.
 const CleanupLimit = 30 * time.Second
 
 // ForCleanup is ctx for a cleanup after a call that failed (a draft deleted): it outlives ctx's
-// end, has a wait budget of its own (the failed call may have spent its own), and ends after
-// CleanupLimit.
+// end, and ends after CleanupLimit.
 func ForCleanup(ctx context.Context) (context.Context, context.CancelFunc) {
-	fresh := context.WithValue(context.WithoutCancel(ctx), waitBudgetKey{}, &waitBudget{left: CleanupLimit})
-	return context.WithTimeout(fresh, CleanupLimit)
+	return context.WithTimeout(context.WithoutCancel(ctx), CleanupLimit)
 }
 
-// spend takes d from ctx's wait budget; false when it has not that much left.
-func spend(ctx context.Context, d time.Duration) bool {
-	b, ok := ctx.Value(waitBudgetKey{}).(*waitBudget)
-	if !ok {
-		return d <= maxRetryAfter
+// pauses is the servers' pauses the client's throttled sub-requests are waited out with.
+func (c *Client) pauses() *retry.Waits {
+	if c.waits != nil {
+		return c.waits
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if d > b.left {
-		return false
-	}
-	b.left -= d
-	return true
-}
-
-// wait waits d, or less when the context ends (KindNet); KindThrottled, without waiting, when the
-// call's wait budget has not d left.
-func (c *Client) wait(ctx context.Context, d time.Duration) error {
-	if !spend(ctx, d) {
-		return fail(KindThrottled)
-	}
-	if c.sleep != nil {
-		return c.sleep(ctx, d)
-	}
-	if d <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return netErr(ctx)
-	}
-}
-
-// retryAfter is whether a Retry-After header was given, and the wait it asks for: its seconds or
-// its date, at most maxRetryAfter, zero for one that is neither.
-func retryAfter(value string) (bool, time.Duration) {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return false, 0
-	}
-	if len(value) > 64 {
-		return true, 0
-	}
-	var wait time.Duration
-	if secs, err := strconv.ParseInt(value, 10, 64); err == nil {
-		wait = time.Duration(min(max(secs, 0), int64(maxRetryAfter/time.Second))) * time.Second
-	} else if at, err := http.ParseTime(value); err == nil {
-		wait = time.Until(at)
-	}
-	return true, min(max(wait, 0), maxRetryAfter)
+	return retry.Shared
 }
 
 // codeChars are the characters an error code may hold.
@@ -303,15 +223,6 @@ func errorCode(body []byte) string {
 		return ""
 	}
 	return code
-}
-
-// throttledWith is a throttle's failure, saying whether it asked to come back after a while.
-func throttledWith(status int, given bool, body []byte) error {
-	err := failureWith(status, body)
-	if e, ok := err.(*Error); ok {
-		e.RetryAfter = given
-	}
-	return err
 }
 
 // failureWith is what a status other than 2xx means, with the body's error code.
@@ -338,7 +249,6 @@ func (c *Client) check(u *url.URL) error {
 
 // pages is every page of a listing, following @odata.nextLink on the same host.
 func (c *Client) pages(ctx context.Context, first *url.URL, prefer string) ([][]byte, error) {
-	ctx = withWaitBudget(ctx)
 	next := first
 	seen := map[string]bool{first.String(): true}
 	var pages [][]byte

@@ -53,7 +53,7 @@ func drain(ctx context.Context, q execer, query string, args ...any) error {
 // warmFill reads what the next group of the conversations' fill recounts: the next of an Inbox's
 // messages newest first, or the account's next threads, and every message of their threads.
 func (s *Store) warmFill(ctx context.Context) error {
-	n := max(1, s.groups[classUpkeep].size())
+	n := max(1, s.sizer(classUpkeep, opFill).size())
 	var (
 		account string
 		threads []string
@@ -100,19 +100,19 @@ func (s *Store) warmFill(ctx context.Context) error {
 }
 
 // nextRange is the next group of a fill by id: past at, up to until, n rows; false when none.
-func (s *Store) nextRange(ctx context.Context, step string) (fillRange, int64, bool, error) {
+func (s *Store) nextRange(ctx context.Context, step, op string) (fillRange, int64, bool, error) {
 	r, err := fillRangeOf(ctx, s.db, step)
 	if err != nil || r.done || !r.cleared {
 		return r, 0, false, ignoreNoRows(err)
 	}
-	last, got, err := nextIDs(ctx, s.db, r, max(1, s.groups[classUpkeep].size()))
+	last, got, err := nextIDs(ctx, s.db, r, max(1, s.sizer(classUpkeep, op).size()))
 	return r, last, err == nil && got > 0, err
 }
 
 // warmCopies reads what the next group of the copies' fill reads: its messages and each one's
 // copies elsewhere.
 func (s *Store) warmCopies(ctx context.Context) error {
-	r, last, ok, err := s.nextRange(ctx, fillCopies)
+	r, last, ok, err := s.nextRange(ctx, fillCopies, opCopies)
 	if err != nil || !ok {
 		return err
 	}
@@ -123,7 +123,7 @@ func (s *Store) warmCopies(ctx context.Context) error {
 // warmPeople reads what the next group of the people's fill reads and writes over: its messages'
 // addresses, and the people and the address rows of each.
 func (s *Store) warmPeople(ctx context.Context) error {
-	r, last, ok, err := s.nextRange(ctx, fillPeople)
+	r, last, ok, err := s.nextRange(ctx, fillPeople, opPeople)
 	if err != nil || !ok {
 		return err
 	}

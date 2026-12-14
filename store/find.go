@@ -814,8 +814,8 @@ func scopeConditions(q MailSearch) ([]string, []any) {
 			args = append(args, int64(f))
 		}
 	}
-	// Junk is never searched.
-	sql = append(sql, "m.folder NOT IN (SELECT id FROM folder WHERE kind = 'junk')")
+	// Junk is never searched, nor an account being removed.
+	sql = append(sql, "m.folder NOT IN (SELECT id FROM folder WHERE kind = 'junk')", "m.account NOT IN "+leavingAccounts)
 	return sql, args
 }
 
@@ -854,8 +854,8 @@ func (s *Store) scopeFolders(ctx context.Context, q MailSearch) ([]int64, error)
 	if q.Class != "" {
 		conditions = append(conditions, "kind = 'inbox'")
 	}
-	// Junk is never searched.
-	conditions = append(conditions, "kind != 'junk'")
+	// Junk is never searched, nor an account being removed.
+	conditions = append(conditions, "kind != 'junk'", "account NOT IN "+leavingAccounts)
 	return idColumn(ctx, s.db, `SELECT id FROM folder WHERE `+strings.Join(conditions, " AND ")+` ORDER BY id LIMIT ?`,
 		append(args, maxFolders)...)
 }

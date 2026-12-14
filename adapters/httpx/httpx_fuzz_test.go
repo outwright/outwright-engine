@@ -13,3 +13,8 @@ func FuzzIsLoopback(f *testing.F) {
 	isLoopbackSeeds(f, func(host string) { f.Add(host) })
 	f.Fuzz(checkIsLoopback)
 }
+
+func FuzzRetryAfter(f *testing.F) {
+	retryAfterSeeds(f, func(value string) { f.Add(value) })
+	f.Fuzz(checkRetryAfter)
+}

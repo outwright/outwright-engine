@@ -42,6 +42,7 @@ func (s *Service) due(ctx context.Context, account model.AccountID) bool {
 // server in a row that did not prove itself, is kept as refused (true: push for it is off for
 // good); any other failure doubles the wait before the next try.
 func (s *Service) failed(ctx context.Context, account model.AccountID, err error) (refused bool) {
+	s.noteFailure(account, err)
 	r, _, rerr := s.cfg.Store.PushRetry(ctx, account)
 	if rerr != nil {
 		return isFinalRefusal(err)
@@ -63,6 +64,23 @@ func (s *Service) failed(ctx context.Context, account model.AccountID, err error
 	}
 	_ = s.cfg.Store.SetPushRetry(ctx, r)
 	return r.Refused != ""
+}
+
+// noteFailure logs and journals a failure renewal met for the account, by its code (renewCode).
+func (s *Service) noteFailure(account model.AccountID, err error) {
+	code := renewCode(err)
+	s.cfg.Log.Warn("push", "account", string(account), "failed", code, "error", errorText(err))
+	if s.cfg.Journal != nil {
+		s.cfg.Journal.NotePush(account, code)
+	}
+}
+
+// errorText is err's text, "" for none.
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // succeeded forgets the account's failures (the record keeps when mail last had it checked).

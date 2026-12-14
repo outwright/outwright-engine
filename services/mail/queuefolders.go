@@ -201,16 +201,15 @@ func forGood(err error) bool {
 	return ie.Kind == imap.KindNo || ie.Kind == imap.KindBad || ie.Kind == imap.KindFolderMissing
 }
 
-// passing is a refusal the server marked as of the moment: IMAP's NO [UNAVAILABLE], Graph's
-// throttle (429, 503) or timeout (408). It never counts against a folder change, which waits for
-// the server.
+// passing is a refusal the server marked as of the moment: IMAP's NO [UNAVAILABLE], [LIMIT] or
+// [INUSE], Graph's throttle (429, 503) or timeout (408). It never counts against a folder change,
+// which waits for the server.
 func passing(err error) bool {
 	var ge *graph.Error
 	if errors.As(err, &ge) {
 		return ge.Kind == graph.KindThrottled || (ge.Kind == graph.KindStatus && ge.Status == 408)
 	}
-	var ie *imap.Error
-	return errors.As(err, &ie) && ie.Kind == imap.KindUnavailable && ie.Code == "UNAVAILABLE"
+	return imap.AsksToWait(err)
 }
 
 // serverFailure is the server's own failure, which may be lasting: IMAP's NO [SERVERBUG] (Dovecot's

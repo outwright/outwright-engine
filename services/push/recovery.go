@@ -123,9 +123,17 @@ func (s *Service) reestablishAs(ctx context.Context, r Registration, a model.Acc
 // for the owner and offered for the account, that has no push (a registration or an issued
 // address) and whose wait after a failure is over: what the switch means when the owner turns it
 // on. Without this launch's token nothing is made, and an account that wants push asks for a later
-// run (deferred), as a passing failure does.
+// run (deferred), as a passing failure does. Before the app has told whether push is included (an
+// update's first launch, while it is being told), a switched-on account asks for a later run too.
 func (s *Service) restore(ctx context.Context, token []byte) (deferred bool) {
-	if included, err := s.cfg.Store.PushIncluded(ctx); err != nil || !included {
+	included, told, err := s.cfg.Store.PushIncludedTold(ctx)
+	if err != nil {
+		return false
+	}
+	if !told {
+		return s.anyNotifies(ctx)
+	}
+	if !included {
 		return false
 	}
 	accounts, err := s.cfg.Store.Accounts(ctx)
@@ -158,6 +166,20 @@ func (s *Service) restore(ctx context.Context, token []byte) (deferred bool) {
 		}
 	}
 	return deferred
+}
+
+// anyNotifies is whether any account's Notifications switch is on.
+func (s *Service) anyNotifies(ctx context.Context) bool {
+	accounts, err := s.cfg.Store.Accounts(ctx)
+	if err != nil {
+		return false
+	}
+	for _, a := range accounts {
+		if on, err := s.cfg.Store.Notifies(ctx, a.ID); err == nil && on {
+			return true
+		}
+	}
+	return false
 }
 
 // wantsPush is whether the account's switch is on and push is offered for it but not on, and

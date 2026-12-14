@@ -7,12 +7,15 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/lineconn"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 )
 
@@ -43,6 +46,8 @@ type timing struct {
 	// afterFunc starts the IDLE's timers (its refresh, the poll without IDLE, the waits for an
 	// answer after DONE and after a cancel): time.AfterFunc when nil, a hand-fired timer in a test.
 	afterFunc func(d time.Duration, f func()) (stop func() bool)
+	// waits is the pauses of servers that asked to wait (retry.Shared but in a test).
+	waits *retry.Waits
 }
 
 // TimeIdlesWith has after start the IDLE's timers (its timeout, its refresh, the poll without
@@ -62,7 +67,7 @@ func (c *Client) after(d time.Duration, f func()) (stop func() bool) {
 
 func defaultTiming() timing {
 	return timing{perRead: 30 * time.Second, response: 120 * time.Second, literalBytesPerSecond: 64 << 10,
-		idleGrace: 60 * time.Second, commandTotal: maxCommandTotal}
+		idleGrace: 60 * time.Second, commandTotal: maxCommandTotal, waits: retry.Shared}
 }
 
 // Client is an IMAP4rev1 client (RFC 3501) with SPECIAL-USE (6154), MOVE (6851), UIDPLUS (4315),
@@ -94,9 +99,22 @@ type Client struct {
 	// compressed: COMPRESS=DEFLATE is on (within the turn only).
 	compressed bool
 
-	// Within the turn only.
+	// server is the name the server's pause is kept under (serverName).
+	server string
+
+	// Within the turn only. ctx is the call's context while it has the turn (nil outside one).
 	tagNumber   int
 	hasSelected bool
+	ctx         context.Context
+	// pauseEnded is whether the call ended waiting out the server's pause, nothing in flight.
+	pauseEnded bool
+
+	// pauseMu guards pausing, whether the call waits out the server's pause (or ended in it),
+	// when a ctx that ends leaves the connection as it is (cutUnlessPausing), and call, which
+	// call has the turn, so a cut meant for an earlier one is not made.
+	pauseMu sync.Mutex
+	pausing bool
+	call    uint64
 
 	// idleMu guards the IDLE under way, which a timer or a cancel may end.
 	idleMu    sync.Mutex
@@ -113,6 +131,42 @@ func Connect(ctx context.Context, e lineconn.Endpoint, o lineconn.Options) (*Cli
 }
 
 func connectWith(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, t timing) (*Client, error) {
+	name := serverName(e)
+	for try := 0; ; try++ {
+		if t.waits != nil {
+			// A ctx that ends here ends the dial below as it always has.
+			_ = t.waits.Wait(ctx, name)
+		}
+		c, err := dial(ctx, e, o, t, name)
+		code, busy := byeAsksToWait(err)
+		if t.waits == nil {
+			return c, err
+		}
+		if !busy {
+			if err == nil {
+				t.waits.Answered(name)
+			}
+			return c, err
+		}
+		t.waits.Busy("imap", name, "greeting", code, 0)
+		if try >= retry.Tries {
+			return c, err
+		}
+	}
+}
+
+// byeAsksToWait is the code of a greeting that turned the connection away asking to wait
+// (* BYE [UNAVAILABLE], RFC 5530); false for any other outcome.
+func byeAsksToWait(err error) (string, bool) {
+	var e *Error
+	if !errors.As(err, &e) || e.Kind != KindNo || !waitCodes[e.Code] {
+		return "", false
+	}
+	return e.Code, true
+}
+
+// dial connects once and reads the greeting.
+func dial(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, t timing, name string) (*Client, error) {
 	if o.Timeout <= 0 {
 		o.Timeout = t.perRead
 	}
@@ -120,7 +174,7 @@ func connectWith(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, t
 	if err != nil {
 		return nil, netError(err)
 	}
-	c := &Client{conn: conn, timing: t, caps: map[string]bool{}, enabled: map[string]bool{}}
+	c := &Client{conn: conn, timing: t, server: name, caps: map[string]bool{}, enabled: map[string]bool{}}
 	// Nothing is sent before the greeting: a ctx that ends while it is awaited closes the
 	// connection, so a server that never speaks does not hold the caller for the read timeout.
 	gaveUp := context.AfterFunc(ctx, c.closeNow)
@@ -135,6 +189,12 @@ func connectWith(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, t
 		return nil, err
 	}
 	return c, nil
+}
+
+// serverName is the name a server's pause is kept under: its host, lower case without a trailing
+// dot, and port.
+func serverName(e lineconn.Endpoint) string {
+	return net.JoinHostPort(strings.TrimSuffix(strings.ToLower(e.Host), "."), strconv.Itoa(int(e.Port)))
 }
 
 // Capabilities is what the server offers now, upper-cased.
@@ -253,6 +313,18 @@ func (c *Client) Close() error {
 // Broken is whether the connection was let go (closed, cut short, or failed): it serves nothing more.
 func (c *Client) Broken() bool { return c.broken.Load() }
 
+// cutUnlessPausing closes the connection for call, whose ctx ended, unless it waits out the
+// server's pause (nothing is in flight then, and the call ends by itself: awaitPause) or another
+// call has the turn by now.
+func (c *Client) cutUnlessPausing(call uint64) {
+	c.pauseMu.Lock()
+	cut := call == c.call && !c.pausing
+	c.pauseMu.Unlock()
+	if cut {
+		c.closeNow()
+	}
+}
+
 func (c *Client) closeNow() {
 	c.broken.Store(true)
 	_ = c.conn.Close()
@@ -355,15 +427,26 @@ func (c *Client) performOn(ctx context.Context, cut bool, body func() error) err
 	if c.broken.Load() {
 		return errClosed()
 	}
+	c.ctx, c.pauseEnded = ctx, false
+	defer func() { c.ctx = nil }()
 	// Ended before anything is sent: the connection is as it was (IDLE answers its own end).
 	if err := ctx.Err(); cut && err != nil {
 		return err
 	}
+	c.pauseMu.Lock()
+	c.call++
+	call := c.call
+	c.pausing = false
+	c.pauseMu.Unlock()
 	if cut {
-		stop := context.AfterFunc(ctx, c.closeNow)
+		stop := context.AfterFunc(ctx, func() { c.cutUnlessPausing(call) })
 		defer stop()
 	}
 	err := body()
+	if cut && c.pauseEnded {
+		// Ended waiting out the server's pause: nothing was in flight.
+		return ctx.Err()
+	}
 	if cut && err != nil && ctx.Err() != nil {
 		c.closeNow()
 		return ctx.Err()

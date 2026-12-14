@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -486,6 +487,8 @@ type rig struct {
 	refresh Refresher
 	// journal is where pushes' notes go; nil is none.
 	journal Journal
+	// log is where the service logs; nil is nowhere.
+	log     *slog.Logger
 	service *Service
 	account model.Account
 }
@@ -518,7 +521,8 @@ func newRig(t *testing.T, methods func(*fakeRelay) []Method, timing ...Timing) *
 // the store, as the engine closes it: what it runs in the background ends first.
 func (g *rig) relaunched() *Service {
 	s := New(Config{Relay: g.relay.client(), Attest: g.attester, Store: g.store, Secrets: g.secrets,
-		Environment: relay.Development, Methods: g.methods, Timing: g.timing, Now: g.clock.Now, Refresh: g.refresh, Journal: g.journal})
+		Environment: relay.Development, Methods: g.methods, Timing: g.timing, Now: g.clock.Now, Refresh: g.refresh, Journal: g.journal,
+		Log: g.log})
 	g.t.Cleanup(s.Close)
 	return s
 }

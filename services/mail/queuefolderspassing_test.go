@@ -25,7 +25,9 @@ func TestAGraphFolderChangeGraphKeepsPuttingOffIsNeverGivenUp(t *testing.T) {
 			s := g.clocked(&now)
 			made := g.makeFolder("Receipts", nil)
 			for run := range 4 * maxAttempts {
-				g.graph.FailNextWith(graphserver.Failure{Status: status})
+				for range lasting(status) {
+					g.graph.FailNextWith(graphserver.Failure{Status: status})
+				}
 				_ = s.RunActions(ctx())
 				if len(g.pending()) != 1 {
 					t.Fatalf("run %d, %v on: given up", run, now.Sub(fixedNow))

@@ -132,7 +132,6 @@ func TestDeleteTakesAnUnlistedSubfolder(t *testing.T) {
 	// Another client makes a subfolder the daemon never listed.
 	h.imap.AddFolder("Old/Theirs", "")
 	must(t, h.store.DeleteFolder(ctx(), old.ID))
-	t.Logf("DEBUG %+v", h.pending())
 	must(t, s.RunActions(ctx()))
 	if got := h.serverPaths(); slices.Contains(got, "Old") || slices.Contains(got, "Old/Theirs") {
 		t.Fatalf("server %q", got)
@@ -299,32 +298,37 @@ func (h *harness) syncerWithFolders(told func(added, changed, removed []model.Fo
 	return s
 }
 
-// A folder change the server keeps putting off (UNAVAILABLE: a passing refusal) is tried on each
-// run and never given up, however long it lasts: the change waits, and goes once the server takes
-// it (#274).
+// A folder change the server keeps putting off (UNAVAILABLE, LIMIT, INUSE: a passing refusal) is
+// tried on each run and never given up, however long it lasts: the change waits, and goes once the
+// server takes it (#274).
 func TestAFolderChangeTheServerKeepsPuttingOffIsNeverGivenUp(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t)
-	now := fixedNow
-	s := h.clockedSyncer(&now)
-	box := h.makeFolder("Box", nil)
-	h.imap.Refuse("CREATE", "Box", "NO [UNAVAILABLE]", 4*maxAttempts)
-	for run := range 4 * maxAttempts {
-		_ = s.RunActions(ctx())
-		if len(h.pending()) != 1 {
-			t.Fatalf("run %d, %v on: given up", run, now.Sub(fixedNow))
-		}
-		now = now.Add(2 * time.Minute)
-	}
-	if _, err := h.store.Folder(ctx(), box.ID); err != nil {
-		t.Fatalf("the folder went: %v", err)
-	}
-	must(t, s.RunActions(ctx()))
-	if got := h.serverPaths(); !slices.Contains(got, "Box") {
-		t.Fatalf("the server has %q", got)
-	}
-	if n := len(h.pending()); n != 0 {
-		t.Fatalf("%d still queued", n)
+	for _, code := range []string{"UNAVAILABLE", "LIMIT", "INUSE"} {
+		t.Run(code, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t)
+			now := fixedNow
+			s := h.clockedSyncer(&now)
+			box := h.makeFolder("Box", nil)
+			h.imap.Refuse("CREATE", "Box", "NO ["+code+"]", 4*maxAttempts*lastingNo)
+			for run := range 4 * maxAttempts {
+				_ = s.RunActions(ctx())
+				if len(h.pending()) != 1 {
+					t.Fatalf("run %d, %v on: given up", run, now.Sub(fixedNow))
+				}
+				now = now.Add(2 * time.Minute)
+			}
+			if _, err := h.store.Folder(ctx(), box.ID); err != nil {
+				t.Fatalf("the folder went: %v", err)
+			}
+			must(t, s.RunActions(ctx()))
+			if got := h.serverPaths(); !slices.Contains(got, "Box") {
+				t.Fatalf("the server has %q", got)
+			}
+			if n := len(h.pending()); n != 0 {
+				t.Fatalf("%d still queued", n)
+			}
+		})
 	}
 }
 
@@ -358,8 +362,9 @@ func TestAFolderChangeTheServerKeepsFailingIsGivenUpAfterHourlyTries(t *testing.
 	}
 }
 
-// A NO the server marks as for now (INUSE, OVERQUOTA, LIMIT) is no refusal for good: the rename
-// keeps its tries, a minute apart, and is undone only after maxAttempts of them.
+// A NO the server marks as for now without asking to wait (OVERQUOTA; INUSE and LIMIT ask to wait,
+// so they are passing) is no refusal for good: the rename keeps its tries, a minute apart, and is
+// undone only after maxAttempts of them.
 func TestARenameRefusedForNowKeepsItsTries(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
@@ -367,7 +372,7 @@ func TestARenameRefusedForNowKeepsItsTries(t *testing.T) {
 	now := fixedNow
 	s := h.clockedSyncer(&now)
 	work := h.folderAt("Work")
-	h.imap.Refuse("RENAME", "Work", "NO [INUSE]", 0)
+	h.imap.Refuse("RENAME", "Work", "NO [OVERQUOTA]", 0)
 	_, err := h.store.RenameFolder(ctx(), work.ID, "Jobs", "Jobs", nil, "")
 	must(t, err)
 	for try := 1; try < maxAttempts; try++ {
@@ -641,7 +646,7 @@ func TestAFolderChangeBehindOneThatWaitsWaitsToo(t *testing.T) {
 	s := h.synced()
 	h.makeFolder("Box", nil)
 	h.makeFolder("Home", nil)
-	h.imap.Refuse("CREATE", "Box", "NO [UNAVAILABLE]", 1)
+	h.imap.Refuse("CREATE", "Box", "NO [UNAVAILABLE]", lastingNo)
 	_ = s.RunActions(ctx())
 	if got := h.serverPaths(); slices.Contains(got, "Home") || slices.Contains(got, "Box") {
 		t.Fatalf("server %q after the first run", got)

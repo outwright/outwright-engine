@@ -65,7 +65,7 @@ func TestMailHeldOffIsFoundByWhatIsStored(t *testing.T) {
 	must(t, h.store.SetFetchAheadOnMetered(ctx(), false))
 	c, _ := h.coordinator()
 	c.mu.Lock()
-	c.aheadPaused[h.account.ID] = fixedNow.Add(prefetchBackoff)
+	c.aheadPaused[h.account.ID] = fixedNow.Add(unfitBackoff)
 	c.mu.Unlock()
 	c.prefetch(ctx(), s)
 	if n := h.searched("zebrafinch"); n != 0 {

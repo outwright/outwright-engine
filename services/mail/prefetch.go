@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/graph"
@@ -24,7 +25,7 @@ import (
 // come first, then Sent's, then the other folders' but Junk, Trash and Drafts; in each, unread
 // before read and newest first (store.BodiesToFetch). A body is fetched in turns of the account
 // short enough that a command waits little (PrefetchBody). A server asking to wait, a lost
-// connection or a sign-in stops the pass for prefetchBackoff (stopsPass); a refusal of one
+// connection stops the pass for seconds (stopsPass, pauseAhead); a refusal of one
 // message leaves that message for the run and goes on. A later pass goes on where one stopped, as
 // what is held is never fetched again. Once the bodies held, every account's, come to the owner's
 // total, the oldest held of the accounts in step with their servers make room for newer ones
@@ -38,8 +39,9 @@ const (
 	prefetchBatch = 20
 	// prefetchChunk is the most of a body one turn of the account reads over IMAP.
 	prefetchChunk = 1 << 20
-	// prefetchBackoff is how long a pass the server stopped keeps the next from starting.
-	prefetchBackoff = 5 * time.Minute
+	// unfitBackoff is the first pause after a pass found nothing but unfit mail, doubled for each
+	// in a row; a pause no longer than it settles nothing (settlePass).
+	unfitBackoff = 5 * time.Minute
 	// openedSpared is how long a body the owner opened is kept when room is made (to forward it,
 	// or read it again, offline).
 	openedSpared = 30 * 24 * time.Hour
@@ -129,7 +131,7 @@ func (c *Coordinator) aheadNow(ctx context.Context) (store.FetchAhead, bool) {
 }
 
 // prefetch is one pass of fetching the account's bodies ahead, until none is left to fetch, the
-// settings say stop, or the server stops it (and then none for prefetchBackoff). The folder on
+// settings say stop, or the server stops it (and then none for a while, pauseAhead). The folder on
 // screen comes first; while the account's lists are being synced, only it (aheadCandidates).
 // Each folder's turn is one call of FetchAhead, on the board as a piece of its own.
 func (c *Coordinator) prefetch(ctx context.Context, s mailSyncer) {
@@ -142,9 +144,9 @@ func (c *Coordinator) prefetch(ctx context.Context, s mailSyncer) {
 	c.settlePass(ctx, a, s, &time.Time{}, &[]model.FolderID{})
 	defer c.settlePass(ctx, a, s, &floor, &leftOut)
 	c.mu.Lock()
-	until := c.aheadPaused[a.ID]
+	until, signIn := c.aheadPaused[a.ID], c.aheadSignIn[a.ID]
 	c.mu.Unlock()
-	if c.cfg.Now().Before(until) {
+	if signIn || c.cfg.Now().Before(until) {
 		return
 	}
 	c.endAheadWait(a.ID)
@@ -304,7 +306,7 @@ func (c *Coordinator) prefetch(ctx context.Context, s mailSyncer) {
 				}
 				// A server that gives every message otherwise than whole (sizes it estimates):
 				// nothing is downloaded only to be thrown away, for longer each time.
-				c.stopAhead(ctx, a, CodeUnfitAhead)
+				c.stopAhead(ctx, a, CodeUnfitAhead, nil)
 				reason, over = CodeUnfitAhead, true
 				return false
 			case errors.As(err, &folder):
@@ -333,7 +335,7 @@ func (c *Coordinator) prefetch(ctx context.Context, s mailSyncer) {
 					if !stopsPass(err) {
 						c.markRefused(a.ID, id)
 					}
-					c.stopAhead(ctx, a, asSync(err).Code())
+					c.stopAhead(ctx, a, asSync(err).Code(), err)
 					reason = asSync(err).Code()
 				}
 				over = true
@@ -395,6 +397,7 @@ func (c *Coordinator) prefetch(ctx context.Context, s mailSyncer) {
 			piece.piece.Resume()
 			_, err := s.FetchAhead(withPiece(fetchCtx, piece.piece), run.folder, run.ids, aheadAsk{
 				Limit: settings.MessageMB << 20, Yield: yield, Admit: admit, Each: each,
+				Turn: c.turnOf(s, piece.piece),
 			})
 			// What was admitted and never told (its folder refused, the run cut short) brings
 			// nothing: it holds back none of the day's allowance.
@@ -409,7 +412,7 @@ func (c *Coordinator) prefetch(ctx context.Context, s mailSyncer) {
 			if err != nil && err != told && !over && ctx.Err() == nil && !errors.Is(err, errAheadStopped) &&
 				!c.replaced(a.ID, s) && stopsPass(err) {
 				// A failure no message was told of (the connection, the store): the pass waits.
-				c.stopAhead(ctx, a, asSync(err).Code())
+				c.stopAhead(ctx, a, asSync(err).Code(), err)
 				reason, over = asSync(err).Code(), true
 			}
 			if ctx.Err() != nil {
@@ -441,7 +444,7 @@ func (c *Coordinator) settlePass(ctx context.Context, a model.Account, s mailSyn
 	until := c.aheadPaused[a.ID]
 	c.mu.Unlock()
 	paused := until.After(now)
-	if paused && until.Sub(now) <= prefetchBackoff {
+	if paused && until.Sub(now) <= unfitBackoff {
 		return
 	}
 	settings, ok := c.aheadNow(ctx)
@@ -653,13 +656,30 @@ const (
 	CodeUnfitAhead = "unfit"
 )
 
-// stopAhead pauses fetching ahead the account's bodies for prefetchBackoff, logs it by code, and
-// notes it in the journal, where the diagnostics show it.
-func (c *Coordinator) stopAhead(ctx context.Context, a model.Account, code string) {
+// stopAhead pauses fetching ahead the account's bodies for as long as err's server asked, else
+// a few seconds (pauseAhead), logs it by code, and notes it in the journal, where the diagnostics show it.
+func (c *Coordinator) stopAhead(ctx context.Context, a model.Account, code string, err error) {
 	c.log.Info("bodies ahead", "account", string(a.ID), "code", code)
+	if err != nil && stateOf(asSync(err)) == StateSignInNeeded {
+		// Signing in again and again with what the server refused can get the account or the
+		// address blocked: a sync that signs in starts fetching ahead again (outcome).
+		if c.holdForSignIn(a.ID) && c.cfg.SyncJournal != nil && ctx.Err() == nil {
+			c.forgetAheadNoted(a.ID)
+			c.cfg.SyncJournal.NoteSync(a.ID, AreaFetchAhead, code)
+		}
+		return
+	}
 	if c.pauseAhead(a.ID, code == CodeUnfitAhead) && c.cfg.SyncJournal != nil && ctx.Err() == nil {
+		c.forgetAheadNoted(a.ID)
 		c.cfg.SyncJournal.NoteSync(a.ID, AreaFetchAhead, code)
 	}
+}
+
+// forgetAheadNoted has the next pass that goes through noted again: a failure was just noted.
+func (c *Coordinator) forgetAheadNoted(id model.AccountID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.aheadNoted, id)
 }
 
 // rowGone is a message whose row went meanwhile (its sync took it away).
@@ -838,7 +858,22 @@ func (c *Coordinator) synced(id model.AccountID) bool {
 	return ok || c.run == nil
 }
 
-// pauseAhead keeps the account from fetching ahead for prefetchBackoff; false for an account no
+// holdForSignIn keeps the account from fetching ahead until a sync of it goes through (outcome),
+// with no timer to try again; false for an account no longer kept.
+func (c *Coordinator) holdForSignIn(id model.AccountID) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.synced(id) {
+		return false
+	}
+	c.aheadSignIn[id] = true
+	return true
+}
+
+// pauseAhead keeps the account from fetching ahead for the shared backoff (adapters/retry: 1 s
+// doubling to 30 s, jittered, started over by a body fetched; a server asking to wait is waited out
+// by the protocol clients themselves), or for unfit mail from unfitBackoff, doubled up to
+// pauseLongest, and starts it again by itself once the pause is over; false for an account no
 // longer kept.
 func (c *Coordinator) pauseAhead(id model.AccountID, unfit bool) bool {
 	c.mu.Lock()
@@ -846,14 +881,89 @@ func (c *Coordinator) pauseAhead(id model.AccountID, unfit bool) bool {
 	if !c.synced(id) {
 		return false
 	}
-	wait := prefetchBackoff
-	if unfit {
+	var wait time.Duration
+	switch {
+	case unfit:
 		// Each pause for unfit mail twice as long as the one before, and the marks longer.
-		wait = min(prefetchBackoff<<min(c.unfitPauses[id], 16), pauseLongest)
+		wait = min(unfitBackoff<<min(c.unfitPauses[id], 16), pauseLongest)
 		c.unfitPauses[id]++
+	default:
+		wait = c.aheadBackoff.Busy("", string(id), "fetch ahead", "", 0)
 	}
 	c.aheadPaused[id] = c.cfg.Now().Add(wait)
+	if stop := c.aheadRestart[id]; stop != nil {
+		stop()
+	}
+	c.aheadRestart[id] = c.afterAhead(wait, func() {
+		c.mu.Lock()
+		delete(c.aheadRestart, id)
+		c.mu.Unlock()
+		c.prefetchSoon(id)
+	})
 	return true
+}
+
+// turnOf is the server's turn for s's fetching ahead (aheadAsk.Turn), piece told as waiting while
+// another account on the server has it.
+func (c *Coordinator) turnOf(s mailSyncer, piece *activity.Piece) func(context.Context) (func(), bool) {
+	key := aheadServer(s)
+	return func(ctx context.Context) (func(), bool) {
+		return c.serverTurn(ctx, key, piece)
+	}
+}
+
+// serverTurn waits for the server's turn at fetching ahead, one account per server at a time, so a
+// server several accounts share is never asked by them all at once; ok is false when ctx ended
+// first. piece is told as waiting while the turn is another's; end gives the turn to the next.
+func (c *Coordinator) serverTurn(ctx context.Context, key string, piece *activity.Piece) (end func(), ok bool) {
+	c.mu.Lock()
+	turn := c.aheadTurns[key]
+	if turn == nil {
+		turn = make(chan struct{}, 1)
+		c.aheadTurns[key] = turn
+	}
+	c.mu.Unlock()
+	give := func() { <-turn }
+	select {
+	case turn <- struct{}{}:
+		return give, true
+	default:
+	}
+	if piece != nil {
+		piece.Wait(activity.WaitConnection)
+		defer piece.Resume()
+	}
+	select {
+	case turn <- struct{}{}:
+		return give, true
+	case <-ctx.Done():
+		return nil, false
+	}
+}
+
+// aheadServer is the server s's mail is fetched ahead from, by its host (JMAP is asked on the IMAP
+// host). Graph throttles each mailbox apart, so a Graph account, or one naming no host, is a
+// server of its own.
+func aheadServer(s mailSyncer) string {
+	a := s.Account()
+	if _, graph := s.(*GraphSyncer); graph {
+		return aheadOwnServer(a.ID)
+	}
+	if host := strings.TrimSuffix(strings.ToLower(a.IMAP.Host), "."); host != "" {
+		return host
+	}
+	return aheadOwnServer(a.ID)
+}
+
+// aheadOwnServer is the turn of an account that shares its server with no other.
+func aheadOwnServer(id model.AccountID) string { return "account " + string(id) }
+
+// afterAhead runs f once d is over (Config.aheadTimer, else time.AfterFunc), and answers its stop.
+func (c *Coordinator) afterAhead(d time.Duration, f func()) (stop func() bool) {
+	if c.cfg.aheadTimer != nil {
+		return c.cfg.aheadTimer(d, f)
+	}
+	return time.AfterFunc(d, f).Stop
 }
 
 // roomFrom is the accounts whose bodies may make room for the account's: itself (its sync just
@@ -872,20 +982,26 @@ func (c *Coordinator) roomFrom(id model.AccountID) []model.AccountID {
 	return out
 }
 
-// succeededAhead is a body fetched ahead: the account's pauses for unfit mail start over.
+// succeededAhead is a body fetched ahead: the account's pauses, for unfit mail or a server's stops,
+// start over.
 func (c *Coordinator) succeededAhead(id model.AccountID) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.unfitPauses, id)
+	c.aheadBackoff.Answered(string(id))
 }
 
-// resumeAhead ends the account's wait after a stop: a pass went through, and the journal says so.
+// resumeAhead ends the account's wait after a stop: a pass went through, and the journal says so,
+// after a stop and once a run besides (a failure an earlier run noted is kept in the journal, and
+// a relaunch keeps no pause to end).
 func (c *Coordinator) resumeAhead(id model.AccountID) {
 	c.mu.Lock()
 	_, was := c.aheadPaused[id]
 	delete(c.aheadPaused, id)
+	noted := c.aheadNoted[id]
+	c.aheadNoted[id] = true
 	c.mu.Unlock()
-	if was && c.cfg.SyncJournal != nil {
+	if (was || !noted) && c.cfg.SyncJournal != nil {
 		c.cfg.SyncJournal.NoteSync(id, AreaFetchAhead, "")
 	}
 }

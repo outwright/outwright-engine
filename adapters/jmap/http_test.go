@@ -22,8 +22,12 @@ func TestJMAPIgnoresProxyEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport, ok := c.http.Transport.(*http.Transport)
-	if c.http.Transport == nil {
+	rt := c.http.Transport
+	if wrapped, ok := rt.(interface{ Unwrap() http.RoundTripper }); ok {
+		rt = wrapped.Unwrap()
+	}
+	transport, ok := rt.(*http.Transport)
+	if rt == nil {
 		transport, ok = http.DefaultTransport.(*http.Transport)
 	}
 	if !ok {

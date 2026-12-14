@@ -50,7 +50,11 @@ func TestNoRedirectsReturnsTheRedirect(t *testing.T) {
 // A proxy named in the environment is not used.
 func TestNewIgnoresProxyEnvironment(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9")
-	transport, ok := New(Config{Dial: time.Second}).Transport.(*http.Transport)
+	wrapped, ok := New(Config{Dial: time.Second}).Transport.(interface{ Unwrap() http.RoundTripper })
+	if !ok {
+		t.Fatal("the client does not wait out a server's ask to wait")
+	}
+	transport, ok := wrapped.Unwrap().(*http.Transport)
 	if !ok || transport.Proxy != nil {
 		t.Fatal("the client goes through a proxy")
 	}
@@ -85,5 +89,53 @@ func TestIsLoopbackSeeds(t *testing.T) {
 func checkIsLoopback(t *testing.T, host string) {
 	if IsLoopback(host) && strings.Contains(strings.ToLower(host), "example") {
 		t.Fatalf("%q is no loopback", host)
+	}
+}
+
+var retryNow = time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+
+func retryAfterSeeds(_ testing.TB, add func(value string)) {
+	for _, s := range []string{"", "30", " 120 ", "-5", "99999999999999999999", "Sun, 13 Dec 2026 10:05:00 GMT",
+		"Sat, 12 Dec 2026 10:00:00 GMT", "soon", strings.Repeat("1", MaxRetryAfterText+1)} {
+		add(s)
+	}
+}
+
+func TestRetryAfterSeeds(t *testing.T) {
+	retryAfterSeeds(t, func(value string) { checkRetryAfter(t, value) })
+}
+
+// checkRetryAfter: whatever the value, the wait is within a year and never below zero, and no
+// value is a wait without being given.
+func checkRetryAfter(t *testing.T, value string) {
+	wait, given := RetryAfter(value, retryNow)
+	if wait < 0 || wait > longestRetryAfter || (!given && wait != 0) {
+		t.Fatalf("%q: %v, %v", value, wait, given)
+	}
+}
+
+// A Retry-After asks for its seconds or the time until its date; none is no wait, and what is
+// neither, or a date gone by, is given with no wait.
+func TestRetryAfterIsItsSecondsOrTheTimeUntilItsDate(t *testing.T) {
+	for value, want := range map[string]struct {
+		wait  time.Duration
+		given bool
+	}{
+		"":                                       {0, false},
+		"30":                                     {30 * time.Second, true},
+		" 120 ":                                  {2 * time.Minute, true},
+		"-5":                                     {0, true},
+		"99999999999999999999":                   {0, true},
+		"Sun, 13 Dec 2026 10:05:00 GMT":          {5 * time.Minute, true},
+		"Sat, 12 Dec 2026 10:00:00 GMT":          {0, true},
+		"soon":                                   {0, true},
+		strings.Repeat("1", MaxRetryAfterText+1): {0, true},
+	} {
+		if wait, given := RetryAfter(value, retryNow); wait != want.wait || given != want.given {
+			t.Errorf("%q: %v %v, want %v %v", value, wait, given, want.wait, want.given)
+		}
+	}
+	if wait, _ := RetryAfter("9999999999", retryNow); wait != longestRetryAfter {
+		t.Errorf("a wait of centuries is %v, want a year at most", wait)
 	}
 }

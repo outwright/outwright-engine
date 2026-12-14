@@ -65,7 +65,9 @@ func TestAGraphReportRefusedStillMoves(t *testing.T) {
 			g := newGraphMail(t)
 			s := g.queueOn(nil)
 			gid, id := g.messageIn(s, "inbox", "Pills")
-			g.graph.RefuseNextReport(c.status)
+			for range lastingPost(c.status) {
+				g.graph.RefuseNextReport(c.status)
+			}
 			g.enqueue(model.Move(id, model.FolderJunk))
 			_ = s.RunActions(ctx())
 			if moved := g.folderOf(gid) == g.folders["junkemail"]; moved != c.moved {
@@ -131,7 +133,7 @@ func TestAThrottledReportWaitsForGraph(t *testing.T) {
 			s := g.clocked(&now)
 			gid, id := g.messageIn(s, "inbox", "Pills")
 			const runs = 20
-			for range runs {
+			for range runs * lastingPost(status) {
 				g.graph.RefuseNextReport(status)
 			}
 			g.enqueue(model.Move(id, model.FolderJunk))
@@ -166,7 +168,9 @@ func TestAReportGraphKeepsFailingGivesWayToTheMove(t *testing.T) {
 	gid, id := g.messageIn(s, "inbox", "Pills")
 	g.enqueue(model.Move(id, model.FolderJunk))
 	refusedRun := func() {
-		g.graph.RefuseNextReport(503)
+		for range lastingPost(503) {
+			g.graph.RefuseNextReport(503)
+		}
 		_ = s.RunActions(ctx())
 	}
 	for range 50 {

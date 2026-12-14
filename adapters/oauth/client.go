@@ -6,6 +6,7 @@ package oauth
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -125,6 +126,11 @@ func (c Client) token(ctx context.Context, form url.Values) (Tokens, error) {
 		hc = httpx.NoRedirects(c.HTTP)
 	}
 	resp, err := hc.Do(req)
+	if errors.Is(err, httpx.ErrNotSent) && ctx.Err() == nil {
+		// Ended waiting out the endpoint's pause, never sent, the caller still waiting: the
+		// endpoint asking to wait. A caller that ended keeps its context's error.
+		return Tokens{}, &Error{Kind: KindHTTP, Status: http.StatusTooManyRequests}
+	}
 	if err != nil {
 		return Tokens{}, &Error{Kind: KindTransport, Err: cause(err)}
 	}
@@ -165,5 +171,5 @@ const timeout = 60 * time.Second
 // defaultHTTP is a client with the system's trust, no proxy, no cookies and no redirect
 // followed: a token request goes to the token endpoint and nowhere else.
 var defaultHTTP = sync.OnceValue(func() *http.Client {
-	return httpx.New(httpx.Config{Dial: timeout, Header: timeout, Total: 2 * timeout})
+	return httpx.New(httpx.Config{Protocol: "oauth", Dial: timeout, Header: timeout, Total: 2 * timeout})
 })

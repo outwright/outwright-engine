@@ -92,8 +92,9 @@ var workKinds = map[string]string{
 
 // workWaits are what a piece of work waits for in a person's words, as the app says them.
 var workWaits = map[string]string{
-	"server": "waiting for the server", "connection": "waiting for a free connection",
+	"server":  "waiting for the server",
 	"backoff": "waiting to try again", "network": "waiting for the network", "setting": "paused by your settings",
+	"sign_in": "waiting for you to sign in",
 }
 
 // line is the piece of work as one line: what it is, where (the folder by its path in folders,
@@ -112,7 +113,8 @@ func (w work) line(folders map[string]string) string {
 	if w.PerMinute > 0 {
 		parts = append(parts, fmt.Sprintf("%d a minute", w.PerMinute))
 	}
-	if w.Waiting != "" {
+	// A wait for one of the account's connections is work under way, as the app shows it: not said.
+	if w.Waiting != "" && w.Waiting != "connection" {
 		parts = append(parts, cmp.Or(workWaits[w.Waiting], "waiting for "+oneLine(w.Waiting)))
 	}
 	return strings.Join(parts, ", ")

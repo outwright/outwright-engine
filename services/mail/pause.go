@@ -178,6 +178,16 @@ func (c *Coordinator) refreshPass(ctx context.Context, deadline time.Time, only 
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for id, s := range syncers {
+		if _, held := c.heldForSignIn(id); held {
+			// Refused: a background pass does not sign in again with it (signInHeld).
+			c.mu.Lock()
+			failures[id] = ErrNeedsSignIn
+			if e := c.lastErrors[id]; e != nil {
+				failures[id] = e
+			}
+			c.mu.Unlock()
+			continue
+		}
 		wg.Go(func() {
 			err := c.runQueue(pass, id, s)
 			if err == nil && pass.Err() == nil {

@@ -306,3 +306,42 @@ func TestAnAccountIsAddedWithUseJMAPOff(t *testing.T) {
 		t.Fatalf("Use JMAP is %v (%v) for an account added with it off", on, err)
 	}
 }
+
+// An account whose removal was cut off is listed as leaving, apart from the accounts, with how far
+// it got, and is not synced; removing it again finishes it.
+func TestALeavingAccountIsListedApartAndRemovingItAgainFinishesIt(t *testing.T) {
+	f := newChangeFixture(t)
+	res, err := f.run("accounts.add", f.params(imapserver.Password), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	added := payload[accountscmd.AddAnswer](t, res).Account
+	id := model.AccountID(added.ID)
+	if err := f.env.Accounts.Store.LeaveAccount(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.env.Coordinator.AccountsChanged(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := f.run("accounts.list", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := payload[accountscmd.ListAnswer](t, listed)
+	if len(answer.Accounts) != 0 || len(answer.Leaving) != 1 || answer.Leaving[0].ID != added.ID || answer.Leaving[0].Address != imapserver.User {
+		t.Fatalf("listed %+v", answer)
+	}
+	if _, synced := f.env.Coordinator.Syncer(id); synced {
+		t.Error("the leaving account is still synced")
+	}
+	if _, err := f.run("accounts.remove", map[string]string{"id": added.ID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	listed, err = f.run("accounts.list", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answer := payload[accountscmd.ListAnswer](t, listed); len(answer.Accounts)+len(answer.Leaving) != 0 {
+		t.Fatalf("listed %+v after the removal", answer)
+	}
+}

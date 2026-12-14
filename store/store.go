@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -52,8 +53,14 @@ type Store struct {
 	seal Sealer
 	// commits counts the write transactions committed since the store opened (Commits).
 	commits atomic.Int64
-	// groups size the groups of the bulk writes (inGroups), one for each class of writer.
-	groups [classes]*groupSizer
+	// sizers size the groups of the bulk writes (inGroups), one for each class of writer and
+	// operation, so a cheap write never sizes a dear one; sizersMu guards them.
+	sizersMu sync.Mutex
+	sizers   map[sizerKey]*groupSizer
+	// removing lets one removal of an account run at a time (RemoveAccountTelling, leavingStep).
+	removing sync.Mutex
+	// newSizer makes an operation's sizer the first time it writes; a test fixes the size.
+	newSizer func() *groupSizer
 	// watch is told of the writes entering and leaving the gate (WatchGate); nil is none.
 	watch atomic.Pointer[func(GateEvent)]
 	// moveSlice is how long a group of the body move runs (moveStep): groupSlice, as a group of
@@ -291,9 +298,7 @@ func openWith(path, driver string, o OpenOptions) (*Store, error) {
 		return nil, fmt.Errorf("store: open: %w", err)
 	}
 	s.db = db
-	for c := range s.groups {
-		s.groups[c] = newGroupSizer(now)
-	}
+	s.newSizer = func() *groupSizer { return newGroupSizer(now) }
 	// A fresh database turned to WAL by two processes at once answers busy without waiting;
 	// another try a moment later finds it settled.
 	for attempt := 1; ; attempt++ {

@@ -28,7 +28,7 @@
 // OnAppend (a push script's hook); AcceptPassword; AcceptToken, OfferSASLIR (XOAUTH2);
 // OfferCondstoreOnly, OfferNoCondstore, WithholdModSeq, RefuseNextQResyncSelect (RFC 7162);
 // OfferNotify, OfferCompress, OfferESearch, OfferBinary (RFC 5465, 4978, 4731, 3516), with
-// NotifyingSessions and CompressedBytes.
+// NotifyingSessions and CompressedBytes; AskToWait and ByeAtGreeting (RFC 5530's asks to wait).
 package imapserver
 
 import (
@@ -219,6 +219,11 @@ type Server struct {
 	bodiesHeld bool
 	// searching is how many SEARCHes are being served now, peakSearching the most at once.
 	searching, peakSearching int
+	// asks is the commands asked to wait (AskToWait), by verb; byes how many more connections
+	// are turned away at the greeting with byeCode (ByeAtGreeting).
+	asks    map[string]*asking
+	byes    int
+	byeCode string
 }
 
 type appendDrop struct {
@@ -293,6 +298,11 @@ func (s *Server) serve(c *fakes.Conn) {
 	s.startTimes = append(s.startTimes, time.Now())
 	sess := &session{out: out, conn: c, commandsLeft: s.pendingDrop, enabled: map[string]bool{}, tls: s.opts.TLS != nil}
 	s.pendingDrop = -1
+	if bye, ok := s.byeGreeting(); ok {
+		out.send(wireLine(bye))
+		s.mu.Unlock()
+		return
+	}
 	s.sessions[id] = sess
 	out.send(wireLine("* OK [CAPABILITY " + s.greetingCapabilities(sess) + "] Fake IMAP ready"))
 	s.mu.Unlock()
@@ -393,6 +403,9 @@ func (s *Server) handle(id int, b []byte) outcome {
 	cmd, ok := parseCommand(b)
 	if !ok {
 		s.reply(id, "* BAD Unreadable command")
+		return keepOpen
+	}
+	if s.asksToWait(id, cmd) {
 		return keepOpen
 	}
 	if o, handled := s.handleSession(id, cmd); handled {
