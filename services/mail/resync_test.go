@@ -93,7 +93,8 @@ func selectAt(t *testing.T, h *harness, s *Syncer) int {
 	h.imap.ForgetServedCommands()
 	must(t, s.SyncFolder(ctx(), h.folder(model.FolderInbox).ID))
 	s.Disconnect()
-	served := h.imap.ServedCommands()
+	// The LOGOUTs of connections a disconnect let go reach the server beside the sync's commands.
+	served := slices.DeleteFunc(h.imap.ServedCommands(), func(c string) bool { return strings.Contains(c, "LOGOUT") })
 	i := slices.IndexFunc(served, func(c string) bool { return strings.Contains(c, "SELECT") })
 	if i < 0 {
 		t.Fatalf("no SELECT in %v", served)

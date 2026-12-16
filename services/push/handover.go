@@ -77,7 +77,7 @@ type Imported struct {
 // when the engine has none of its own. Only a store or secret store that fails is an error.
 func (s *Service) ImportRegistry(ctx context.Context, h Handed, held []model.Account) (Imported, error) {
 	ctx = model.BackgroundOf(ctx)
-	if !s.acquire(ctx) {
+	if !s.acquireFirst(ctx) {
 		return Imported{}, ctx.Err()
 	}
 	defer s.release()

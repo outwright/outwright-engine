@@ -6,6 +6,7 @@ package imap
 import (
 	"bytes"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -27,6 +28,14 @@ var (
 			`("APPLICATION" "PDF" ("NAME" "a.pdf") NIL NIL "BASE64" 300 NIL ("ATTACHMENT" ("FILENAME" "a.pdf")) NIL) "MIXED"))`,
 		`* 1 FETCH (UID 9 BODYSTRUCTURE ((("TEXT" "PLAIN" NIL NIL NIL "7BIT" 1 1) "ENCRYPTED") "MIXED"))`,
 		`* 1 FETCH (UID 9 BODYSTRUCTURE ("TEXT" "CALENDAR" ("METHOD" "REQUEST") NIL NIL "7BIT" 300 9))`,
+	}
+	// trickyAfterLogout is what a server sends after LOGOUT's answer, before it closes.
+	trickyAfterLogout = []string{
+		"",
+		"* BYE again\r\n* OK still here\r\n",
+		"* 1 FETCH (BODY[] {4294967295}\r\n",
+		"no line end",
+		strings.Repeat("* OK x\r\n", 40),
 	}
 	trickyBodies = []string{
 		"* 1 FETCH (UID 4 BODY[] {5}\r\nhello)\r\n* 2 FETCH (UID 5 BODY[] {0}\r\n)\r\n",
@@ -75,6 +84,15 @@ func TestHostileAnswersReadWithinBounds(t *testing.T) {
 	for _, s := range trickyUTF7 {
 		checkUTF7(t, s)
 	}
+	for _, s := range trickyAfterLogout {
+		checkReadUntilClosed(t, []byte(s))
+	}
+}
+
+// checkReadUntilClosed: whatever the server sends after LOGOUT's answer, the wait for its close
+// ends.
+func checkReadUntilClosed(_ *testing.T, after []byte) {
+	readUntilClosed(bytesReader{bytes.NewReader(after)}, timing{perRead: time.Second, response: time.Second, literalBytesPerSecond: 1 << 16})
 }
 
 func checkReadResponse(t *testing.T, b []byte) {

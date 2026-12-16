@@ -208,9 +208,9 @@ func TestADeliveredMessageReachesTheStoreAndIsToldAddedWithinTheIdle(t *testing.
 	}
 }
 
-// The plan's Step 1: a change queued before the daemon stopped reaches the server before Start
-// returns, before any connection is accepted.
-func TestAQueuedChangeFromBeforeARestartIsReplayedBeforeStartReturns(t *testing.T) {
+// The plan's Step 1: a change queued before the daemon stopped reaches the server once it starts
+// again (#300: behind Start's answer, never holding it up).
+func TestAQueuedChangeFromBeforeARestartIsReplayed(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	h.imap.Deliver(mail("flag me"), "INBOX")
@@ -218,18 +218,15 @@ func TestAQueuedChangeFromBeforeARestartIsReplayedBeforeStartReturns(t *testing.
 	h.enqueue(model.SetFlagged(h.rows(model.FolderInbox)[0].ID, true))
 	c, _ := h.coordinator()
 	h.start(c)
-	if flags := h.imap.Messages("INBOX")[0].Flags; !slices.Contains(flags, `\Flagged`) {
-		t.Errorf("flags on the server when Start returned: %v", flags)
-	}
+	replayedBeforeTheWatch(t, c, h, `\Flagged`)
 	if n := len(h.pending()); n != 0 {
-		t.Errorf("%d changes still queued", n)
+		t.Errorf("%d changes still queued when the watch began", n)
 	}
 }
 
-// The queue's replay before Start returns is bounded: accounts whose servers take the connection
-// and never answer are replayed at once, and Start returns at the deadline, the rest left to the
-// watches.
-func TestTheReplayBeforeStartIsBounded(t *testing.T) {
+// The queue's replay at a run's start is bounded: accounts whose servers take the connection and
+// never answer are replayed at once, and the watch begins at the deadline, the rest left to it.
+func TestTheReplayAtARunsStartIsBounded(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t)
 	h.imap.Deliver(mail("flag me"), "INBOX")
@@ -255,9 +252,14 @@ func TestTheReplayBeforeStartIsBounded(t *testing.T) {
 		must(t, h.store.SaveAccount(ctx(), a))
 	}
 	// A deadline already past: the servers never answer, so a replay that waited for them would
-	// never let Start return.
+	// never let the watch begin.
 	c, _ := h.coordinator(func(cfg *CoordinatorConfig) { cfg.ReplayDeadline = time.Nanosecond })
-	wait.Returns(t, "Start, which waited for servers that never answer", func() { h.start(c) })
+	h.start(c)
+	wait.Until(t, "the watch, behind a replay that waited for servers that never answer", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.watching
+	})
 }
 
 // blackhole is a listener that takes every connection and never says a word.

@@ -37,11 +37,19 @@ type AccountRefresh struct {
 func (c *Coordinator) Pause(ctx context.Context) error {
 	c.mu.Lock()
 	if c.run == nil {
+		if !c.resuming {
+			c.mu.Unlock()
+			return nil
+		}
+		// A Resume still waiting for the drain: no run begins after it, and the drain is waited
+		// for as a running one's would be.
+		c.resuming = false
+		drained := c.drained
 		c.mu.Unlock()
-		return nil
+		return untilClosed(ctx, drained)
 	}
 	stop := c.stop
-	c.run, c.stop, c.paused, c.watching = nil, nil, true, false
+	c.run, c.stop, c.paused, c.watching, c.netChanged = nil, nil, true, false, false
 	for _, e := range c.entries {
 		// The watch ends with the run; Resume starts a new one.
 		e.stopWatch = nil
@@ -54,8 +62,13 @@ func (c *Coordinator) Pause(ctx context.Context) error {
 		c.wg.Wait()
 		close(drained)
 	}()
+	return untilClosed(ctx, drained)
+}
+
+// untilClosed waits until done closes, or answers ctx's error when it ends first.
+func untilClosed(ctx context.Context, done <-chan struct{}) error {
 	select {
-	case <-drained:
+	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -79,25 +92,46 @@ func (c *Coordinator) WaitDrained(ctx context.Context) error {
 	}
 }
 
-// Resume begins a run again after Pause, under the context Start was given: the queues are
-// replayed, then each Inbox is watched and every folder polled. Without a Pause it does nothing.
-func (c *Coordinator) Resume(ctx context.Context) error {
+// Resume begins a run again after Pause, under the context Start was given, and answers at once:
+// the run begins once the paused one has drained (work that outlived the pause's time is never
+// waited for here, #307), and behind it the queues are replayed, then each Inbox is watched and
+// every folder polled. Without a Pause it does nothing.
+func (c *Coordinator) Resume(context.Context) error {
 	c.mu.Lock()
-	if !c.paused {
+	if !c.paused || c.resuming {
 		c.mu.Unlock()
 		return nil
 	}
 	drained, parent := c.drained, c.parent
-	c.mu.Unlock()
 	select {
 	case <-drained:
-	case <-ctx.Done():
-		return ctx.Err()
+		c.paused = false
+		c.mu.Unlock()
+		return c.startRun(parent)
+	default:
+	}
+	c.resuming = true
+	c.mu.Unlock()
+	// Not one of the coordinator's own goroutines: the drain waits for those.
+	go c.resumeOnceDrained(drained, parent)
+	return nil
+}
+
+// resumeOnceDrained begins the run a Resume asked for once the paused run has drained, unless a
+// Pause took the Resume back or Stop came meanwhile.
+func (c *Coordinator) resumeOnceDrained(drained <-chan struct{}, parent context.Context) {
+	select {
+	case <-drained:
+	case <-c.stopped.Done():
 	}
 	c.mu.Lock()
-	c.paused = false
-	c.mu.Unlock()
-	return c.startRun(parent)
+	defer c.mu.Unlock()
+	if !c.resuming || c.stopped.Err() != nil {
+		c.resuming = false
+		return
+	}
+	c.resuming, c.paused = false, false
+	c.runUnder(parent)
 }
 
 // RefreshOnce is one background pass while paused, as iOS gives an app woken to refresh: each
@@ -147,7 +181,7 @@ func (c *Coordinator) StartPaused(ctx context.Context) error {
 
 func (c *Coordinator) refreshPass(ctx context.Context, deadline time.Time, only *model.AccountID, inboxOnly bool) (Refresh, error) {
 	c.mu.Lock()
-	if !c.paused {
+	if !c.paused || c.resuming {
 		c.mu.Unlock()
 		return Refresh{}, ErrRunning
 	}

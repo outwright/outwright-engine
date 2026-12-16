@@ -19,7 +19,7 @@ func lostWithAttestFailing(t *testing.T) (*rig, *mailServer) {
 	g.service.SetDeviceToken(ctx, token)
 	g.must(g.service.Enable(ctx, g.account))
 	g.relay.forgetDevices()
-	g.attester.FailAsserts(errors.New("serverUnavailable"))
+	g.attester.FailAsserts(errors.New("the assertion failed [attest.assert.server_unavailable]"))
 	return g, server
 }
 
@@ -120,5 +120,89 @@ func TestDisableForgetsTheBackoff(t *testing.T) {
 	g.must(g.service.Disable(ctx, g.account.ID))
 	if _, ok, _ := g.store.PushRetry(ctx, g.account.ID); ok {
 		t.Fatal("kept")
+	}
+}
+
+// lostWith is push on for the rig's account, the relay having lost the device, and fail set up to
+// make every new try fail its way.
+func lostWith(t *testing.T, fail func(g *rig)) *rig {
+	t.Helper()
+	g, _ := switchedOn(t, true)
+	g.must(g.service.Enable(ctx, g.account))
+	g.relay.forgetDevices()
+	fail(g)
+	return g
+}
+
+// triedAtRelay is whether a RenewAll asked the relay anything (a try to make push again).
+func triedAtRelay(g *rig) bool {
+	before := g.relay.requestCount()
+	g.service.RenewAll(ctx)
+	return g.relay.requestCount() > before
+}
+
+// A failure no wait can mend (App Attest not offered here, the relay refusing the attestation of
+// a fresh key or the request itself, a failure nobody knows) is not tried again on a schedule: it
+// is kept as refused, and push is off for the account.
+func TestAFailureWaitingCannotMendIsNotTriedAgain(t *testing.T) {
+	cases := map[string]func(g *rig){
+		"App Attest not offered": func(g *rig) {
+			g.attester.FailAttests(errors.New("the attestation failed [attest.attest.feature_unsupported]"))
+		},
+		"the relay refuses the attestation": func(g *rig) { g.relay.refuse("POST", "devices", 403, "") },
+		"the relay refuses the request":     func(g *rig) { g.relay.refuse("POST", "devices", 400, "") },
+		"a failure with no code": func(g *rig) {
+			g.attester.FailAttests(errors.New("the attestation failed"))
+		},
+	}
+	for name, fail := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := lostWith(t, fail)
+			if !triedAtRelay(g) {
+				t.Fatal("not tried at first")
+			}
+			g.clock.advance(12 * time.Hour)
+			if triedAtRelay(g) {
+				t.Fatal("tried again")
+			}
+			if g.service.IsEnabled(ctx, g.account.ID) {
+				t.Fatal("push still on")
+			}
+		})
+	}
+}
+
+// A failure a wait can mend (the relay down, busy or not answering, Apple's App Attest server
+// unavailable or not answering) is tried again after the wait, and push stays on meanwhile.
+func TestAFailureWaitingCanMendIsTriedAgain(t *testing.T) {
+	cases := map[string]func(g *rig){
+		"the relay is down": func(g *rig) { g.relay.refuse("POST", "devices", 503, "") },
+		"the relay times a request out": func(g *rig) {
+			g.relay.refuse("POST", "devices", 408, "")
+		},
+		"Apple's server is unavailable": func(g *rig) {
+			g.attester.FailAttests(errors.New("the attestation failed [attest.attest.server_unavailable]"))
+		},
+		"App Attest does not answer": func(g *rig) {
+			g.attester.FailAttests(errors.New("no answer [attest.attest.timeout]"))
+		},
+		"the relay has lost what it was asked about": func(g *rig) {
+			g.relay.refuse("POST", "subscriptions", 404, "")
+		},
+	}
+	for name, fail := range cases {
+		t.Run(name, func(t *testing.T) {
+			g := lostWith(t, fail)
+			if !triedAtRelay(g) {
+				t.Fatal("not tried at first")
+			}
+			g.clock.advance(15 * time.Minute)
+			if !triedAtRelay(g) {
+				t.Fatal("not tried after the wait")
+			}
+			if !g.service.IsEnabled(ctx, g.account.ID) {
+				t.Fatal("push switched off")
+			}
+		})
 	}
 }

@@ -33,6 +33,8 @@ func (c *conn) Initialize(_ context.Context, req acp.InitializeRequest) (acp.Ini
 	if on, _ := req.Meta[protocol.MetaBroadcasts].(bool); on {
 		c.s.subscribe(c)
 	}
+	// Each handshake answered is logged: an engine opened whose first answer never came shows (#301).
+	c.s.log.Info("initialize", "client", c.clientName, "owner", c.ownersApp())
 	return acp.InitializeResponse{
 		ProtocolVersion: acp.ProtocolVersionNumber,
 		AgentInfo:       &acp.Implementation{Name: protocol.DaemonName, Version: c.s.cfg.Version},

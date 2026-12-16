@@ -101,7 +101,7 @@ type Registration struct {
 type Service struct {
 	cfg Config
 	// op is held by the operation running.
-	op chan struct{}
+	op turn
 
 	mu    sync.Mutex
 	token []byte
@@ -154,21 +154,20 @@ func New(cfg Config) *Service {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
 	stop, cancel := context.WithCancel(context.Background())
-	return &Service{cfg: cfg, op: make(chan struct{}, 1), tried: map[model.AccountID]string{}, stop: stop, cancel: cancel,
+	return &Service{cfg: cfg, tried: map[model.AccountID]string{}, stop: stop, cancel: cancel,
 		checking: map[model.AccountID]bool{}}
 }
 
-// acquire waits for the operation running to end; false when ctx ended first.
-func (s *Service) acquire(ctx context.Context) bool {
-	select {
-	case s.op <- struct{}{}:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
+// acquire waits for the operation running to end, and for the owner's operations waiting; false
+// when ctx ended first. It is for the background's operations.
+func (s *Service) acquire(ctx context.Context) bool { return s.op.take(ctx) }
 
-func (s *Service) release() { <-s.op }
+// acquireFirst is acquire for an operation of the owner's (a switch, the device's token, an
+// account's change): it goes before the background's operations waiting, and a renewal of every
+// account hands the turn over after the account it is on.
+func (s *Service) acquireFirst(ctx context.Context) bool { return s.op.takeFirst(ctx) }
+
+func (s *Service) release() { s.op.give() }
 
 func (s *Service) currentToken() []byte {
 	s.mu.Lock()
@@ -230,7 +229,7 @@ func (s *Service) Secret(_ context.Context, subscriptionID string) ([]byte, bool
 // tells the relay; a failure there is tried again on the next call. A device the relay no longer
 // knows is forgotten, and the next Enable registers it again.
 func (s *Service) SetDeviceToken(ctx context.Context, token []byte) {
-	if !s.acquire(ctx) {
+	if !s.acquireFirst(ctx) {
 		return
 	}
 	defer s.release()
@@ -251,18 +250,22 @@ func (s *Service) SetDeviceToken(ctx context.Context, token []byte) {
 }
 
 // SetIncluded keeps whether push is included for the owner, as the app knows it (its offering):
-// renewal sets push up again for a switched-on account only where it is.
-func (s *Service) SetIncluded(ctx context.Context, included bool) error {
+// renewal sets push up again for a switched-on account only where it is. It answers whether that
+// changed what was kept: never told before, or told otherwise.
+// What was kept failing to read counts as changed, so the app renews: the safe side.
+func (s *Service) SetIncluded(ctx context.Context, included bool) (changed bool, err error) {
+	held, told, err := s.cfg.Store.PushIncludedTold(ctx)
+	changed = err != nil || !told || held != included
 	if s.cfg.Store.SetPushIncluded(ctx, included) != nil {
-		return ErrStorage
+		return false, ErrStorage
 	}
-	return nil
+	return changed, nil
 }
 
 // Enable switches push on: with the account's issued address when there is one (taking over from
 // any other method once its check passes), else with the first method that offers push.
 func (s *Service) Enable(ctx context.Context, a model.Account) error {
-	if !s.acquire(ctx) {
+	if !s.acquireFirst(ctx) {
 		return ctx.Err()
 	}
 	defer s.release()
@@ -337,7 +340,7 @@ func (s *Service) enableHeld(ctx context.Context, a model.Account, token []byte,
 // Disable removes both subscriptions and everything kept for them. What is kept here goes
 // whatever the servers answer; the first server failure is answered afterwards.
 func (s *Service) Disable(ctx context.Context, account model.AccountID) error {
-	if !s.acquire(ctx) {
+	if !s.acquireFirst(ctx) {
 		return ctx.Err()
 	}
 	defer s.release()
@@ -394,7 +397,7 @@ func (s *Service) disableHeld(ctx context.Context, account model.AccountID) erro
 // AccountChanged takes the account as it is now (its name, its mail server) into its
 // registration, which the notification extension reads. Nothing for one without push.
 func (s *Service) AccountChanged(ctx context.Context, a model.Account) {
-	if !s.acquire(ctx) {
+	if !s.acquireFirst(ctx) {
 		return
 	}
 	defer s.release()
@@ -408,7 +411,7 @@ func (s *Service) AccountChanged(ctx context.Context, a model.Account) {
 // the new server without the subscription and makes it there. A failure of the new server is
 // answered, and the next RenewAll tries again.
 func (s *Service) MailboxChanged(ctx context.Context, a model.Account) error {
-	if !s.acquire(ctx) {
+	if !s.acquireFirst(ctx) {
 		return ctx.Err()
 	}
 	defer s.release()
@@ -454,7 +457,12 @@ func (s *Service) RenewAll(ctx context.Context) Renewed {
 	if !s.acquire(ctx) {
 		return Renewed{Deferred: true}
 	}
-	defer s.release()
+	held := true
+	defer func() {
+		if held {
+			s.release()
+		}
+	}()
 	regs := s.registrations(ctx)
 	if len(regs) == 0 {
 		return Renewed{Deferred: s.restore(ctx, s.currentToken()), RetryAt: s.retryAt(ctx)}
@@ -463,6 +471,20 @@ func (s *Service) RenewAll(ctx context.Context) Renewed {
 	device, token := s.checkedDevice(ctx)
 	deferred := token == nil
 	for _, r := range regs {
+		if s.op.ownerWaiting() {
+			// The owner's operation goes first; it may change the device, its token and the
+			// registrations, so the renewal reads them again after it.
+			s.release()
+			if held = s.acquire(ctx); !held {
+				return Renewed{Deferred: true}
+			}
+			var ok bool
+			if r, ok = s.Registration(ctx, r.Relay.ID); !ok {
+				continue
+			}
+			device, token = s.checkedDevice(ctx)
+			deferred = deferred || token == nil
+		}
 		if ctx.Err() != nil {
 			return Renewed{Deferred: true}
 		}
@@ -553,6 +575,10 @@ func (s *Service) subscribed(ctx context.Context, token []byte) (relay.Subscript
 	if fresh || errors.Is(err, errAttestHere) || !(errors.Is(err, relay.ErrAttest) || isGoneAtRelay(err)) {
 		return relay.Subscription{}, relay.Device{}, err
 	}
+	// The old device would go on pushing to the token beside the new one: it goes at the relay too.
+	clean, cancel := cleanupContext(ctx)
+	_ = s.cfg.Relay.RemoveDevice(clean, device)
+	cancel()
 	if err := s.forgetDevice(ctx); err != nil {
 		return relay.Subscription{}, relay.Device{}, err
 	}
@@ -570,23 +596,33 @@ func (s *Service) subscribe(ctx context.Context, device relay.Device) (relay.Sub
 		return relay.Subscription{}, attestFailed(err)
 	}
 	var sub relay.Subscription
-	err = s.retrying(ctx, func() error {
-		challenge, err := s.cfg.Relay.Challenge(ctx)
-		if err != nil {
+	try := func() error {
+		return s.retrying(ctx, func() error {
+			challenge, err := s.cfg.Relay.Challenge(ctx)
+			if err != nil {
+				return err
+			}
+			assertion, err := s.cfg.Attest.Assert(ctx, keyID, challenge)
+			if err != nil {
+				return attestFailed(err)
+			}
+			sub, err = s.cfg.Relay.Subscribe(ctx, challenge, assertion, device)
 			return err
-		}
-		assertion, err := s.cfg.Attest.Assert(ctx, keyID, challenge)
-		if err != nil {
-			return attestFailed(err)
-		}
-		sub, err = s.cfg.Relay.Subscribe(ctx, challenge, assertion, device)
-		return err
-	})
+		})
+	}
+	// An assertion the relay refuses (a challenge it lost in a restart) is asked again once with a
+	// fresh challenge.
+	err = try()
+	if isRelayAttestRefusal(err) {
+		err = try()
+	}
 	return sub, err
 }
 
 // registeredDevice is the relay device, registered (with an attestation) the first time; fresh
-// when it was registered just now.
+// when it was registered just now. A kept key App Attest will not attest (one another install
+// made: the keychain outlives the app), or an attestation the relay refuses (a key it will not
+// take, a challenge it lost), is tried again once with a fresh key and a fresh challenge.
 func (s *Service) registeredDevice(ctx context.Context, token []byte) (relay.Device, bool, error) {
 	device, _, ok, err := s.device(ctx)
 	if err != nil {
@@ -595,10 +631,30 @@ func (s *Service) registeredDevice(ctx context.Context, token []byte) (relay.Dev
 	if ok {
 		return device, false, nil
 	}
+	device, err = s.registerDevice(ctx, token)
+	if isUnusableKey(err) || isRelayAttestRefusal(err) {
+		s.cfg.Attest.ForgetKey(ctx)
+		device, err = s.registerDevice(ctx, token)
+	}
+	if err != nil {
+		return relay.Device{}, false, err
+	}
+	if err := s.setDevice(ctx, device, token); err != nil {
+		clean, cancel := cleanupContext(ctx)
+		defer cancel()
+		_ = s.cfg.Relay.RemoveDevice(clean, device)
+		return relay.Device{}, false, err
+	}
+	return device, true, nil
+}
+
+// registerDevice registers the device at the relay with an attestation of the attester's key.
+func (s *Service) registerDevice(ctx context.Context, token []byte) (relay.Device, error) {
 	keyID, err := s.cfg.Attest.KeyID(ctx)
 	if err != nil {
-		return relay.Device{}, false, fmt.Errorf("%w: %w", relay.ErrAttest, err)
+		return relay.Device{}, fmt.Errorf("%w: %w", relay.ErrAttest, err)
 	}
+	var device relay.Device
 	err = s.retrying(ctx, func() error {
 		challenge, err := s.cfg.Relay.Challenge(ctx)
 		if err != nil {
@@ -611,16 +667,7 @@ func (s *Service) registeredDevice(ctx context.Context, token []byte) (relay.Dev
 		device, err = s.cfg.Relay.RegisterDevice(ctx, keyID, attestation, challenge, token, s.cfg.Environment)
 		return err
 	})
-	if err != nil {
-		return relay.Device{}, false, err
-	}
-	if err := s.setDevice(ctx, device, token); err != nil {
-		clean, cancel := cleanupContext(ctx)
-		defer cancel()
-		_ = s.cfg.Relay.RemoveDevice(clean, device)
-		return relay.Device{}, false, err
-	}
-	return device, true, nil
+	return device, err
 }
 
 // held asks the relay for the pending body until match takes it. A 429 skips that poll; polling

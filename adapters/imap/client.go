@@ -295,12 +295,46 @@ func permanentFlags(parts []string) []string {
 // Logout sends LOGOUT and closes the connection, after the call that has the connection now. It
 // waits for its turn whatever ctx says: giving it up would break the turn-taking.
 func (c *Client) Logout(_ context.Context) {
+	c.logout(false)
+}
+
+// LogoutAwaitingClose is Logout that, once LOGOUT is answered, returns only when the server has
+// closed the connection (RFC 3501 6.1.3), which is when it has let the session go: work that counts
+// the server's sessions counts this one until then. A server that keeps the connection open, or
+// keeps sending, holds it for up to afterLogoutResponses reads, each with the usual response time:
+// the caller bounds the wait with Close.
+func (c *Client) LogoutAwaitingClose(_ context.Context) {
+	c.logout(true)
+}
+
+func (c *Client) logout(awaitClose bool) {
 	c.turn.take(nil)
 	defer c.release()
 	if !c.broken.Load() {
-		_, _ = c.execute(word("LOGOUT"))
+		if done, err := c.execute(word("LOGOUT")); awaitClose && err == nil && done != nil {
+			c.awaitServerClose()
+		}
 	}
 	c.closeNow()
+}
+
+// afterLogoutResponses is the most responses read after LOGOUT's answer while waiting for the
+// server to close the connection.
+const afterLogoutResponses = 16
+
+// awaitServerClose reads until the server closes the connection.
+func (c *Client) awaitServerClose() {
+	readUntilClosed(c.conn, c.timing)
+}
+
+// readUntilClosed reads responses from r until it fails (the server closed the connection, or a
+// read ran out its time), at most afterLogoutResponses of them.
+func readUntilClosed(r lineReader, t timing) {
+	for range afterLogoutResponses {
+		if _, _, err := readResponse(r, t.perRead, t.response, t.literalBytesPerSecond); err != nil {
+			return
+		}
+	}
 }
 
 // Close closes the connection at once, without LOGOUT and without waiting for the call that has

@@ -164,6 +164,9 @@ type Server struct {
 	searchesHeldIn map[string]bool
 	fetchesHeld    bool
 	logoutsHeld    bool
+	// logoutEndsHeld: a session that answered LOGOUT stays signed in, its connection open, until
+	// ReleaseLogoutEnds (HoldLogoutEnds).
+	logoutEndsHeld bool
 	heldNow        int
 	// nextSearchHeld: the next SEARCH is to be held (HoldNextSearch); searchOnceHeld: it is held
 	// until ReleaseSearches.
@@ -353,6 +356,7 @@ func (s *Server) serve(c *fakes.Conn) {
 			return
 		}
 		if o.close {
+			s.holdLogoutEnd(command)
 			return
 		}
 	}

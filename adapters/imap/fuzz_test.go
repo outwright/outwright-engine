@@ -60,3 +60,11 @@ func FuzzESearch(f *testing.F) {
 	}
 	f.Fuzz(checkESearch)
 }
+
+// FuzzReadUntilClosed reads whatever a server sends after LOGOUT's answer, until it closes.
+func FuzzReadUntilClosed(f *testing.F) {
+	for _, s := range trickyAfterLogout {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(checkReadUntilClosed)
+}

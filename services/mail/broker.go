@@ -204,22 +204,18 @@ func (l *Lease) Return(err error) {
 	l.b.give(l, breaks(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }
 
-// dropIdle closes every kept connection.
+// dropIdle logs out every kept connection; each counts until its LOGOUT is done (released, which
+// serves the waiters then), as in give.
 func (b *Broker) dropIdle() {
 	b.mu.Lock()
 	idle, giveUp := b.idle, b.giveUp
 	b.idle = nil
-	b.open -= len(idle)
 	b.mu.Unlock()
 	for _, c := range idle {
-		go logOut(c.client, giveUp)
-	}
-	if len(idle) > 0 {
-		b.mu.Lock()
-		if !b.closed {
-			b.serveLocked()
-		}
-		b.mu.Unlock()
+		go func() {
+			logOut(c.client, giveUp)
+			b.released()
+		}()
 	}
 }
 
@@ -598,18 +594,22 @@ func (b *Broker) Wake(ctx context.Context, shown string) {
 	l.Return(l.Ensure(ctx))
 }
 
-// Close closes every kept connection and lends no more; those out are closed when returned.
+// Close logs out every kept connection and lends no more; those out are logged out when returned.
+// Each counts until its LOGOUT is done (in the heir's budget once there is one), as in give.
 func (b *Broker) Close() {
 	b.mu.Lock()
 	b.closed = true
 	idle := b.idle
 	b.idle = nil
-	b.open -= len(idle)
 	waiters := b.waiters
 	b.waiters = nil
+	giveUp := b.giveUp
 	b.mu.Unlock()
 	for _, c := range idle {
-		_ = c.client.Close()
+		go func() {
+			logOut(c.client, giveUp)
+			b.released()
+		}()
 	}
 	for _, w := range waiters {
 		// Nothing was lent it: it is refused, and no count changes.

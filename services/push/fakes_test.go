@@ -59,6 +59,8 @@ type relaySub struct {
 type refusal struct {
 	status int
 	body   string
+	// once: the refusal answers one request, then goes.
+	once bool
 }
 
 func startRelay(t *testing.T) *fakeRelay {
@@ -108,6 +110,13 @@ func (r *fakeRelay) refuse(method, path string, status int, body string) {
 		return
 	}
 	r.refused[method+" "+path] = refusal{status: status, body: body}
+}
+
+// refuseOnce answers the next method request to path with status, then answers as usual.
+func (r *fakeRelay) refuseOnce(method, path string, status int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refused[method+" "+path] = refusal{status: status, once: true}
 }
 
 // forgetDevices drops every device and its subscriptions, as the relay does when APNs refuses a
@@ -221,6 +230,9 @@ func (r *fakeRelay) serve(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if f, ok := r.refused[req.Method+" "+path]; ok {
+		if f.once {
+			delete(r.refused, req.Method+" "+path)
+		}
 		w.WriteHeader(f.status)
 		_, _ = w.Write([]byte(f.body))
 		return
@@ -541,6 +553,14 @@ func (g *rig) another() model.Account {
 func (g *rig) must(err error) {
 	g.t.Helper()
 	if err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+// include tells the service whether push is included, as push.included does.
+func (g *rig) include(included bool) {
+	g.t.Helper()
+	if _, err := g.service.SetIncluded(ctx, included); err != nil {
 		g.t.Fatal(err)
 	}
 }

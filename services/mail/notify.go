@@ -100,31 +100,45 @@ func (s *Syncer) watchOnce(ctx context.Context, folder model.FolderID, path stri
 		l.Return(closedErr())
 		return watched{}, closedErr()
 	}
-	s.watching = client
+	// A disconnect ends the round: the IDLE with DONE, the connection kept in step for its LOGOUT;
+	// a command before it (SELECT, NOTIFY) is cut, as the server may have stopped answering.
+	idling, stopIdle := context.WithCancel(ctx)
+	defer stopIdle()
+	stop := &watchStop{stop: stopIdle}
+	s.watching = stop
 	s.mu.Unlock()
 	notifying := false
 	w, err := func() (watched, error) {
-		status, err := client.Select(ctx, path)
+		status, err := client.Select(idling, path)
 		if err != nil {
 			return watched{}, err
 		}
 		l.Selected(path)
-		if notifying, err = s.notifyOn(ctx, client, byPath); err != nil {
+		if notifying, err = s.notifyOn(idling, client, byPath); err != nil {
 			return watched{}, err
 		}
 		w := watched{changed: s.changedSinceSync(folder, status), others: s.toldChanges(client, byPath)}
 		if w.changed || len(w.others) > 0 {
 			return w, nil
 		}
-		w.changed, err = client.IdleWatch(ctx, s.idleTimeout)
+		w.changed, err = client.IdleWatch(idling, s.idleTimeout)
 		w.others = s.toldChanges(client, byPath)
 		return w, err
 	}()
 	s.mu.Lock()
-	if s.watching == client {
+	if s.watching == stop {
 		s.watching = nil
 	}
 	s.mu.Unlock()
+	if err == nil && idling.Err() != nil && ctx.Err() == nil {
+		// Ended by a disconnect or a retirement: the connection goes back whole, to be logged out
+		// by its closed broker, and the watch fails as a cut one did.
+		s.mu.Lock()
+		s.notify.covered = nil
+		s.mu.Unlock()
+		l.Return(nil)
+		return watched{}, closedErr()
+	}
 	if err != nil {
 		s.mu.Lock()
 		s.notify.covered = nil
@@ -147,6 +161,9 @@ func (s *Syncer) watchOnce(ctx context.Context, folder model.FolderID, path stri
 	l.Return(nil)
 	return w, nil
 }
+
+// watchStop ends one watch's IDLE (Syncer.watching).
+type watchStop struct{ stop context.CancelFunc }
 
 // notifiable is the others by wire path, those a NOTIFY can name; none when the server refused
 // NOTIFY before.

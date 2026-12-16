@@ -115,7 +115,7 @@ func TestARenewalFailureIsJournaledByItsCause(t *testing.T) {
 func TestWaitingForTheTokenIsNoFailure(t *testing.T) {
 	g, _, j, w := observedRig(t)
 	g.must(g.store.SetNotifies(ctx, g.account.ID, true))
-	g.must(g.service.SetIncluded(ctx, true))
+	g.include(true)
 	g.service.RenewAll(ctx)
 	if codes := pushCodes(t, j, g.account.ID); len(codes) != 0 || w.named(g.account.ID) != 0 {
 		t.Fatalf("journaled %v", codes)
@@ -127,7 +127,7 @@ func TestWaitingForTheTokenIsNoFailure(t *testing.T) {
 func TestAnInvalidKeyRegistersTheDeviceAgain(t *testing.T) {
 	g, server := jmapRig(t)
 	g.must(g.store.SetNotifies(ctx, g.account.ID, true))
-	g.must(g.service.SetIncluded(ctx, true))
+	g.include(true)
 	g.service.SetDeviceToken(ctx, token)
 	g.must(g.service.Enable(ctx, g.account))
 	g.must(g.service.Disable(ctx, g.account.ID))
@@ -136,6 +136,183 @@ func TestAnInvalidKeyRegistersTheDeviceAgain(t *testing.T) {
 	expectActive(t, g, server, []model.AccountID{g.account.ID})
 	if keys := g.relay.registeredKeys(); len(keys) != 2 {
 		t.Fatalf("keys %v", keys)
+	}
+}
+
+// A key kept from another install of the app (the keychain outlives a reinstall) is one this
+// install's App Attest refuses, with a code other than invalidKey: the key is dropped and a fresh
+// one attested, and push is made, in the same go.
+func TestAKeyThisInstallWillNotAttestIsReplaced(t *testing.T) {
+	for _, reason := range []string{"invalid_input", "invalid_key", "unknown_system_failure", "other"} {
+		t.Run(reason, func(t *testing.T) {
+			g, server := jmapRig(t)
+			g.must(g.store.SetNotifies(ctx, g.account.ID, true))
+			g.include(true)
+			g.service.SetDeviceToken(ctx, token)
+			g.attester.FailAttestsUntilForgotten(errors.New("the attestation failed [attest.attest." + reason + "]"))
+			g.must(g.service.Enable(ctx, g.account))
+			expectActive(t, g, server, []model.AccountID{g.account.ID})
+			if g.attester.Forgotten() != 1 {
+				t.Fatalf("the key was forgotten %d times", g.attester.Forgotten())
+			}
+		})
+	}
+}
+
+// A kept key App Attest will not assert with, whatever its code, leaves the relay's device tied
+// to a key that is no use: the device is registered again with a fresh key, and push is made.
+func TestAKeyThatWillNotAssertRegistersTheDeviceAgain(t *testing.T) {
+	g, server := jmapRig(t)
+	g.must(g.store.SetNotifies(ctx, g.account.ID, true))
+	g.include(true)
+	g.service.SetDeviceToken(ctx, token)
+	g.must(g.service.Enable(ctx, g.account))
+	g.must(g.service.Disable(ctx, g.account.ID))
+	g.attester.FailAssertsUntilForgotten(errors.New("the assertion failed [attest.assert.invalid_input]"))
+	g.service.RenewAll(ctx)
+	expectActive(t, g, server, []model.AccountID{g.account.ID})
+	if keys := g.relay.registeredKeys(); len(keys) != 2 {
+		t.Fatalf("keys %v", keys)
+	}
+}
+
+// A fresh key App Attest refuses too is not replaced again: registration is tried twice at most,
+// and its failure stands.
+func TestAFreshKeyRefusedTooEndsTheRegistration(t *testing.T) {
+	g, _ := jmapRig(t)
+	g.must(g.store.SetNotifies(ctx, g.account.ID, true))
+	g.include(true)
+	g.service.SetDeviceToken(ctx, token)
+	g.attester.FailAttests(errors.New("the attestation failed [attest.attest.invalid_input]"))
+	if err := g.service.Enable(ctx, g.account); err == nil {
+		t.Fatal("push was made")
+	}
+	if g.attester.Attested() != 2 || g.attester.Forgotten() != 1 {
+		t.Fatalf("attested %d, forgotten %d", g.attester.Attested(), g.attester.Forgotten())
+	}
+}
+
+// A device registered again for a key that will not assert is the only one the relay keeps: the
+// old one is removed there, so it pushes no more.
+func TestTheDeviceRegisteredAgainReplacesTheOldAtTheRelay(t *testing.T) {
+	g, server := jmapRig(t)
+	g.must(g.store.SetNotifies(ctx, g.account.ID, true))
+	g.include(true)
+	g.service.SetDeviceToken(ctx, token)
+	g.must(g.service.Enable(ctx, g.account))
+	g.must(g.service.Disable(ctx, g.account.ID))
+	g.attester.FailAssertsUntilForgotten(errors.New("the assertion failed [attest.assert.invalid_input]"))
+	g.service.RenewAll(ctx)
+	expectActive(t, g, server, []model.AccountID{g.account.ID})
+	if tokens := g.relay.tokens(); len(tokens) != 1 {
+		t.Fatalf("the relay holds %d devices", len(tokens))
+	}
+}
+
+// An assertion App Attest refuses for a reason that names no wait (a system failure, an error of
+// no kind it names) is mended in the try like a key it will not take: the device is registered
+// again with a fresh key, and push is made.
+func TestAnAssertionRefusedForAnotherReasonGetsAFreshKey(t *testing.T) {
+	for _, reason := range []string{"unknown_system_failure", "other"} {
+		t.Run(reason, func(t *testing.T) {
+			g, server := jmapRig(t)
+			g.must(g.store.SetNotifies(ctx, g.account.ID, true))
+			g.include(true)
+			g.service.SetDeviceToken(ctx, token)
+			g.must(g.service.Enable(ctx, g.account))
+			g.must(g.service.Disable(ctx, g.account.ID))
+			g.attester.FailAssertsUntilForgotten(errors.New("the assertion failed [attest.assert." + reason + "]"))
+			g.service.RenewAll(ctx)
+			expectActive(t, g, server, []model.AccountID{g.account.ID})
+			if len(g.relay.registeredKeys()) != 2 {
+				t.Fatalf("keys %v", g.relay.registeredKeys())
+			}
+		})
+	}
+}
+
+// App Attest not offered here (featureUnsupported) when asserting is no fault of the key: the
+// device and its key stay.
+func TestAnAssertionNotOfferedHereKeepsTheDevice(t *testing.T) {
+	g, _ := jmapRig(t)
+	g.must(g.store.SetNotifies(ctx, g.account.ID, true))
+	g.include(true)
+	g.service.SetDeviceToken(ctx, token)
+	g.must(g.service.Enable(ctx, g.account))
+	g.must(g.service.Disable(ctx, g.account.ID))
+	g.attester.FailAsserts(errors.New("the assertion failed [attest.assert.feature_unsupported]"))
+	g.service.RenewAll(ctx)
+	if g.attester.Forgotten() != 0 || len(g.relay.registeredKeys()) != 1 {
+		t.Fatalf("forgotten %d, keys %v", g.attester.Forgotten(), g.relay.registeredKeys())
+	}
+}
+
+// A relay that refuses the first assertion for a device registered just now (a challenge it lost
+// in a restart) is asked again with a fresh challenge in the same try: push is made.
+func TestARelayRefusingOneAssertionIsAskedAgainAtOnce(t *testing.T) {
+	g, server := jmapRig(t)
+	g.must(g.store.SetNotifies(ctx, g.account.ID, true))
+	g.include(true)
+	g.service.SetDeviceToken(ctx, token)
+	g.relay.refuseOnce("POST", "subscriptions", 403)
+	g.must(g.service.Enable(ctx, g.account))
+	expectActive(t, g, server, []model.AccountID{g.account.ID})
+}
+
+// A key that cannot be kept in the keychain for want of the entitlement never will be: push is
+// refused; a keychain locked before the first unlock is waited out.
+func TestTheKeychainIsWaitedForOnlyWhileLocked(t *testing.T) {
+	cases := map[string]bool{"keychain_-25308": true, "keychain_-34018": false}
+	for reason, waits := range cases {
+		t.Run(reason, func(t *testing.T) {
+			g, _ := jmapRig(t)
+			g.must(g.store.SetNotifies(ctx, g.account.ID, true))
+			g.include(true)
+			g.service.SetDeviceToken(ctx, token)
+			g.attester.FailKeyID(errors.New("the keychain answered [attest.key." + reason + "]"))
+			g.service.RenewAll(ctx)
+			g.attester.FailKeyID(nil)
+			g.clock.advance(FirstWait)
+			g.service.RenewAll(ctx)
+			if g.service.IsEnabled(ctx, g.account.ID) != waits {
+				t.Fatalf("on %v, want %v", g.service.IsEnabled(ctx, g.account.ID), waits)
+			}
+		})
+	}
+}
+
+// App Attest not offered here (featureUnsupported) is no fault of the key: it is kept.
+func TestAnAttestationNotOfferedHereKeepsTheKey(t *testing.T) {
+	g, _ := jmapRig(t)
+	g.must(g.store.SetNotifies(ctx, g.account.ID, true))
+	g.include(true)
+	g.service.SetDeviceToken(ctx, token)
+	g.attester.FailAttestsUntilForgotten(errors.New("the attestation failed [attest.attest.feature_unsupported]"))
+	if err := g.service.Enable(ctx, g.account); err == nil {
+		t.Fatal("push was made")
+	}
+	if g.attester.Forgotten() != 0 {
+		t.Fatalf("forgotten %d", g.attester.Forgotten())
+	}
+}
+
+// App Attest not reachable now (Apple's server, or no answer in time) says nothing about the key:
+// it is kept, and the failure stands.
+func TestAnAttestationThatCannotBeMadeNowKeepsTheKey(t *testing.T) {
+	for _, reason := range []string{"server_unavailable", "timeout"} {
+		t.Run(reason, func(t *testing.T) {
+			g, _ := jmapRig(t)
+			g.must(g.store.SetNotifies(ctx, g.account.ID, true))
+			g.include(true)
+			g.service.SetDeviceToken(ctx, token)
+			g.attester.FailAttestsUntilForgotten(errors.New("the attestation failed [attest.attest." + reason + "]"))
+			if err := g.service.Enable(ctx, g.account); err == nil {
+				t.Fatal("push was made")
+			}
+			if g.attester.Forgotten() != 0 || g.attester.Attested() != 1 {
+				t.Fatalf("forgotten %d, attested %d", g.attester.Forgotten(), g.attester.Attested())
+			}
+		})
 	}
 }
 

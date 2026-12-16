@@ -79,9 +79,9 @@ func (s *Service) renewedIsGone(ctx context.Context, r Registration, device *rel
 
 // reestablish replaces a subscription the relay or the mail server lost. What is left of it on
 // either goes first (it pushes nowhere), then push is switched on again. The old registration is
-// dropped once that worked or was refused for good (isFinalRefusal, or a server that never proved
-// itself three times in a row); after any other failure (or a cancel) it stays, so the account
-// shows on, and a run after its wait (due) tries again (true).
+// dropped once that worked or was refused for good (failed: a failure no wait mends, or a server
+// that never proved itself three times in a row); after a failure a wait mends (or a cancel) it
+// stays, so the account shows on, and a run after its wait (due) tries again (true).
 func (s *Service) reestablish(ctx context.Context, r Registration, token []byte) (deferred bool) {
 	return s.reestablishAs(ctx, r, r.Account, token)
 }

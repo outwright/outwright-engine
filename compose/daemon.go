@@ -112,6 +112,9 @@ type Options struct {
 	// Now is the engine's clock, which the calendar's windows and the reminders are planned on;
 	// nil is time.Now. Only an e2e build sets it (its clock offset).
 	Now func() time.Time
+	// CloseGrace bounds each wait of the engine's close (the reminder being handed over, the
+	// journal's flush): nil is cancelGrace on the system's clock. A test's ends when it says.
+	CloseGrace func(context.Context) (context.Context, context.CancelFunc)
 }
 
 // version is the build's version: the app's when it gave one, else the binary's.

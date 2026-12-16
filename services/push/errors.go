@@ -57,13 +57,13 @@ func IsRefusal(err error) bool {
 // lost the device, which is kept.
 var errAttestHere = fmt.Errorf("%w on this device", relay.ErrAttest)
 
-// finalRefusals are the answers renewal takes as a lasting no: the relay's limit, a mail server
-// that refuses push, no method offering it any more, an address the relay no longer has. Every
-// other failure while push is made again is passing (an App Attest error, a relay 403 or other
-// 4xx, a server that did not prove itself in time), and the account stays on.
+// finalRefusals are the answers renewal takes as a lasting no whatever else: the relay's limit, a
+// mail server that refuses push, no method offering it any more, an address the relay no longer
+// has. Of the rest, only what a wait can mend is tried again (mendedByWaiting in retry.go).
 var finalRefusals = []error{relay.ErrLimit, ErrJMAP, ErrServerRefused, ErrUnsupported, ErrUnknownAddress}
 
-// isFinalRefusal is whether renewal takes err as a lasting no and switches the account's push off.
+// isFinalRefusal is whether err is a lasting no whatever else (finalRefusals); failed keeps every
+// other failure no wait mends as refused too.
 func isFinalRefusal(err error) bool {
 	if err == nil {
 		return false
@@ -160,16 +160,40 @@ func attestCode(err error) string {
 	return code
 }
 
-// isInvalidKey is an attester's failure for a key the system no longer has.
-func isInvalidKey(err error) bool {
-	return strings.HasSuffix(attestCode(err), ".invalid_key")
+// attestReason is the reason of an attester's code (its last part: "invalid_key" of
+// "attest.assert.invalid_key"); "" for none.
+func attestReason(err error) string {
+	code := attestCode(err)
+	return code[strings.LastIndexByte(code, '.')+1:]
+}
+
+// isUnusableKey is an attester's failure that rules the key out, so a fresh key is tried in the
+// same go: an attestation or assertion App Attest refused for any reason that names no wait and
+// no lack of App Attest (Apple's server unavailable, no answer in time, App Attest not offered
+// here). A key the system no longer has, one another install of the app made (the keychain
+// outlives the app), a failure of no kind it names: a fresh key costs one try, and one refused
+// too is a lasting no. Never a failure to find the key (a locked keychain).
+func isUnusableKey(err error) bool {
+	code := attestCode(err)
+	if !strings.HasPrefix(code, "attest.attest.") && !strings.HasPrefix(code, "attest.assert.") {
+		return false
+	}
+	reason := attestReason(err)
+	return reason != "server_unavailable" && reason != "timeout" && reason != "feature_unsupported"
+}
+
+// isRelayAttestRefusal is the relay refusing an attestation or assertion (its 403), not App
+// Attest failing on this device: the attester's failures all carry its code (PhoneAttester's
+// AttestFailure), so one without is the relay's.
+func isRelayAttestRefusal(err error) bool {
+	return errors.Is(err, relay.ErrAttest) && attestCode(err) == ""
 }
 
 // attestFailed is the attester's err as push fails with it, its text (and code) kept: App Attest
-// failing on this device (errAttestHere), but a key the system no longer has is the relay's device
+// failing on this device (errAttestHere), but a key it will not use is the relay's device
 // refused (relay.ErrAttest), registered again with a fresh key.
 func attestFailed(err error) error {
-	if isInvalidKey(err) {
+	if isUnusableKey(err) {
 		return fmt.Errorf("%w: %w", relay.ErrAttest, err)
 	}
 	return fmt.Errorf("%w: %w", errAttestHere, err)

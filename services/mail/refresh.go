@@ -55,12 +55,18 @@ func (c *Coordinator) RefreshAccounts(ctx context.Context, ids []model.AccountID
 // may be dead without a word (the old network's address is gone, or its NAT forgot them), so every
 // account's watch starts again on new ones, its Inbox synced first, and beside it the account's
 // calendars and contacts are synced once, as the app's return to the front did. What failed to
-// reach a server before says nothing about the network now. While nothing is watched (before
-// Start, or paused) it does nothing.
+// reach a server before says nothing about the network now. During a run's start, before its
+// watch, it is kept and acted on once the watch begins; with no run (before Start, or paused) it
+// does nothing, as the next run opens new connections anyway.
 func (c *Coordinator) NetworkChanged() {
 	c.mu.Lock()
 	run := c.run
-	if !c.watching || c.paused || run == nil || run.Err() != nil {
+	if c.paused || run == nil || run.Err() != nil {
+		c.mu.Unlock()
+		return
+	}
+	if !c.watching {
+		c.netChanged = true
 		c.mu.Unlock()
 		return
 	}

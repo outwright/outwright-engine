@@ -43,7 +43,7 @@ type Service interface {
 	IsAddressActive(ctx context.Context, account model.AccountID) bool
 	AddressDropped(ctx context.Context, account model.AccountID) bool
 	SetDeviceToken(ctx context.Context, token []byte)
-	SetIncluded(ctx context.Context, included bool) error
+	SetIncluded(ctx context.Context, included bool) (changed bool, err error)
 	Enable(ctx context.Context, a model.Account) error
 	Disable(ctx context.Context, account model.AccountID) error
 	RenewAll(ctx context.Context) pushsvc.Renewed
@@ -247,9 +247,11 @@ func (d Deps) token(ctx context.Context, req commands.Request, _ commands.Sink) 
 	return commands.Result{Payload: struct{}{}, Answer: "Device token taken."}, nil
 }
 
-// IncludedAnswer is push.included's payload.
+// IncludedAnswer is push.included's payload: Changed when what the engine kept changed (never told
+// before, or told otherwise).
 type IncludedAnswer struct {
 	Included bool `json:"included"`
+	Changed  bool `json:"changed"`
 }
 
 func (d Deps) included(ctx context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {
@@ -257,14 +259,15 @@ func (d Deps) included(ctx context.Context, req commands.Request, _ commands.Sin
 		return commands.Result{}, err
 	}
 	included := req.Params["included"] == protocol.BoolYes
-	if err := d.Push.SetIncluded(ctx, included); err != nil {
+	changed, err := d.Push.SetIncluded(ctx, included)
+	if err != nil {
 		return commands.Result{}, failed(err)
 	}
 	answer := "Push is not included."
 	if included {
 		answer = "Push is included."
 	}
-	return commands.Result{Payload: IncludedAnswer{Included: included}, Answer: answer}, nil
+	return commands.Result{Payload: IncludedAnswer{Included: included, Changed: changed}, Answer: answer}, nil
 }
 
 func (d Deps) enable(ctx context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {

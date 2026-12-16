@@ -270,7 +270,7 @@ func TestAttestFailureWhileRejoiningKeepsTheAddress(t *testing.T) {
 	_, _ = g.service.IssueAddress(ctx, g.account, nil)
 	g.must(g.service.Enable(ctx, g.account))
 	g.relay.forgetSubscription(g.registration(g.account.ID).Subscription)
-	g.attester.FailAsserts(errors.New("serverUnavailable"))
+	g.attester.FailAsserts(errors.New("the assertion failed [attest.assert.server_unavailable]"))
 	if !g.service.RenewAll(ctx).Deferred {
 		t.Fatal("not deferred")
 	}
@@ -454,4 +454,21 @@ func (s *Service) OffersPush(ctx context.Context, a model.Account) bool {
 // AddressOffered is whether an addressed method offers this account.
 func (s *Service) AddressOffered(ctx context.Context, a model.Account) bool {
 	return s.addressed(ctx, a) != nil
+}
+
+// An addressed account whose relay subscription cannot be joined again for a reason no wait mends
+// is switched off, not left on with push that is dead; its address is not taken as gone.
+func TestRejoinRefusedForGoodSwitchesOffAndKeepsTheAddress(t *testing.T) {
+	m := newAddressed()
+	g := addressRig(t, m)
+	_, _ = g.service.IssueAddress(ctx, g.account, nil)
+	g.must(g.service.Enable(ctx, g.account))
+	g.relay.forgetSubscription(g.registration(g.account.ID).Subscription)
+	g.relay.refuse("POST", "subscriptions", 400, "")
+	if g.service.RenewAll(ctx).Deferred {
+		t.Fatal("deferred")
+	}
+	if g.service.IsEnabled(ctx, g.account.ID) || g.service.AddressDropped(ctx, g.account.ID) {
+		t.Fatalf("on %v, address dropped %v", g.service.IsEnabled(ctx, g.account.ID), g.service.AddressDropped(ctx, g.account.ID))
+	}
 }

@@ -48,7 +48,7 @@ func (s *Service) AddressDropped(ctx context.Context, account model.AccountID) b
 // already posts to. An address already issued or on is answered as it is, unless another is
 // joined; text that is not one of the method's addresses is refused before the relay is asked.
 func (s *Service) IssueAddress(ctx context.Context, a model.Account, joining *url.URL) (*url.URL, error) {
-	if !s.acquire(ctx) {
+	if !s.acquireFirst(ctx) {
 		return nil, ctx.Err()
 	}
 	defer s.release()
@@ -107,7 +107,7 @@ func (s *Service) IssueAddress(ctx context.Context, a model.Account, joining *ur
 // RemoveAddress ends the account's address, whether push is on with it or it is only issued;
 // push through another method stays.
 func (s *Service) RemoveAddress(ctx context.Context, account model.AccountID) error {
-	if !s.acquire(ctx) {
+	if !s.acquireFirst(ctx) {
 		return ctx.Err()
 	}
 	defer s.release()
@@ -222,9 +222,20 @@ func (s *Service) dropAddressed(ctx context.Context, r Registration, device *rel
 	s.markOffIfNone(ctx, r.Account.ID)
 }
 
+// dropRefused takes off an addressed registration push for which was refused for good, for a
+// reason that says nothing of its address (kept, not noted as dropped): the account shows push
+// off instead of on with a relay subscription that is lost.
+func (s *Service) dropRefused(ctx context.Context, r Registration) {
+	clean, cancel := cleanupContext(ctx)
+	defer cancel()
+	_ = s.removeRegistration(clean, r.Relay.ID)
+	s.markOffIfNone(clean, r.Account.ID)
+}
+
 // rejoin replaces the relay subscription an addressed registration lost: a new one joins the
 // same address (which proved itself already) and is activated; an address that is gone too
-// switches push off. Deferred: a passing failure left it for the next run.
+// switches push off, and so does a failure no wait mends. Deferred: a failure a wait mends left
+// it for the next run.
 func (s *Service) rejoin(ctx context.Context, r Registration, m AddressedMethod, token []byte) (deferred bool) {
 	sub, device, err := s.subscribed(ctx, token)
 	if err != nil {
@@ -237,8 +248,9 @@ func (s *Service) rejoin(ctx context.Context, r Registration, m AddressedMethod,
 			s.dropAddressed(ctx, r, stored)
 			return false
 		}
-		if ctx.Err() == nil {
-			s.failed(ctx, r.Account.ID, err)
+		if ctx.Err() == nil && s.failed(ctx, r.Account.ID, err) {
+			s.dropRefused(ctx, r)
+			return false
 		}
 		return true
 	}
@@ -271,8 +283,9 @@ func (s *Service) rejoin(ctx context.Context, r Registration, m AddressedMethod,
 			s.dropAddressed(ctx, r, &device)
 			return false
 		}
-		if ctx.Err() == nil {
-			s.failed(ctx, r.Account.ID, err)
+		if ctx.Err() == nil && s.failed(ctx, r.Account.ID, err) {
+			s.dropRefused(clean, r)
+			return false
 		}
 		return true
 	}

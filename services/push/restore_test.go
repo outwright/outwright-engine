@@ -16,7 +16,7 @@ func switchedOn(t *testing.T, included bool) (*rig, *mailServer) {
 	t.Helper()
 	g, server := jmapRig(t)
 	g.must(g.store.SetNotifies(ctx, g.account.ID, true))
-	g.must(g.service.SetIncluded(ctx, included))
+	g.include(included)
 	g.service.SetDeviceToken(ctx, token)
 	return g, server
 }
@@ -87,7 +87,7 @@ func TestRestoreRefusedStaysOffUntilTheOwnerSwitchesItOn(t *testing.T) {
 func TestRestoreOnceIncluded(t *testing.T) {
 	g, server := switchedOn(t, false)
 	g.service.RenewAll(ctx)
-	g.must(g.service.SetIncluded(ctx, true))
+	g.include(true)
 	g.clock.advance(time.Minute)
 	g.service.RenewAll(ctx)
 	expectActive(t, g, server, []model.AccountID{g.account.ID})
@@ -103,8 +103,30 @@ func TestRestoreWaitsUntilPushIncludedIsTold(t *testing.T) {
 	if !g.service.RenewAll(ctx).Deferred {
 		t.Fatal("not deferred before push.included was told")
 	}
-	g.must(g.service.SetIncluded(ctx, false))
+	g.include(false)
 	if g.service.RenewAll(ctx).Deferred {
 		t.Fatal("deferred after told not included")
+	}
+}
+
+// Telling whether push is included answers whether it changed what the engine kept: the first tell
+// and a different value did, the value it already holds did not, so the app renews only when needed.
+func TestSetIncludedAnswersWhetherItChanged(t *testing.T) {
+	g, _ := jmapRig(t)
+	for _, c := range []struct {
+		included, changed bool
+	}{{true, true}, {true, false}, {false, true}, {false, false}, {true, true}} {
+		changed, err := g.service.SetIncluded(ctx, c.included)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changed != c.changed {
+			t.Fatalf("told %v: changed %v, want %v", c.included, changed, c.changed)
+		}
+	}
+	// Told false on a fresh store is a first tell, though false is what an untold store reads as.
+	g2, _ := jmapRig(t)
+	if changed, err := g2.service.SetIncluded(ctx, false); err != nil || !changed {
+		t.Fatalf("first tell of false: changed %v, %v", changed, err)
 	}
 }

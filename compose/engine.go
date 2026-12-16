@@ -43,8 +43,10 @@ import (
 // services and protocol server. The daemon serves it on its socket (Listen); an app links it and
 // talks to it in process (Pipe), and suspends and resumes it as its system does.
 type Engine struct {
-	log     *slog.Logger
-	logFile *logFile
+	log *slog.Logger
+	// closeGrace bounds each wait of Close (Options.CloseGrace).
+	closeGrace func(context.Context) (context.Context, context.CancelFunc)
+	logFile    *logFile
 	// unnote takes the log away from the protocol clients' asks to wait (retry.Shared).
 	unnote      func()
 	lock        *transport.HomeLock
@@ -137,6 +139,12 @@ func start(ctx context.Context, o Options, home string, syncing bool) (*Engine, 
 }
 
 func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool) error {
+	e.closeGrace = o.CloseGrace
+	if e.closeGrace == nil {
+		e.closeGrace = func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, cancelGrace)
+		}
+	}
 	log := e.log
 	// The lock first: only the one engine of this home opens its store.
 	lock, err := transport.LockHome(home)
@@ -316,7 +324,7 @@ func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool)
 			announcer.Run(announcing)
 		}()
 	}
-	// The queue is replayed before anyone is served; then the accounts are watched.
+	// Sync begins behind the answer: the queues are replayed, then the accounts watched.
 	if err := coordinator.Start(ctx); err != nil {
 		log.Error("sync", "err", err.Error())
 	}
@@ -669,8 +677,7 @@ func (e *Engine) resume(ctx context.Context) error {
 	// The commands go on at once; the queues' replay runs beside them, never ahead.
 	e.suspended = false
 	e.server.Release()
-	// Sync not started (ctx ended before the paused run had drained) is started by the next
-	// Suspend and Resume.
+	// Sync begins behind the answer, once the paused run has drained (#307).
 	err := e.coordinator.Resume(ctx)
 	e.startUpkeep()
 	return err
@@ -810,6 +817,7 @@ func (e *Engine) openFiles() error {
 // Close stops the engine and closes what it opened; a second call does nothing.
 func (e *Engine) Close() {
 	e.closeOnce.Do(func() {
+		begun := time.Now()
 		if e.unnote != nil {
 			e.unnote()
 		}
@@ -821,8 +829,11 @@ func (e *Engine) Close() {
 			e.coordinator.Stop()
 		}
 		if e.beside != nil {
-			// Bounded by the system's answer to the one reminder being handed over.
-			_ = e.beside.PauseReminders(context.Background())
+			// The reminder being handed over gets cancelGrace: the home's lock must go even while
+			// the system holds it (#301).
+			grace, cancel := e.closeGrace(context.Background())
+			_ = e.beside.PauseReminders(grace)
+			cancel()
 		}
 		if e.pushes != nil {
 			e.pushes.Close()
@@ -833,12 +844,17 @@ func (e *Engine) Close() {
 			cancel()
 		}
 		if e.journal != nil {
-			_ = e.journal.FlushWork(context.Background())
+			grace, cancel := e.closeGrace(context.Background())
+			_ = e.journal.FlushWork(grace)
+			cancel()
 		}
 		e.stores.close()
 		if e.db != nil {
 			_ = e.db.Close()
 		}
+		// The close is logged with its time, so a report shows where an engine's end went (#301);
+		// before the lock goes, so no engine opened after it writes the log meanwhile.
+		e.log.Info("close", "ms", time.Since(begun).Milliseconds())
 		if e.lock != nil {
 			e.lock.Release()
 		}

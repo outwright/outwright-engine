@@ -682,7 +682,7 @@ func TestAttestFailureWhileRestoringKeepsPushOn(t *testing.T) {
 	g.service.SetDeviceToken(ctx, token)
 	g.must(g.service.Enable(ctx, g.account))
 	g.relay.forgetDevices()
-	g.attester.FailAsserts(errors.New("serverUnavailable"))
+	g.attester.FailAsserts(errors.New("the assertion failed [attest.assert.server_unavailable]"))
 	if !g.service.RenewAll(ctx).Deferred {
 		t.Fatal("not deferred")
 	}
@@ -695,23 +695,36 @@ func TestAttestFailureWhileRestoringKeepsPushOn(t *testing.T) {
 	expectActive(t, g, server, []model.AccountID{g.account.ID})
 }
 
-// A relay that refuses the assertion (403) while push is made again, even after a fresh key, keeps
-// the account on.
-func TestRelay403WhileRestoringKeepsPushOn(t *testing.T) {
-	g, server := jmapRig(t)
-	g.service.SetDeviceToken(ctx, token)
+// A relay that refuses the assertion (403) while push is made again, even after a fresh key and a
+// fresh challenge, refuses it for good: push for the account is off, and not tried again.
+func TestRelay403WhileRestoringIsKeptAsRefused(t *testing.T) {
+	g, _ := switchedOn(t, true)
 	g.must(g.service.Enable(ctx, g.account))
 	g.relay.forgetDevices()
 	g.relay.refuse("POST", "subscriptions", 403, `{"error":"attest"}`)
-	if !g.service.RenewAll(ctx).Deferred {
-		t.Fatal("not deferred")
+	if g.service.RenewAll(ctx).Deferred {
+		t.Fatal("deferred")
 	}
-	if !g.service.IsEnabled(ctx, g.account.ID) {
-		t.Fatal("switched off")
+	if g.service.IsEnabled(ctx, g.account.ID) {
+		t.Fatal("still on")
 	}
-	g.relay.refuse("POST", "subscriptions", 0, "")
-	g.clock.advance(FirstWait)
+	g.clock.advance(LongestWait)
+	before := g.relay.requestCount()
 	g.service.RenewAll(ctx)
+	if g.relay.requestCount() != before {
+		t.Fatal("tried again")
+	}
+}
+
+// A relay that refuses one attestation (a challenge it lost, a restart between the challenge and
+// the registration) is asked again with a fresh one in the same try: push is made.
+func TestARelayRefusingOneAttestationIsAskedAgainAtOnce(t *testing.T) {
+	g, server := jmapRig(t)
+	g.must(g.store.SetNotifies(ctx, g.account.ID, true))
+	g.include(true)
+	g.service.SetDeviceToken(ctx, token)
+	g.relay.refuseOnce("POST", "devices", 403)
+	g.must(g.service.Enable(ctx, g.account))
 	expectActive(t, g, server, []model.AccountID{g.account.ID})
 }
 

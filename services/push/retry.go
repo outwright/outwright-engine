@@ -4,10 +4,12 @@
 package push
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"time"
 
+	"github.com/outwright/outwright-engine/adapters/relay"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/store"
 )
@@ -38,14 +40,16 @@ func (s *Service) due(ctx context.Context, account model.AccountID) bool {
 	return r.Refused == "" && !s.cfg.Now().Before(r.Next)
 }
 
-// failed keeps what renewal's try for the account ended with: a lasting refusal, or the third
-// server in a row that did not prove itself, is kept as refused (true: push for it is off for
-// good); any other failure doubles the wait before the next try.
+// failed keeps what renewal's try for the account ended with. A failure a wait can mend doubles
+// the wait before the next try; a server that did not prove itself is that twice, and the third
+// time in a row is kept as refused, as is every failure no wait mends (true: push for it is off
+// for good). What can be mended in the try itself (a refused App Attest key, a device the relay
+// lost) was mended there; what reaches here and is not known to pass is never tried again blind.
 func (s *Service) failed(ctx context.Context, account model.AccountID, err error) (refused bool) {
 	s.noteFailure(account, err)
 	r, _, rerr := s.cfg.Store.PushRetry(ctx, account)
 	if rerr != nil {
-		return isFinalRefusal(err)
+		return isFinalRefusal(err) || !(errors.Is(err, ErrNotSetUp) || mendedByWaiting(err))
 	}
 	r.Account = account
 	if errors.Is(err, ErrNotSetUp) {
@@ -58,13 +62,39 @@ func (s *Service) failed(ctx context.Context, account model.AccountID, err error
 		r.Refused = Code(err)
 	case r.NotSetUp >= notSetUpLimit:
 		r.Refused = refusedNotSetUp
-	default:
+	case errors.Is(err, ErrNotSetUp) || mendedByWaiting(err):
 		r.Failures++
 		r.Next = s.cfg.Now().Add(backoff(r.Failures))
+	default:
+		r.Refused = cmp.Or(Code(err), CodeRefused)
 	}
 	_ = s.cfg.Store.SetPushRetry(ctx, r)
 	return r.Refused != ""
 }
+
+// mendedByWaiting is whether a wait may mend err: the mail server or the relay unreachable, busy,
+// not answering or answering garbled (a 5xx or a 408 included), the store failing, or App Attest
+// unable to answer now (Apple's server unavailable, no answer in time, the keychain locked
+// before the first unlock), or the relay no longer having the device or subscription (401, 404).
+func mendedByWaiting(err error) bool {
+	switch {
+	case attestCode(err) != "":
+		reason := attestReason(err)
+		return reason == "server_unavailable" || reason == "timeout" || reason == keychainLocked
+	case errors.Is(err, relay.ErrAttest):
+		return false
+	case errors.Is(err, ErrMailServer), errors.Is(err, ErrStorage), errors.Is(err, relay.ErrRateLimited),
+		errors.Is(err, relay.ErrTransport), errors.Is(err, relay.ErrTimeout), errors.Is(err, relay.ErrMalformed):
+		return true
+	}
+	status := httpStatus(err)
+	// A device or subscription the relay no longer has is made again by the next try.
+	return status >= 500 || status == 408 || isGoneAtRelay(err)
+}
+
+// keychainLocked is the attester's reason for a keychain locked before the first unlock
+// (errSecInteractionNotAllowed): it opens once the phone is unlocked.
+const keychainLocked = "keychain_-25308"
 
 // noteFailure logs and journals a failure renewal met for the account, by its code (renewCode).
 func (s *Service) noteFailure(account model.AccountID, err error) {

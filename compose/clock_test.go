@@ -197,6 +197,56 @@ func TestABackgroundPassEndsAtItsDeadlineThoughTheRemindersWait(t *testing.T) {
 	wait.Returns(t, "the pass, past its deadline", func() { _, _ = e.RefreshAccount(ctx, account, time.Now()) })
 }
 
+// A one-shot engine's close lets the home go though the system holds a reminder being handed over
+// for good: an app's background work must let go of its files before iOS suspends it (#301).
+func TestACloseLetsTheHomeGoThoughTheRemindersWait(t *testing.T) {
+	ctx := context.Background()
+	home, _ := remindersHome(t, time.Now(), 0)
+	entered, held := make(chan struct{}, 4), make(chan struct{})
+	notifier := &fake.Notifier{Before: func(op, _ string) {
+		if op == "schedule" {
+			entered <- struct{}{}
+			<-held
+		}
+	}}
+	services := fake.Services()
+	services.Notify = notifier
+	// The close's grace ends when the test says: once the reminder is held.
+	graceOver := make(chan struct{})
+	grace := func(ctx context.Context) (context.Context, context.CancelFunc) {
+		bounded, cancel := context.WithCancel(ctx)
+		go func() {
+			select {
+			case <-graceOver:
+				cancel()
+			case <-bounded.Done():
+			}
+		}()
+		return bounded, cancel
+	}
+	e, err := compose.OpenOnce(ctx, compose.Options{Plan: "open", Platform: services, CloseGrace: grace}, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { close(held) })
+	owner, err := client.Over(ctx, e.OwnerPipe(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end, err := owner.Run(ctx, protocol.CommandRequest{Command: "sync.reminders_again"}, nil); err != nil || end.Type != protocol.TypeResult {
+		t.Fatalf("sync.reminders_again: %+v %v", end, err)
+	}
+	wait.Recv(t, "a reminder handed over", entered)
+	owner.Close()
+	close(graceOver)
+	wait.Returns(t, "the close, the system holding a reminder", e.Close)
+	again, err := compose.OpenOnce(ctx, compose.Options{Plan: "open", Platform: fake.Services()}, home)
+	if err != nil {
+		t.Fatalf("the home after the close: %v", err)
+	}
+	again.Close()
+}
+
 // A background pass asked of a running engine is refused at once, whatever reminders are being
 // handed over meanwhile (#178).
 func TestABackgroundPassOnARunningEngineIsRefusedAtOnce(t *testing.T) {

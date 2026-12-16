@@ -64,7 +64,7 @@ func TestALocalAttestFailureKeepsTheDevice(t *testing.T) {
 	g.must(g.service.Enable(ctx, second))
 	working := g.registration(g.account.ID).Subscription
 	g.relay.forgetSubscription(g.registration(second.ID).Subscription)
-	g.attester.FailAsserts(errors.New("serverUnavailable"))
+	g.attester.FailAsserts(errors.New("the assertion failed [attest.assert.server_unavailable]"))
 	g.service.RenewAll(ctx)
 	g.clock.advance(time.Minute)
 	g.service.RenewAll(ctx)
@@ -85,7 +85,7 @@ func TestRejoinBacksOffAfterAPassingFailure(t *testing.T) {
 	_, _ = g.service.IssueAddress(ctx, g.account, nil)
 	g.must(g.service.Enable(ctx, g.account))
 	g.relay.forgetSubscription(g.registration(g.account.ID).Subscription)
-	g.attester.FailAsserts(errors.New("serverUnavailable"))
+	g.attester.FailAsserts(errors.New("the assertion failed [attest.assert.server_unavailable]"))
 	g.service.RenewAll(ctx)
 	before := g.attester.Asserted()
 	g.service.RenewAll(ctx)
@@ -99,7 +99,7 @@ func TestRejoinBacksOffAfterAPassingFailure(t *testing.T) {
 func TestRenewBeforeTheTokenIsDeferredWhenAnAccountWantsPush(t *testing.T) {
 	g, _ := jmapRig(t)
 	g.must(g.store.SetNotifies(ctx, g.account.ID, true))
-	g.must(g.service.SetIncluded(ctx, true))
+	g.include(true)
 	if !g.service.RenewAll(ctx).Deferred {
 		t.Fatal("not deferred")
 	}

@@ -45,7 +45,7 @@ func TestPushIncludedSeeds(t *testing.T) {
 }
 
 // checkPushIncluded is push.included given value: refused when it does not resolve, else taken,
-// the service told exactly what the answer says.
+// the service told exactly what the answer says, and a first tell answered as a change.
 func checkPushIncluded(t *testing.T, value string) {
 	fx := newFixture(t, true)
 	spec, resolved, err := fx.reg.Resolve("push.included", map[string]string{"included": value})
@@ -57,7 +57,7 @@ func checkPushIncluded(t *testing.T, value string) {
 		t.Fatalf("included %q: %v", value, err)
 	}
 	told := fx.svc.included
-	if told == nil || payload[IncludedAnswer](t, r).Included != *told {
+	if answer := payload[IncludedAnswer](t, r); told == nil || answer.Included != *told || !answer.Changed {
 		t.Fatalf("included %q: told %v, answered %+v", value, told, r.Payload)
 	}
 }

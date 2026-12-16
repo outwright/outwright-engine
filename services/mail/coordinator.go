@@ -35,7 +35,8 @@ const (
 	// long each time, from the one up to the other.
 	BackoffMin = 2 * time.Second
 	BackoffMax = time.Minute
-	// ReplayDeadline is how long Start waits for the queues' replay, every account at once.
+	// ReplayDeadline is how long a run's start waits for the queues' replay, every account at once,
+	// before the watch begins.
 	ReplayDeadline = 10 * time.Second
 	// SearchLimit is how long each account is given to answer a search on the servers, every
 	// account at once. Each account's finds are told as it answers, so a slow one holds back no
@@ -101,7 +102,7 @@ type CoordinatorConfig struct {
 	// BackoffMin and BackoffMax bound a failed watch's wait before it tries again.
 	BackoffMin, BackoffMax time.Duration
 	PollInterval           time.Duration
-	// ReplayDeadline bounds the queue's replay at Start, every account at once.
+	// ReplayDeadline bounds how long a run's start waits for the queues' replay before the watch.
 	ReplayDeadline time.Duration
 	// SearchLimit is how long each account is given to answer a search on the servers.
 	SearchLimit time.Duration
@@ -198,6 +199,12 @@ type Coordinator struct {
 	parent  context.Context
 	paused  bool
 	drained chan struct{}
+	// resuming is a Resume that answered while the paused run still drained: the next run begins
+	// once it has (resumeOnceDrained), unless a Pause or Stop comes first.
+	resuming bool
+	// netChanged is a network change told while a run starts, before its watch: applied once the
+	// watch begins (#308).
+	netChanged bool
 	// counting, during RefreshOnce, is the messages each account's Inbox gained.
 	counting map[model.AccountID]int
 	entries  map[model.AccountID]*entry
@@ -365,11 +372,10 @@ func NewCoordinator(c CoordinatorConfig) *Coordinator {
 // ErrStarted is a second Start.
 var ErrStarted = errors.New("mail: the coordinator is already started")
 
-// Start replays every account's queue (what was queued before the daemon stopped), every account
-// at once and for ReplayDeadline at most, then, until ctx ends, watches each account's Inbox and
-// polls every folder, the first time at once. It returns once the queues are replayed or the
-// deadline passed (what is left goes on behind it); a queue that fails is recorded and logged,
-// not fatal.
+// Start begins the run and answers at once. Behind it, the run replays every account's queue
+// (what was queued before the daemon stopped), every account at once, then, until ctx ends,
+// watches each account's Inbox and polls every folder, the first time at once; a queue that fails
+// is recorded and logged, not fatal.
 func (c *Coordinator) Start(ctx context.Context) error {
 	c.mu.Lock()
 	if c.run != nil || c.paused {
@@ -381,30 +387,26 @@ func (c *Coordinator) Start(ctx context.Context) error {
 	return c.startRun(ctx)
 }
 
-// startRun starts a run under ctx: Start's work, and Resume's again after a Pause.
+// startRun starts a run under ctx: Start's work, and Resume's again after a Pause. It answers at
+// once: the run's start (the wake, the queues' replay, then the watch) goes on behind it, so the
+// owner's commands never wait for a server (#300). A pause or the stop ends it like the rest of the
+// run's work.
 func (c *Coordinator) startRun(ctx context.Context) error {
+	// Each account's syncer is there before the answer (the store's accounts, no server): an
+	// owner's change right after it finds its account.
+	c.current(ctx)
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.runUnder(ctx)
+	return nil
+}
+
+// runUnder starts startRun's run under ctx. With c.mu held.
+func (c *Coordinator) runUnder(ctx context.Context) {
 	run, stop := context.WithCancel(ctx)
 	c.run, c.stop = run, stop
-	c.mu.Unlock()
-	c.wake(run)
-	c.replay(run)
-	// What the owner's changes still owe (a pause or the engine's end cut them short) goes on.
-	c.payOwed(run)
-	c.mu.Lock()
-	c.watching = true
-	c.watchNew()
-	c.mu.Unlock()
-	// Which protocol each account's mail comes over is decided again at each start.
-	c.decideProtocols(nil)
-	c.wg.Go(func() { c.poll(run) })
-	c.wg.Go(func() { c.watchSet(run) })
-	// Decrypted mail is never stored decrypted: what is still held plain, or cannot be opened with
-	// this device's key, is settled behind the sync.
-	c.wg.Go(func() { RunSealing(run, c.cfg.Store, c.cfg.Protections) })
-	if c.cfg.Companion != nil {
-		c.wg.Go(func() { c.clock(run) })
-	}
+	// Under c.mu: a Pause or Stop after this either waits for these or ended the run they start.
+	// The run's connections close when it ends, however far its start got.
 	c.wg.Go(func() {
 		<-run.Done()
 		c.mu.Lock()
@@ -417,7 +419,43 @@ func (c *Coordinator) startRun(ctx context.Context) error {
 			s.Disconnect()
 		}
 	})
-	return nil
+	c.wg.Go(func() { c.beginRun(run) })
+}
+
+// beginRun is a run's start, in order: each owner's connection first, the queues, what is owed, then
+// the watch, the poll and the run's other work. A run ended meanwhile begins nothing more.
+func (c *Coordinator) beginRun(run context.Context) {
+	c.wake(run)
+	c.replay(run)
+	// What the owner's changes still owe (a pause or the engine's end cut them short) goes on.
+	c.payOwed(run)
+	c.mu.Lock()
+	if run.Err() != nil || c.run != run {
+		c.mu.Unlock()
+		return
+	}
+	c.watching = true
+	changed := c.netChanged
+	c.netChanged = false
+	if !changed {
+		c.watchNew()
+	}
+	c.mu.Unlock()
+	if changed {
+		// The connections the wake and the replay opened may be on the old network: the change
+		// starts them again, and the watch with them.
+		c.NetworkChanged()
+	}
+	// Which protocol each account's mail comes over is decided again at each start.
+	c.decideProtocols(nil)
+	c.wg.Go(func() { c.poll(run) })
+	c.wg.Go(func() { c.watchSet(run) })
+	// Decrypted mail is never stored decrypted: what is still held plain, or cannot be opened with
+	// this device's key, is settled behind the sync.
+	c.wg.Go(func() { RunSealing(run, c.cfg.Store, c.cfg.Protections) })
+	if c.cfg.Companion != nil {
+		c.wg.Go(func() { c.clock(run) })
+	}
 }
 
 // waker is a syncer whose first connection after a wake is the owner's (IMAP's broker).
@@ -493,6 +531,11 @@ func (c *Coordinator) Stop() {
 	// the end and is not begun.
 	c.mu.Lock()
 	c.stopAll()
+	if c.stop != nil {
+		// A run a Resume began meanwhile, once its paused run had drained (resumeOnceDrained):
+		// none begins after stopAll.
+		c.stop()
+	}
 	// No paused account's fetching ahead is started again after the end.
 	for id, stop := range c.aheadRestart {
 		stop()

@@ -334,12 +334,23 @@ type Attester struct {
 	// keyErr, while set, is what every assertion with the key held now fails with, until it is
 	// forgotten (a key the system no longer has).
 	keyErr error
+	// attestKeyErr, while set, is what every attestation with the key held now fails with, until
+	// it is forgotten (a key another install made, which this one cannot attest).
+	attestKeyErr error
+	// AttestErr, while set, is what every attestation fails with, whatever the key.
+	AttestErr error
+	// keyIDErr, while set, is what every KeyID fails with (the keychain answering no).
+	keyIDErr error
+	attested int
 }
 
 // KeyID is the attester's key, made on first use.
 func (a *Attester) KeyID(context.Context) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.keyIDErr != nil {
+		return "", a.keyIDErr
+	}
 	if a.key == "" {
 		a.counter++
 		a.key = "key" + strconv.Itoa(a.counter)
@@ -349,7 +360,46 @@ func (a *Attester) KeyID(context.Context) (string, error) {
 
 // Attest answers the challenge as the attestation.
 func (a *Attester) Attest(_ context.Context, _, challenge string) ([]byte, error) {
+	a.mu.Lock()
+	err := a.AttestErr
+	if err == nil {
+		err = a.attestKeyErr
+	}
+	a.attested++
+	a.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	return []byte("attest:" + challenge), nil
+}
+
+// Attested is how many attestations were asked for, failed ones included.
+func (a *Attester) Attested() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.attested
+}
+
+// FailKeyID has every KeyID fail with err from now on; nil makes it work again.
+func (a *Attester) FailKeyID(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.keyIDErr = err
+}
+
+// FailAttests has every attestation fail with err from now on; nil makes them work again.
+func (a *Attester) FailAttests(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.AttestErr = err
+}
+
+// FailAttestsUntilForgotten has every attestation fail with err until the key is forgotten: the
+// key kept is one the system will not attest.
+func (a *Attester) FailAttestsUntilForgotten(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.attestKeyErr = err
 }
 
 // Assert answers the challenge as the assertion.
@@ -395,6 +445,7 @@ func (a *Attester) ForgetKey(context.Context) {
 	defer a.mu.Unlock()
 	a.key = ""
 	a.keyErr = nil
+	a.attestKeyErr = nil
 	a.forgot++
 }
 

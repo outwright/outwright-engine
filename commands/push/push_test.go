@@ -78,11 +78,12 @@ func (s *stub) Address(_ context.Context, a model.AccountID) *url.URL {
 }
 func (s *stub) IsAddressActive(context.Context, model.AccountID) bool { return false }
 func (s *stub) AddressDropped(context.Context, model.AccountID) bool  { return true }
-func (s *stub) SetIncluded(_ context.Context, included bool) error {
+func (s *stub) SetIncluded(_ context.Context, included bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	changed := s.included == nil || *s.included != included
 	s.included = &included
-	return nil
+	return changed, nil
 }
 func (s *stub) SetDeviceToken(_ context.Context, token []byte) {
 	s.mu.Lock()
@@ -401,6 +402,23 @@ func TestPushIncludedIsHandedToTheService(t *testing.T) {
 		}
 		if f.svc.included == nil || *f.svc.included != c.want || payload[map[string]bool](t, r)["included"] != c.want {
 			t.Fatalf("%s: told %v, answered %v", c.param, f.svc.included, r.Payload)
+		}
+	}
+}
+
+// push.included answers whether the service's kept value changed, so the app renews only then.
+func TestPushIncludedAnswersWhetherItChanged(t *testing.T) {
+	f := newFixture(t, true)
+	for _, c := range []struct {
+		param   string
+		changed bool
+	}{{"yes", true}, {"yes", false}, {"no", true}} {
+		r, err := f.run("push.included", map[string]string{"included": c.param}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := payload[map[string]bool](t, r)["changed"]; got != c.changed {
+			t.Fatalf("%s: changed %v, want %v", c.param, got, c.changed)
 		}
 	}
 }

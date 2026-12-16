@@ -141,9 +141,10 @@ type Syncer struct {
 	// broker lends this generation's connections; nil until the first is asked for. replaced is
 	// the one a disconnect closed, whose leases still out the next broker counts (Broker.inherit).
 	broker, replaced *Broker
-	// watching is the connection an IDLE waits on, closed by a disconnect (the server may have
-	// stopped answering).
-	watching *imap.Client
+	// watching ends the IDLE the watch waits in (DONE), on a disconnect or a retirement: its
+	// connection, still in step, goes back to the closed broker, which logs it out and counts it
+	// until the server has let it go. A server that does not answer DONE has it cut (Client.Idle).
+	watching *watchStop
 	// generation counts disconnects, so an operation does not open again what was closed under it.
 	generation int
 	// retired: replaced or removed, the syncer does nothing more.
@@ -644,8 +645,9 @@ func (s *Syncer) changedSinceSync(folder model.FolderID, status imap.FolderStatu
 	return ok && (seen.UIDValidity != status.UIDValidity || seen.UIDNext != status.UIDNext || seen.Exists != status.Exists)
 }
 
-// Disconnect closes every connection kept and the one IDLE waits on (the server may have stopped
-// answering); those lent out are closed when returned, and the next operation opens anew.
+// Disconnect logs out every connection kept and ends the IDLE the watch waits in (the server may
+// have stopped answering: one that does not answer is cut); those lent out are logged out when
+// returned, and the next operation opens anew.
 func (s *Syncer) Disconnect() {
 	s.mu.Lock()
 	s.generation++
@@ -657,7 +659,7 @@ func (s *Syncer) Disconnect() {
 	s.notify.covered = nil
 	s.mu.Unlock()
 	if watching != nil {
-		_ = watching.Close()
+		watching.stop()
 	}
 	if b != nil {
 		b.Close()
@@ -679,7 +681,7 @@ func (s *Syncer) Retire() {
 	s.notify.covered = nil
 	s.mu.Unlock()
 	if watching != nil {
-		_ = watching.Close()
+		watching.stop()
 	}
 	if b != nil {
 		b.Close()
@@ -711,10 +713,11 @@ func (s *Syncer) isCurrent(opened int) bool {
 
 func closedErr() error { return &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind: imap.KindNet}} }
 
-// logOut sends LOGOUT and closes the connection once giveUp's wait ends without an answer.
+// logOut sends LOGOUT and returns once the server has closed the connection, or closes it when
+// giveUp's wait ends first.
 func logOut(c *imap.Client, giveUp func(cut func()) (stop func() bool)) {
 	stop := giveUp(func() { _ = c.Close() })
-	c.Logout(context.Background())
+	c.LogoutAwaitingClose(context.Background())
 	stop()
 }
 

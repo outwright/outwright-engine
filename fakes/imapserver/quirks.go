@@ -142,6 +142,47 @@ func (s *Server) ReleaseLogouts() {
 	s.logoutsHeld = false
 }
 
+// HoldLogoutEnds keeps every session that answered LOGOUT signed in, its connection open, until
+// ReleaseLogoutEnds or a Stop (a server that lets the session go only after its answer, as
+// Dovecot does): Held counts each one kept.
+func (s *Server) HoldLogoutEnds() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logoutEndsHeld = true
+}
+
+// ReleaseLogoutEnds lets the kept sessions go, and later ones at once.
+func (s *Server) ReleaseLogoutEnds() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logoutEndsHeld = false
+}
+
+// holdLogoutEnd keeps the session that answered command signed in while HoldLogoutEnds holds it,
+// when command is a LOGOUT.
+func (s *Server) holdLogoutEnd(command []byte) {
+	if !strings.HasSuffix(strings.ToUpper(strings.TrimSpace(string(command))), " LOGOUT") {
+		return
+	}
+	counted := false
+	for {
+		s.mu.Lock()
+		held := !s.stopped && s.logoutEndsHeld
+		switch {
+		case held && !counted:
+			s.heldNow++
+			counted = true
+		case !held && counted:
+			s.heldNow--
+		}
+		s.mu.Unlock()
+		if !held {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // HoldSearchesIn keeps every SEARCH in the folder at path unanswered until ReleaseSearches or a
 // Stop (a server whose search of a large folder is slow, as Gmail's of All Mail); a SEARCH in
 // another folder is answered.
@@ -160,7 +201,7 @@ func (s *Server) HoldNextSearch() {
 }
 
 // Held is how many commands are being held unanswered now, by any of the holds (HoldAppends,
-// HoldBodies, HoldFetches, HoldLogouts, HoldNextSearch, HoldSearches, HoldSearchesIn,
+// HoldBodies, HoldFetches, HoldLogouts, HoldLogoutEnds, HoldNextSearch, HoldSearches, HoldSearchesIn,
 // HoldSelects): a test waits for it to know a command it holds has reached the server.
 func (s *Server) Held() int {
 	s.mu.Lock()
