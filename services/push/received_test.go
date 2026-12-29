@@ -5,337 +5,320 @@ package push
 
 import (
 	"context"
-	"encoding/json"
-	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/outwright/outwright-engine/fakes/wait"
 	"github.com/outwright/outwright-engine/model"
-	"github.com/outwright/outwright-engine/platform/fake"
 	"github.com/outwright/outwright-engine/services/mail"
 	"github.com/outwright/outwright-engine/store"
 )
 
-// fakeRefresh stands in for the one-shot refresh: it stores the mail that arrived at the server
-// in the account's Inbox, or answers a failure, or stops answering.
-type fakeRefresh struct {
-	mu     sync.Mutex
-	store  *store.Store
-	inbox  map[model.AccountID]model.FolderID
-	arrive []model.MessageRow
-	calls  []model.AccountID
-	answer mail.AccountRefresh
-	err    error
-	// hang, when not nil, holds the refresh until it is closed, whatever its context says.
-	hang chan struct{}
-	// ended counts the refreshes that returned.
-	ended int
-}
-
-func (f *fakeRefresh) RefreshInbox(ctx context.Context, account model.AccountID, _ time.Time) (mail.AccountRefresh, error) {
-	f.mu.Lock()
-	f.calls = append(f.calls, account)
-	arrive, answer, err, hang := f.arrive, f.answer, f.err, f.hang
-	f.arrive = nil
-	f.mu.Unlock()
-	defer func() {
-		f.mu.Lock()
-		f.ended++
-		f.mu.Unlock()
-	}()
-	if len(arrive) > 0 {
-		if _, err := f.store.UpsertMessages(ctx, f.inbox[account], arrive); err != nil {
-			return mail.AccountRefresh{}, err
-		}
-	}
-	if hang != nil {
-		<-hang
-	}
-	return answer, err
-}
-
-func (f *fakeRefresh) deliver(rows ...model.MessageRow) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.arrive = append(f.arrive, rows...)
-}
-
-func (f *fakeRefresh) set(fn func(*fakeRefresh)) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	fn(f)
-}
-
-func (f *fakeRefresh) returned() int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.ended
-}
-
-func (f *fakeRefresh) called() []model.AccountID {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]model.AccountID(nil), f.calls...)
-}
-
-// pushedRig is a rig with push on for its account, whose Inbox the refresh fills, and the payload
-// a push for it carries.
-func pushedRig(t *testing.T) (*rig, *fakeRefresh, *mailServer, []byte) {
-	t.Helper()
-	g, server := jmapRig(t)
-	refresh := &fakeRefresh{store: g.store, inbox: map[model.AccountID]model.FolderID{}}
-	g.refresh = refresh
-	g.service = g.relaunched()
-	g.must(g.store.ReplaceFolders(ctx, g.account.ID,
-		[]model.Folder{{Account: g.account.ID, Path: "INBOX", Name: "Inbox", Kind: model.FolderInbox, UIDValidity: 1}}))
-	folders, err := g.store.Folders(ctx, g.account.ID)
-	g.must(err)
-	refresh.inbox[g.account.ID] = folders[0].ID
-	g.service.SetDeviceToken(ctx, token)
-	g.must(g.service.Enable(ctx, g.account))
-	return g, refresh, server, apnsPayload(g.registration(g.account.ID).Subscription)
-}
-
-// apnsPayload is the relay's APNs payload for a subscription.
-func apnsPayload(subscription string) []byte {
-	b, _ := json.Marshal(map[string]any{"aps": map[string]any{"alert": map[string]string{"loc-key": "push.newMail"},
-		"mutable-content": 1, "sound": "default"}, "s": subscription})
-	return b
-}
-
-// mailAt is an unread Inbox message dated at the rig's now.
-func (g *rig) mailAt(uid uint32, subject string) model.MessageRow {
-	return model.MessageRow{UID: uid, Thread: model.ThreadID(subject), From: model.Address{Name: "Bo", Email: "bo@example.org"},
-		To: []model.Address{{Email: "anna@example.org"}}, Subject: subject, Date: g.clock.Now(), InboxClass: model.InboxFocused}
-}
-
-func subjects(rows []model.MessageRow) []string {
-	var out []string
-	for _, r := range rows {
-		out = append(out, r.Subject)
-	}
-	return out
-}
-
-// A push refreshes its account, and the new mail is claimed once.
-func TestReceivedFetchesAndAnswersNotices(t *testing.T) {
-	g, refresh, _, payload := pushedRig(t)
-	refresh.deliver(g.mailAt(1, "new one"))
-	got := g.service.Received(ctx, payload, 5*time.Second)
-	if !got.Known || got.Account != g.account.ID || got.Why != WhyFound || strings.Join(subjects(got.Mail), ",") != "new one" {
-		t.Fatalf("received %+v", got)
-	}
-	if calls := refresh.called(); len(calls) != 1 || calls[0] != g.account.ID {
-		t.Fatalf("refreshed %v", calls)
-	}
-	again := g.service.Received(ctx, payload, 5*time.Second)
-	if !again.Known || again.Why != WhyNothingNew || len(again.Mail) != 0 {
-		t.Fatalf("a second push %+v", again)
-	}
-}
-
-// A push whose subscription no account has (removed, or from before the upgrade) answers
-// unknown and fetches nothing, as does a payload that is no push of ours.
-func TestReceivedUnknownSubscription(t *testing.T) {
-	g, refresh, _, _ := pushedRig(t)
-	refresh.deliver(g.mailAt(1, "waiting"))
-	for _, payload := range [][]byte{apnsPayload("sub-unknown"), nil, []byte("not json"), []byte(`{"s":""}`), []byte(`{"s":42}`),
-		apnsPayload(strings.Repeat("x", 200)), []byte(`[]`)} {
-		got := g.service.Received(ctx, payload, 5*time.Second)
-		if got.Known || got.Why != WhyUnknownSubscription || got.Account != "" || len(got.Mail) != 0 {
-			t.Fatalf("%q: %+v", payload, got)
-		}
-	}
-	if calls := refresh.called(); len(calls) != 0 {
-		t.Fatalf("refreshed %v", calls)
-	}
-}
-
-// A server that stops answering is given up on at the budget; the mark stays below the mail
-// that was not fetched in time, so the next push announces it.
-func TestReceivedBudgetCutsShort(t *testing.T) {
-	g, refresh, _, payload := pushedRig(t)
-	hang := make(chan struct{})
-	t.Cleanup(func() {
-		select {
-		case <-hang:
-		default:
-			close(hang)
-		}
-	})
-	refresh.set(func(f *fakeRefresh) { f.hang = hang })
-	refresh.deliver(g.mailAt(1, "slow"))
-	// The refresh never answers: the answer comes at the budget all the same.
-	var got Received
-	wait.Returns(t, "the answer at the budget", func() { got = g.service.Received(ctx, payload, 300*time.Millisecond) })
-	if !got.Known || got.Why != WhyOutOfTime || len(got.Mail) != 0 {
-		t.Fatalf("received %+v", got)
-	}
-	close(hang)
-	refresh.set(func(f *fakeRefresh) { f.hang = nil })
-	if got := g.service.Received(ctx, payload, wait.Limit); got.Why != WhyFound || strings.Join(subjects(got.Mail), ",") != "slow" {
-		t.Fatalf("the next push %+v", got)
-	}
-	// A refresh the deadline cut short says so the same way.
-	refresh.set(func(f *fakeRefresh) { f.answer = mail.AccountRefresh{Incomplete: true} })
-	refresh.deliver(g.mailAt(2, "cut"))
-	if got := g.service.Received(ctx, payload, wait.Limit); got.Why != WhyOutOfTime || len(got.Mail) != 0 {
-		t.Fatalf("cut short %+v", got)
-	}
-}
-
-// A refresh the budget left behind is waited for by Close: the engine closes the store after it,
-// and the refresh writes the mail it fetched there.
-func TestCloseWaitsForARefreshLeftBehind(t *testing.T) {
-	g, refresh, _, payload := pushedRig(t)
-	hang := make(chan struct{})
-	refresh.set(func(f *fakeRefresh) { f.hang = hang })
-	if got := g.service.Received(ctx, payload, 100*time.Millisecond); got.Why != WhyOutOfTime {
-		t.Fatalf("received %+v", got)
-	}
-	closed := make(chan struct{})
-	go func() {
-		g.service.Close()
-		close(closed)
-	}()
-	go func() {
-		defer close(hang)
-		wait.Until(t, "Close to begin closing", func() bool {
-			g.service.mu.Lock()
-			defer g.service.mu.Unlock()
-			return g.service.closing
-		})
-	}()
-	wait.Recv(t, "Close's end", closed)
-	if refresh.returned() != 1 {
-		t.Fatal("Close returned while the refresh still ran")
-	}
-}
-
-// A push that comes after Close fetches nothing: the store the refresh would write to is closing.
-func TestAClosedServiceStartsNoRefresh(t *testing.T) {
-	g, refresh, _, payload := pushedRig(t)
-	g.service.Close()
-	if got := g.service.Received(ctx, payload, wait.Limit); got.Why != WhyOutOfTime || len(got.Mail) != 0 {
-		t.Fatalf("received %+v", got)
-	}
-	if calls := refresh.called(); len(calls) != 0 {
-		t.Fatalf("refreshed %v after the close", calls)
-	}
-}
-
-// A refresh that failed says whether signing in or the server failed, and claims nothing.
-func TestReceivedFailureSaysWhy(t *testing.T) {
-	g, refresh, _, payload := pushedRig(t)
-	codes := map[string]Why{"imap.authentication_failed": WhySignInFailed, "graph.unauthorized": WhySignInFailed,
-		"imap.net.timeout": WhySignInFailed, "no_password": WhySignInFailed, "needs_sign_in": WhySignInFailed,
-		"secrets": WhySignInFailed, "imap.no": WhyServerFailed, "store": WhyServerFailed}
-	for code, want := range codes {
-		refresh.set(func(f *fakeRefresh) { f.answer = mail.AccountRefresh{Failed: true, Code: code} })
-		refresh.deliver(g.mailAt(uint32(len(refresh.called())+1), code))
-		if got := g.service.Received(ctx, payload, 5*time.Second); got.Why != want || len(got.Mail) != 0 || !got.Known {
-			t.Fatalf("%s: %+v", code, got)
-		}
-	}
-	refresh.set(func(f *fakeRefresh) { f.answer = mail.AccountRefresh{} })
-	if got := g.service.Received(ctx, payload, wait.Limit); got.Why != WhyFound || len(got.Mail) != len(codes) {
-		t.Fatalf("after the failures %+v", got)
-	}
-}
-
-// A running engine's sync keeps the Inbox itself: a push to it claims what is there.
-func TestReceivedOnARunningEngineClaimsWhatIsThere(t *testing.T) {
-	g, refresh, _, payload := pushedRig(t)
-	refresh.set(func(f *fakeRefresh) { f.err = mail.ErrRunning })
-	refresh.deliver(g.mailAt(1, "synced"))
-	if got := g.service.Received(ctx, payload, wait.Limit); got.Why != WhyFound || len(got.Mail) != 1 {
-		t.Fatalf("received %+v", got)
-	}
-}
-
-// A push renews its subscription's server side when that is due, as the extension did (beside
-// the answer, within the budget).
-func TestReceivedRenewsTheSubscriptionWhenDue(t *testing.T) {
-	g, _, server, payload := pushedRig(t)
-	reg := g.registration(g.account.ID)
-	g.clock.advance(time.Hour)
-	g.service.Received(ctx, payload, 5*time.Second)
-	want := g.clock.Now().Add(Lifetime)
-	wait.Until(t, "expires", func() bool { return server.subscriptions()[reg.Handle].expires.Equal(want) })
-}
-
-// A renewal due as the push comes runs beside the answer and never holds it back: a slow mail
-// server delays no notice.
-func TestReceivedAnswersWithoutWaitingForTheRenewal(t *testing.T) {
+// A push that arrives is answered with the mail to tell of, within what the extension may spend,
+// and a push that never came is noticed from the mail itself.
+func TestPushReceived(t *testing.T) {
 	g, refresh, server, payload := pushedRig(t)
-	hold := make(chan struct{})
-	t.Cleanup(func() { close(hold) })
-	server.mu.Lock()
-	server.renewHold = hold
-	server.mu.Unlock()
-	refresh.deliver(g.mailAt(1, "new one"))
-	// The renewal is held for good, its budget past the wait's: the answer comes all the same.
-	var got Received
-	wait.Returns(t, "the answer while the renewal is held", func() { got = g.service.Received(ctx, payload, 2*wait.Limit) })
-	if got.Why != WhyFound || len(got.Mail) != 1 {
-		t.Fatalf("received %+v", got)
+	inbox := refresh.inbox[g.account.ID]
+	uid := uint32(0)
+	next := func(subject string) model.MessageRow { uid++; return g.mailAt(uid, subject) }
+	// settle takes what is waiting and lets the renewals a push left behind end, so the next step
+	// starts with nothing to tell and no work still reading the clock.
+	settle := func() {
+		refresh.set(func(f *fakeRefresh) { f.answer, f.err, f.hang = mail.AccountRefresh{}, nil, nil })
+		g.service.Received(ctx, payload, wait.Limit)
+		g.service.background.Wait()
 	}
-}
 
-// A push that comes as the engine closes starts no renewal: the store it would write to is closing.
-func TestAClosedServiceStartsNoRenewal(t *testing.T) {
-	g, _, server, payload := pushedRig(t)
-	reg := g.registration(g.account.ID)
-	before := server.subscriptions()[reg.Handle].expires
-	g.clock.advance(time.Hour)
-	g.service.Close()
-	g.service.Received(ctx, payload, 5*time.Second)
-	g.service.Close()
-	if after := server.subscriptions()[reg.Handle].expires; !after.Equal(before) {
-		t.Fatalf("renewed after the close: expires %v, was %v", after, before)
-	}
-}
-
-// receivedPayloadRig sets up what FuzzReceivedPayload reads against, hands its seeds to add and
-// gives back its check; TestReceivedPayloadSeeds runs the seeds as unit cases.
-func receivedPayloadRig(f testing.TB, add func(payload []byte)) func(*testing.T, []byte) {
-	db, err := store.Open(filepath.Join(f.TempDir(), "outwright.db"))
-	if err != nil {
-		f.Fatal(err)
-	}
-	f.Cleanup(func() { _ = db.Close() })
-	e := model.Endpoint{Host: "mail.example.org", Port: 993, Security: "tls"}
-	a := model.NewAccount(model.NewAccountID(), "anna@example.org", e, e)
-	if err := db.SaveAccount(ctx, a); err != nil {
-		f.Fatal(err)
-	}
-	if err := db.SavePushRegistration(ctx, store.PushRegistration{Subscription: "sub-1", PushURL: "https://push.example.org/v1/push/sub-1",
-		Account: a, Method: KindJMAP, Handle: "ps1"}); err != nil {
-		f.Fatal(err)
-	}
-	s := New(Config{Store: db, Secrets: &fake.Secrets{}, Refresh: &fakeRefresh{store: db}})
-	f.Cleanup(s.Close)
-	add(apnsPayload("sub-1"))
-	add(apnsPayload("sub-2"))
-	add([]byte(`{"s":"sub-1","s":"sub-2"}`))
-	add([]byte(`{"s":"\u0000"}`))
-	add([]byte{0xff, 0xfe})
-	return func(t *testing.T, payload []byte) {
-		got := s.Received(ctx, payload, time.Second)
-		if got.Known != (got.Account == a.ID) || (!got.Known && got.Why != WhyUnknownSubscription) {
-			t.Fatalf("%q: %+v", payload, got)
+	if !t.Run("a push is answered with the new mail, once, and a payload that names nothing known is answered with nothing", func(t *testing.T) {
+		refresh.deliver(next("new one"))
+		got := g.service.Received(ctx, payload, wait.Limit)
+		if !got.Known || got.Account != g.account.ID || got.Why != WhyFound || strings.Join(subjects(got.Mail), ",") != "new one" {
+			t.Fatalf("received %+v", got)
 		}
+		if calls := refresh.called(); len(calls) != 1 || calls[0] != g.account.ID {
+			t.Fatalf("refreshed %v", calls)
+		}
+		if again := g.service.Received(ctx, payload, wait.Limit); !again.Known || again.Why != WhyNothingNew || len(again.Mail) != 0 {
+			t.Fatalf("a second push %+v", again)
+		}
+		refresh.deliver(next("waiting"))
+		calls := len(refresh.called())
+		for _, p := range [][]byte{apnsPayload("sub-unknown"), nil, []byte("not json"), []byte(`{"s":""}`), []byte(`{"s":42}`), apnsPayload(strings.Repeat("x", 200)), []byte(`[]`)} {
+			if got := g.service.Received(ctx, p, wait.Limit); got.Known || got.Why != WhyUnknownSubscription || got.Account != "" || len(got.Mail) != 0 {
+				t.Fatalf("%q: %+v", p, got)
+			}
+		}
+		if len(refresh.called()) != calls {
+			t.Fatal("refreshed for a push that is none of ours")
+		}
+		settle()
+	}) {
+		return
 	}
-}
 
-func TestReceivedPayloadSeeds(t *testing.T) {
-	var cases []func()
-	var check func(*testing.T, []byte)
-	check = receivedPayloadRig(t, func(payload []byte) { cases = append(cases, func() { check(t, payload) }) })
-	for _, c := range cases {
-		c()
+	if !t.Run("the answer ends with its context where the refresh hangs, and the next push has the mail", func(t *testing.T) {
+		hang := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-hang:
+			default:
+				close(hang)
+			}
+		})
+		refresh.set(func(f *fakeRefresh) { f.hang = hang })
+		refresh.deliver(next("slow"))
+		bounded, cancel := context.WithCancel(ctx)
+		defer cancel()
+		calls := len(refresh.called())
+		answered := make(chan Received, 1)
+		go func() { answered <- g.service.Received(bounded, payload, wait.Limit) }()
+		wait.Until(t, "the refresh under way", func() bool { return len(refresh.called()) > calls })
+		cancel()
+		if got := wait.Recv(t, "the answer at the bound", answered); !got.Known || got.Why != WhyOutOfTime || len(got.Mail) != 0 {
+			t.Fatalf("received %+v", got)
+		}
+		close(hang)
+		refresh.set(func(f *fakeRefresh) { f.hang = nil })
+		if got := g.service.Received(ctx, payload, wait.Limit); got.Why != WhyFound || strings.Join(subjects(got.Mail), ",") != "slow" {
+			t.Fatalf("the next push %+v", got)
+		}
+		refresh.set(func(f *fakeRefresh) { f.answer = mail.AccountRefresh{Incomplete: true} })
+		refresh.deliver(next("cut"))
+		if got := g.service.Received(ctx, payload, wait.Limit); got.Why != WhyOutOfTime || len(got.Mail) != 0 {
+			t.Fatalf("cut short before the Inbox %+v", got)
+		}
+		settle()
+	}) {
+		return
+	}
+
+	if !t.Run("a failed refresh says why, an engine already syncing claims what is there", func(t *testing.T) {
+		codes := map[string]Why{"imap.authentication_failed": WhySignInFailed, "graph.unauthorized": WhySignInFailed, "imap.net.timeout": WhySignInFailed,
+			"no_password": WhySignInFailed, "needs_sign_in": WhySignInFailed,
+			"no_password_yet": WhySignInFailed, "never_signed_in": WhySignInFailed, "secrets": WhySignInFailed, "imap.no": WhyServerFailed, "store": WhyServerFailed}
+		for code, want := range codes {
+			refresh.set(func(f *fakeRefresh) { f.answer = mail.AccountRefresh{Failed: true, Code: code} })
+			refresh.deliver(next(code))
+			if got := g.service.Received(ctx, payload, wait.Limit); got.Why != want || len(got.Mail) != 0 || !got.Known {
+				t.Fatalf("%s: %+v", code, got)
+			}
+		}
+		refresh.set(func(f *fakeRefresh) { f.answer = mail.AccountRefresh{} })
+		if got := g.service.Received(ctx, payload, wait.Limit); got.Why != WhyFound || len(got.Mail) != len(codes) {
+			t.Fatalf("after the failures %+v", got)
+		}
+		refresh.set(func(f *fakeRefresh) { f.err = mail.ErrRunning })
+		refresh.deliver(next("synced"))
+		if got := g.service.Received(ctx, payload, wait.Limit); got.Why != WhyFound || len(got.Mail) != 1 {
+			t.Fatalf("a running engine: %+v", got)
+		}
+		settle()
+	}) {
+		return
+	}
+
+	if !t.Run("an alerting folder is claimed with the Inbox, and only the folders brought in step when the refresh is cut", func(t *testing.T) {
+		rules := g.rulesFolder()
+		refresh.deliver(next("in the Inbox"))
+		_, err := g.store.UpsertMessages(ctx, rules, []model.MessageRow{g.mailAt(500, "filed by a rule")})
+		g.must(err)
+		got := g.service.Received(ctx, payload, wait.Limit)
+		if got.Why != WhyFound || strings.Join(subjects(got.Mail), ",") != "in the Inbox,filed by a rule" {
+			t.Fatalf("received %+v", got)
+		}
+		for _, cut := range []mail.AccountRefresh{{Incomplete: true}, {Failed: true, Code: "imap.no"}} {
+			refresh.deliver(next("inbox " + cut.Code))
+			_, err := g.store.UpsertMessages(ctx, rules, []model.MessageRow{g.mailAt(uint32(600+len(cut.Code)), "rule "+cut.Code)})
+			g.must(err)
+			cut.Synced = []model.FolderID{inbox}
+			refresh.set(func(f *fakeRefresh) { f.answer = cut })
+			if got := g.service.Received(ctx, payload, wait.Limit); got.Why != WhyFound || strings.Join(subjects(got.Mail), ",") != "inbox "+cut.Code {
+				t.Fatalf("a refresh %+v: %+v", cut, got)
+			}
+			refresh.set(func(f *fakeRefresh) { f.answer = mail.AccountRefresh{} })
+			if got := g.service.Received(ctx, payload, wait.Limit); strings.Join(subjects(got.Mail), ",") != "rule "+cut.Code {
+				t.Fatalf("the next push: %+v", got)
+			}
+		}
+		settle()
+	}) {
+		return
+	}
+
+	if !t.Run("a push renews the subscription when due, without the answer waiting for it", func(t *testing.T) {
+		reg := g.registration(g.account.ID)
+		g.clock.advance(RenewEvery + time.Hour)
+		g.service.Received(ctx, payload, wait.Limit)
+		want := g.clock.Now().Add(Lifetime)
+		wait.Until(t, "expires", func() bool { return server.subscriptions()[reg.Handle].expires.Equal(want) })
+		g.service.background.Wait()
+
+		// A renewal that read the clock before that one claimed, and gets to claim after it, leaves the newer expiry.
+		g.clock.readsLate(time.Second)
+		g.service.RenewIfDue(ctx, SubscriptionOf(payload))
+		if got := server.subscriptions()[reg.Handle].expires; !got.Equal(want) {
+			t.Fatalf("the newer expiry stays: expires %v, want %v", got, want)
+		}
+
+		g.clock.advance(RenewEvery + time.Hour)
+		hold := holdRenewals(server)
+		refresh.deliver(next("while renewing"))
+		var got Received
+		wait.Returns(t, "the answer while the renewal is held", func() { got = g.service.Received(ctx, payload, wait.Limit) })
+		if got.Why != WhyFound || len(got.Mail) != 1 {
+			t.Fatalf("received %+v", got)
+		}
+		close(hold)
+		server.mu.Lock()
+		server.renewHold = nil
+		server.mu.Unlock()
+		g.service.cfg.Behind.Wait()
+	}) {
+		return
+	}
+
+	if !t.Run("mail that no push announced repairs the account, at most hourly, and never what the owner switched off", func(t *testing.T) {
+		missed := func() {
+			g.clock.advance(time.Minute)
+			_, err := g.store.UpsertMessages(ctx, inbox, []model.MessageRow{next("no push came")})
+			g.must(err)
+			g.relay.forgetDevices()
+			g.clock.advance(10 * time.Minute)
+		}
+		missed()
+		g.clock.advance(-9 * time.Minute)
+		before := g.relay.requestCount()
+		if g.service.evidence(ctx, g.account.ID, inbox) || g.relay.requestCount() != before {
+			t.Fatal("fresh mail is evidence")
+		}
+		g.clock.advance(9 * time.Minute)
+		if g.relaunched().evidence(ctx, g.account.ID, inbox) {
+			t.Fatal("checked without a token")
+		}
+		old := g.registration(g.account.ID).Subscription
+		g.service.MailAdded(g.account.ID, inbox, 1)
+		wait.Until(t, "push made again", func() bool {
+			regs := g.registrations()
+			return len(regs) == 1 && regs[0].Subscription != old && g.relay.subscriptions()[regs[0].Subscription]
+		})
+		g.service.cfg.Behind.Wait()
+		expectActive(t, g, server, []model.AccountID{g.account.ID})
+		if rows, err := g.store.ClaimNew(ctx, g.account.ID, store.MarkPushes, g.clock.Now()); err != nil || len(rows) == 0 {
+			t.Fatalf("a check did not leave the mark alone: %v %v", rows, err)
+		}
+
+		g.relay.forgetDevices()
+		g.clock.advance(10 * time.Minute)
+		if g.service.evidence(ctx, g.account.ID, inbox) {
+			t.Fatal("checked again within the hour")
+		}
+		g.clock.advance(EvidenceEvery)
+		if g.service.evidence(ctx, g.account.ID, inbox) {
+			t.Fatal("the same mail was checked again")
+		}
+		_, err := g.store.UpsertMessages(ctx, inbox, []model.MessageRow{next("nor this one")})
+		g.must(err)
+		g.clock.advance(10 * time.Minute)
+		if !g.service.evidence(ctx, g.account.ID, inbox) {
+			t.Fatal("new mail was not checked after the hour")
+		}
+
+		g.must(g.store.ReplaceFolders(ctx, g.account.ID, []model.Folder{
+			{Account: g.account.ID, Path: "INBOX", Name: "Inbox", Kind: model.FolderInbox, UIDValidity: 1},
+			{Account: g.account.ID, Path: "Lists", Name: "Lists", UIDValidity: 1}}))
+		folders, err := g.store.Folders(ctx, g.account.ID)
+		g.must(err)
+		g.clock.advance(EvidenceEvery + 10*time.Minute)
+		for _, f := range folders {
+			if f.Kind != model.FolderInbox && g.service.evidence(ctx, g.account.ID, f.ID) {
+				t.Fatal("checked for another folder")
+			}
+		}
+
+		regs, err := g.service.registrationsOf(ctx, g.account.ID)
+		if err != nil || len(regs) == 0 {
+			t.Fatalf("no registration: %v", err)
+		}
+		stale := regs[0]
+		_ = g.service.Disable(ctx, g.account.ID)
+		g.must(g.store.SetNotifies(ctx, g.account.ID, false))
+		g.service.acquire(ctx)
+		g.service.repairFromEvidence(ctx, stale)
+		g.service.release()
+		expectActive(t, g, server, nil)
+	}) {
+		return
+	}
+
+	if !t.Run("a check of working push takes no lock, and closing ends a check at once", func(t *testing.T) {
+		c, crefresh, _, _ := pushedRig(t)
+		cinbox := crefresh.inbox[c.account.ID]
+		c.clock.advance(time.Minute)
+		_, err := c.store.UpsertMessages(ctx, cinbox, []model.MessageRow{c.mailAt(900, "no push came")})
+		c.must(err)
+		c.clock.advance(10 * time.Minute)
+		c.service.acquire(ctx)
+		wait.Returns(t, "a check of working push", func() { c.service.evidence(ctx, c.account.ID, cinbox) })
+		c.service.release()
+
+		d, drefresh, dserver, _ := pushedRig(t)
+		dinbox := drefresh.inbox[d.account.ID]
+		d.clock.advance(time.Minute)
+		_, err = d.store.UpsertMessages(ctx, dinbox, []model.MessageRow{d.mailAt(901, "no push came")})
+		d.must(err)
+		d.clock.advance(10 * time.Minute)
+		holdRenewals(dserver)
+		before := dserver.renewals()
+		d.service.MailAdded(d.account.ID, dinbox, 1)
+		wait.Until(t, "the check renewing", func() bool { return dserver.renewals() > before })
+		wait.Returns(t, "close", d.service.Close)
+	}) {
+		return
+	}
+
+	if !t.Run("a closed service starts no refresh and no renewal, and waits for a refresh left behind", func(t *testing.T) {
+		c, crefresh, _, cpayload := pushedRig(t)
+		hang := make(chan struct{})
+		crefresh.set(func(f *fakeRefresh) { f.hang = hang })
+		leftBehind, cancel := context.WithCancel(ctx)
+		answered := make(chan Received, 1)
+		go func() { answered <- c.service.Received(leftBehind, cpayload, wait.Limit) }()
+		wait.Until(t, "the refresh under way", func() bool { return len(crefresh.called()) > 0 })
+		cancel()
+		if got := wait.Recv(t, "the answer", answered); got.Why != WhyOutOfTime {
+			t.Fatalf("received %+v", got)
+		}
+		closed := make(chan struct{})
+		go func() { c.service.Close(); close(closed) }()
+		go func() {
+			defer close(hang)
+			wait.Until(t, "Close to begin closing", func() bool {
+				c.service.mu.Lock()
+				defer c.service.mu.Unlock()
+				return c.service.closing
+			})
+		}()
+		wait.Recv(t, "Close's end", closed)
+		if crefresh.returned() != 1 {
+			t.Fatal("Close returned while the refresh still ran")
+		}
+		calls := len(crefresh.called())
+		if got := c.service.Received(ctx, cpayload, wait.Limit); got.Why != WhyOutOfTime || len(got.Mail) != 0 || len(crefresh.called()) != calls {
+			t.Fatalf("after the close %+v", got)
+		}
+
+		e, _, eserver, epayload := pushedRig(t)
+		reg := e.registration(e.account.ID)
+		before := eserver.subscriptions()[reg.Handle].expires
+		e.clock.advance(time.Hour)
+		e.service.Close()
+		e.service.Received(ctx, epayload, wait.Limit)
+		e.service.Close()
+		if after := eserver.subscriptions()[reg.Handle].expires; !after.Equal(before) {
+			t.Fatalf("renewed after the close: expires %v, was %v", after, before)
+		}
+	}) {
+		return
 	}
 }

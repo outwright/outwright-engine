@@ -6,6 +6,8 @@ package mime
 import (
 	"strings"
 	"unicode/utf8"
+
+	"github.com/outwright/outwright-engine/adapters/textcodec"
 )
 
 // Header is one header field, unfolded.
@@ -65,7 +67,7 @@ func lineText(b []byte) string {
 	if utf8.Valid(b) {
 		return string(b)
 	}
-	return latin1(b)
+	return textcodec.Latin1(b)
 }
 
 // parseHeaderBlock reads fields from start up to the first blank line (or end), unfolding them.

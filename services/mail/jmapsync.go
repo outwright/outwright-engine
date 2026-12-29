@@ -6,15 +6,21 @@ package mail
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/jmap"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/accounts"
+	"github.com/outwright/outwright-engine/services/failure"
 	"github.com/outwright/outwright-engine/store"
 )
 
@@ -42,14 +48,35 @@ const (
 	// maxJMAPFolderDepth is how deep a mailbox's parents are followed for its path.
 	maxJMAPFolderDepth = 64
 	// jmapPing is how often the event source is asked to ping: a stream quieter than that (and
-	// the adapter's slack) is taken as broken.
-	jmapPing = 5 * time.Minute
+	// the adapter's slack) is taken as broken. An account whose streams are cut for being quiet
+	// asks for less (SettingEventSourcePing), never under jmapPingLeast, the shortest Stalwart
+	// sends.
+	jmapPing      = 5 * time.Minute
+	jmapPingLeast = 30 * time.Second
+	// jmapCutAgree is how near two cuts' quiet must be to tell a limit on quiet connections (which
+	// cuts at the same quiet each time) from a network that broke by chance.
+	jmapCutAgree = 5 * time.Second
 )
 
 // maxJMAPWindow is the most messages a folder's window is asked for (page after page), and the
-// most messages held from another protocol matched in one round; a var only so a test can make
-// a folder large with a few messages.
-var maxJMAPWindow = 5000
+// most messages held from another protocol matched in one round.
+const maxJMAPWindow = 5000
+
+// window is maxJMAPWindow, or the syncer's own (Config.jmapWindow).
+func (s *JMAPSyncer) window() int {
+	if s.windowSize > 0 {
+		return s.windowSize
+	}
+	return maxJMAPWindow
+}
+
+// indexPageRows is how many held Emails a pass compares with the server at a time.
+func (s *JMAPSyncer) indexPageRows() int {
+	if s.indexPageSize > 0 {
+		return s.indexPageSize
+	}
+	return defaultIndexPage
+}
 
 // jmapKinds are the kinds of the mailboxes' roles (RFC 8621 §2, IANA's IMAP mailbox name
 // attributes); any other mailbox is a plain one.
@@ -68,9 +95,31 @@ type JMAPSyncer struct {
 	now         func() time.Time
 	idleTimeout time.Duration
 	journal     Journal
+	log         *slog.Logger
 	changes     func(Change)
-	folders     func(added, changed, removed []model.FolderID)
-	protections *Protections
+	held        func(time.Time)
+	// smtpWaits are the SMTP servers' pauses (Config.smtpWaits).
+	smtpWaits *retry.Waits
+	// windowSize, indexPageSize, watchRetry and watchRetryMax are Config's jmapWindow, indexPage,
+	// jmapWatchRetry and jmapWatchRetryMax.
+	windowSize, indexPageSize int
+	// beforeRows is Config's beforeRows.
+	beforeRows                func(model.Account)
+	watchRetry, watchRetryMax time.Duration
+	// sendHold is the account's sending held for the owner (Config.sendHold).
+	sendHold *sendHold
+	// watchWait is the wait before the event source is opened again; nil is a real timer (a
+	// test's hand-fired one).
+	watchWait func(time.Duration) <-chan time.Time
+	// tokenRefused: a call's token was refused and dropped (accounts.JMAPRefused), a renewed one
+	// worth a try (exclusive tries the body once more).
+	tokenRefused atomic.Bool
+	folders      func(added, changed, removed []model.FolderID)
+	protections  *Protections
+	// blocks is told the new mail of each sync (Config.Blocks).
+	blocks *Blocks
+	// reserved are the folder names at the top of the mailbox never listed.
+	reserved []string
 
 	mu      sync.Mutex
 	account model.Account
@@ -95,8 +144,10 @@ type JMAPSyncer struct {
 func NewJMAPSyncer(c Config) *JMAPSyncer {
 	s := &JMAPSyncer{
 		store: c.Store, accounts: c.Accounts, lock: c.Lock, now: c.Now, idleTimeout: c.IdleTimeout,
-		journal: c.Journal, changes: c.Changes, folders: c.FoldersChanged, protections: c.Protections,
-		account: c.Account, changed: make(chan struct{}, 1),
+		journal: c.Journal, changes: c.Changes, held: c.Held, folders: c.FoldersChanged, protections: c.Protections,
+		account: c.Account, changed: make(chan struct{}, 1), blocks: c.Blocks, reserved: c.Reserved, smtpWaits: c.smtpWaits,
+		sendHold: ownSendHold(c.sendHold), log: c.log,
+		beforeRows: c.beforeRows, windowSize: c.jmapWindow, indexPageSize: c.indexPage, watchRetry: c.jmapWatchRetry, watchRetryMax: c.jmapWatchRetryMax,
 	}
 	if s.lock == nil {
 		s.lock = &accounts.Lock{}
@@ -141,7 +192,13 @@ func (s *JMAPSyncer) isCurrent() bool { return !s.isRetired() }
 // session out of date (its API url gone) runs once more, on the session read again: only the
 // session says whether JMAP is still offered.
 func (s *JMAPSyncer) exclusive(ctx context.Context, body func(context.Context) error) error {
-	ctx = model.TurnOf(ctx)
+	ctx = model.WithMailbox(model.TurnOf(ctx), s.Account())
+	if retry.IsPaced(ctx) {
+		var err error
+		if ctx, err = s.pace(ctx); err != nil {
+			return err
+		}
+	}
 	started := time.Now()
 	if err := takeTurn(ctx, s.lock); err != nil {
 		return &SyncError{Kind: KindCancelled, Err: err}
@@ -151,11 +208,29 @@ func (s *JMAPSyncer) exclusive(ctx context.Context, body func(context.Context) e
 	if s.isRetired() {
 		return jmapClosed()
 	}
+	s.tokenRefused.Store(false)
 	err := body(ctx)
-	if errors.Is(err, jmap.ErrSessionStale) && ctx.Err() == nil {
+	switch {
+	case ctx.Err() != nil:
+	case errors.Is(err, jmap.ErrSessionStale):
+		err = body(ctx)
+	case errors.Is(err, jmap.ErrAuth) && s.tokenRefused.Swap(false):
+		// A token refused is renewed once (its session let go, the token dropped), and the body
+		// runs again on it; refused again, the sign-in is needed.
 		err = body(ctx)
 	}
 	return err
+}
+
+// pace is Syncer.pace over JMAP: the place is waited for before the account's turn, and the turn's
+// requests are unpaced. A session that cannot be had is met by the turn's own call.
+func (s *JMAPSyncer) pace(ctx context.Context) (context.Context, error) {
+	if c, err := s.accounts.JMAP(ctx, s.Account()); err == nil {
+		if err := c.Pace(ctx); err != nil {
+			return ctx, &SyncError{Kind: KindCancelled, Err: err}
+		}
+	}
+	return retry.Unpaced(ctx), nil
 }
 
 // client is the account's JMAP session; one that offers no mail is refused.
@@ -170,11 +245,12 @@ func (s *JMAPSyncer) client(ctx context.Context) (*jmap.Client, error) {
 	return c, nil
 }
 
-// err is a JMAP call's error as a SyncError; a sign-in refused lets go of the session, so the next
-// call signs in again with the account's credential then (a token renewed meanwhile).
+// err is a JMAP call's error as a SyncError; a sign-in refused lets go of the session and of the
+// token it signed in with, so the next call signs in again with the account's credential then (a
+// token renewed).
 func (s *JMAPSyncer) err(err error) error {
-	if errors.Is(err, jmap.ErrAuth) {
-		s.accounts.ForgetJMAP(s.Account().ID)
+	if errors.Is(err, jmap.ErrAuth) && s.accounts.JMAPRefused(s.Account()) {
+		s.tokenRefused.Store(true)
 	}
 	return jmapErr(err)
 }
@@ -208,8 +284,9 @@ type jmapListed struct {
 }
 
 // jmapFolders is the mailboxes to show: each with its path (its parents' names joined), those
-// without a path (a parent missing, a loop) left out, each path once.
-func jmapFolders(boxes []jmap.Mailbox) []jmapListed {
+// without a path (a parent missing, a loop) left out, a reserved one at the top and those under it
+// left out, each path once.
+func jmapFolders(boxes []jmap.Mailbox, reserved []string) []jmapListed {
 	byID := map[string]jmap.Mailbox{}
 	for _, b := range boxes {
 		byID[b.ID] = b
@@ -225,6 +302,9 @@ func jmapFolders(boxes []jmap.Mailbox) []jmapListed {
 			return "", false
 		}
 		paths[id] = "" // a loop comes back here and finds no path
+		if b.ParentID == "" && isReserved(reserved, b.Name) {
+			return "", false
+		}
 		path := graphSegment(b.Name)
 		if b.ParentID != "" {
 			parent, ok := pathOf(b.ParentID, depth+1)
@@ -273,7 +353,7 @@ func (s *JMAPSyncer) SyncFolders(ctx context.Context) error {
 		if err != nil {
 			return s.err(err)
 		}
-		return s.refreshFolders(ctx, jmapFolders(boxes))
+		return s.refreshFolders(ctx, jmapFolders(boxes, s.reserved))
 	})
 }
 
@@ -450,8 +530,8 @@ func (s *JMAPSyncer) MessagesUnder(ctx context.Context, path, delimiter string) 
 
 // SyncFolder sends the queued changes first (the server's state then holds them), then brings the
 // folder in step: by Email/changes since the state it was last in step at, or, with none (or one
-// the server can no longer tell from), by asking for its window again. A change refused is
-// returned once the folder is synced.
+// the server can no longer tell from), by asking for its window again. What the queue's run
+// reports (RunActions) is returned once the folder is synced.
 func (s *JMAPSyncer) SyncFolder(ctx context.Context, folder model.FolderID) error {
 	var refusal error
 	if err := s.exclusive(ctx, func(ctx context.Context) error {
@@ -503,7 +583,7 @@ func (s *JMAPSyncer) matchRest(ctx context.Context, folder model.FolderID) error
 
 // unmatched is the ids of the folder's newest round of mail held from IMAP not matched yet.
 func (s *JMAPSyncer) unmatched(ctx context.Context, folder model.FolderID) ([]model.MessageID, error) {
-	round, err := s.store.MoveCandidates(ctx, folder, maxJMAPWindow)
+	round, err := s.store.MoveCandidates(ctx, folder, s.window())
 	if err != nil {
 		return nil, storeErr(err)
 	}
@@ -628,7 +708,7 @@ func (s *JMAPSyncer) storeHeldSpan(ctx context.Context, c *jmap.Client, folder m
 	}
 	if since.IsZero() {
 		// Nothing older brought in: the window is what the folder holds.
-		since = s.now().Add(-syncWindow(ctx, s.store))
+		since = s.now().Add(-syncWindow(ctx, s.store, folder.Account))
 	}
 	kept := emails[:0]
 	for _, e := range emails {
@@ -715,8 +795,8 @@ func imapFlags(keywords []string) []string {
 // held body stays: a row is matched by its Email id. Messages held from IMAP (the account moved)
 // are matched a round at a time (matchRound).
 func (s *JMAPSyncer) byWindow(ctx context.Context, c *jmap.Client, folder model.Folder, box string) error {
-	after := s.now().Add(-syncWindow(ctx, s.store))
-	ids, state, cut, err := c.QueryWindow(ctx, jmap.Query{InMailboxes: []string{box}, After: after}, maxJMAPWindow)
+	after := s.now().Add(-syncWindow(ctx, s.store, folder.Account))
+	ids, state, cut, err := c.QueryWindow(ctx, jmap.Query{InMailboxes: []string{box}, After: after}, s.window())
 	if err != nil {
 		return s.err(err)
 	}
@@ -745,7 +825,7 @@ func (s *JMAPSyncer) byWindow(ctx context.Context, c *jmap.Client, folder model.
 	if err != nil {
 		return err
 	}
-	round, err := s.store.MoveCandidates(ctx, folder.ID, maxJMAPWindow+1)
+	round, err := s.store.MoveCandidates(ctx, folder.ID, s.window()+1)
 	if err != nil {
 		return storeErr(err)
 	}
@@ -806,7 +886,7 @@ func (s *JMAPSyncer) notHeld(ctx context.Context, folder model.FolderID, ids []s
 func (s *JMAPSyncer) heldPages(ctx context.Context, folder model.FolderID, each func(map[string]model.MessageID) error) error {
 	after := ""
 	for {
-		page, err := s.store.JMAPHeldPage(ctx, folder, after, indexPage)
+		page, err := s.store.JMAPHeldPage(ctx, folder, after, s.indexPageRows())
 		if err != nil {
 			return storeErr(err)
 		}
@@ -819,7 +899,7 @@ func (s *JMAPSyncer) heldPages(ctx context.Context, folder model.FolderID, each 
 		if err := each(page); err != nil {
 			return err
 		}
-		if len(page) < indexPage {
+		if len(page) < s.indexPageRows() {
 			return nil
 		}
 		after = slices.Max(slices.Collect(maps.Keys(page)))
@@ -838,11 +918,11 @@ func (s *JMAPSyncer) matchRound(ctx context.Context, c *jmap.Client, folder mode
 	// round holds one more than a round when more are left: an Email received before the next
 	// round's newest (and moveDateSlack) may be one of the next round's, and is left for it.
 	var leaveBefore time.Time
-	if len(round) > maxJMAPWindow {
-		if next := round[maxJMAPWindow].Date; !next.IsZero() {
+	if len(round) > s.window() {
+		if next := round[s.window()].Date; !next.IsZero() {
 			leaveBefore = next.Add(moveDateSlack)
 		}
-		round = round[:maxJMAPWindow]
+		round = round[:s.window()]
 	}
 	return s.matchSpan(ctx, c, folder, box, round, fresh, leaveBefore)
 }
@@ -878,7 +958,7 @@ func (s *JMAPSyncer) matchSpan(ctx context.Context, c *jmap.Client, folder model
 		q.After, q.Before = oldest.Add(-moveDateSlack), newest.Add(moveDateSlack)
 	}
 	// The span's Emails: as many as the round may match, four times over before it is cut.
-	spanned, _, cut, err := c.QueryWindow(ctx, q, 4*maxJMAPWindow)
+	spanned, _, cut, err := c.QueryWindow(ctx, q, 4*s.window())
 	if err != nil {
 		return nil, s.err(err)
 	}
@@ -1148,6 +1228,9 @@ func (s *JMAPSyncer) storeEmails(ctx context.Context, c *jmap.Client, folder mod
 	if err != nil {
 		return nil, storeErr(err)
 	}
+	if hook := s.beforeRows; hook != nil {
+		hook(s.Account())
+	}
 	rows := make([]store.JMAPRow, 0, len(fresh))
 	var attachments [][]store.Attachment
 	for i, e := range fresh {
@@ -1191,7 +1274,18 @@ func (s *JMAPSyncer) storeEmails(ctx context.Context, c *jmap.Client, folder mod
 			return nil, storeErr(err)
 		}
 	}
-	s.tell(Change{Folder: folder.ID, Added: stored, Synced: synced})
+	told := stored
+	if synced {
+		// A blocked sender's mail is moved before the rows are told: nothing announces it.
+		plain := make([]model.MessageRow, 0, len(rows))
+		received := make([]time.Time, 0, len(rows))
+		for i, r := range rows {
+			plain = append(plain, r.Row)
+			received = append(received, fresh[i].ReceivedAt)
+		}
+		told = s.blocks.sortStored(ctx, folder, stored, plain, received)
+	}
+	s.tell(Change{Folder: folder.ID, Added: told, Synced: synced})
 	return stored, nil
 }
 
@@ -1297,7 +1391,7 @@ func (s *JMAPSyncer) Older(ctx context.Context, id model.FolderID, atLeast int) 
 			return nil
 		}
 		if end.IsZero() {
-			end = s.now().Add(-syncWindow(ctx, s.store))
+			end = s.now().Add(-syncWindow(ctx, s.store, folder.Account))
 		}
 		c, err := s.client(ctx)
 		if err != nil {
@@ -1412,7 +1506,8 @@ type fetched struct {
 }
 
 // FetchAhead downloads the bodies of ids by their blobs, several side by side within one less than
-// the session's maxConcurrentRequests (at least one), and keeps each as it came (never
+// the session's maxConcurrentRequests (at least one), spaced once the server has asked to wait
+// (retry.Paced), and keeps each as it came (never
 // decrypted), telling ask.Each of every message as it is kept. A message over ask.Limit is not fetched (errBodyTooLarge). It
 // returns how many bodies it kept, early when ask.Yield closes.
 func (s *JMAPSyncer) FetchAhead(ctx context.Context, _ model.FolderID, ids []model.MessageID, ask aheadAsk) (int, error) {
@@ -1433,7 +1528,7 @@ func (s *JMAPSyncer) FetchAhead(ctx context.Context, _ model.FolderID, ids []mod
 	// One request of the session's is left to the owner, the queue and the sync: fetching ahead
 	// never has them wait behind its downloads.
 	width := max(1, c.Session().Limits.MaxConcurrentRequests-1)
-	downloads, cancel := context.WithCancel(ctx)
+	downloads, cancel := context.WithCancel(retry.Paced(ctx))
 	defer cancel()
 	results := make(chan fetched, len(ids))
 	inFlight, count, stopped := 0, 0, false
@@ -1777,11 +1872,29 @@ func (s *JMAPSyncer) ForgetFound(ctx context.Context, ids []model.MessageID) ([]
 // MARK: keeping up
 
 // jmapWatchRetry is the first wait before the event source is opened again after it broke,
-// doubled each time up to jmapWatchRetryMax; vars only so a test can shorten them.
-var (
+// doubled each time up to jmapWatchRetryMax.
+const (
 	jmapWatchRetry    = time.Second
 	jmapWatchRetryMax = 5 * time.Minute
 )
+
+// watchRetries are the first and the longest wait before the event source is opened again.
+func (s *JMAPSyncer) watchRetries() (first, longest time.Duration) {
+	first, longest = jmapWatchRetry, jmapWatchRetryMax
+	if s.watchRetry > 0 {
+		first = s.watchRetry
+	}
+	if s.watchRetryMax > 0 {
+		longest = s.watchRetryMax
+	}
+	return first, longest
+}
+
+// jmapWatchStayed is how long a stream must stay up before the wait after it ends starts again
+// from jmapWatchRetry: one answered and closed at once keeps the waits growing. Well under a
+// minute, the time a proxy commonly gives a long answer, so a stream it cuts each minute is
+// opened again at once.
+const jmapWatchStayed = 30 * time.Second
 
 // Idle waits for the event source to tell that the account's mail changed, for up to the idle
 // timeout; true when it did. The event source is read on its own for as long as the syncer lives
@@ -1840,42 +1953,157 @@ func (s *JMAPSyncer) signal() {
 }
 
 // readEvents reads the event source until ctx ends, opening it again after it broke, waiting
-// jmapWatchRetry at first and twice as long each time up to jmapWatchRetryMax. A refused sign-in
+// jmapWatchRetry at first and twice as long each time up to jmapWatchRetryMax, each wait up to
+// half as long again at random so many clients do not come back at once; a stream that stayed up
+// jmapWatchStayed starts the waits over. A refused sign-in
 // ends it: asking again with the same credential is refused again, and the next sync that signs
-// in opens it anew.
+// in opens it anew. A failure to open it is noted; a stream that opened and ended is only logged.
 func (s *JMAPSyncer) readEvents(ctx context.Context) {
-	delay := jmapWatchRetry
-	for ctx.Err() == nil {
+	retry, longest := s.watchRetries()
+	delay := retry
+	// noted is the code of the failure last noted, "" once a stream opened: a failure is noted once
+	// while it fails the same.
+	noted := ""
+	ping := s.eventSourcePing(ctx)
+	// cut is the quiet of the last stream that looked cut for being quiet, 0 for none.
+	var cut time.Duration
+	for try := 1; ctx.Err() == nil; try++ {
+		started := s.now()
+		// opened is when the stream opened, heard when it last sent a line; ended when it ended.
+		var opened, heard, ended time.Time
 		c, err := s.client(ctx)
 		if err == nil {
-			opened := false
-			err = c.Watch(ctx, []string{"Email", "Mailbox"}, jmapPing, func() {
-				opened = true
+			err = c.Watch(ctx, []string{"Email", "Mailbox"}, ping, func() {
+				opened = s.now()
+				heard = opened
 				s.signal()
-			}, func(changed map[string]string) {
+			}, func() { heard = s.now() }, func(changed map[string]string) {
 				if changed["Email"] != "" || changed["Mailbox"] != "" {
 					s.signal()
 				}
 			})
-			if opened {
-				delay = jmapWatchRetry
+			ended = s.now()
+			if !opened.IsZero() {
+				noted, try = "", 1
+			}
+			if !opened.IsZero() && ended.Sub(opened) >= jmapWatchStayed {
+				delay = retry
 			}
 			if errors.Is(err, jmap.ErrAuth) {
-				s.accounts.ForgetJMAP(s.Account().ID)
+				s.accounts.JMAPRefused(s.Account())
+			}
+		}
+		if err != nil && ctx.Err() == nil {
+			if opened.IsZero() {
+				noted = s.noteWatchFailure(err, noted, try, s.now().Sub(started))
+			} else {
+				s.noteWatchEnd(err, ended.Sub(opened))
+				// Wall time (Round(0)): a device asleep while the stream was quiet counts it.
+				ping, cut = s.lowerPing(ctx, err, ping, cut, ended.Round(0).Sub(heard.Round(0)))
 			}
 		}
 		if errors.Is(err, jmap.ErrAuth) || errors.Is(err, ErrNeedsSignIn) {
 			return
 		}
-		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
-			t.Stop()
 			return
-		case <-t.C:
+		case <-s.waitToWatch(ctx, delay+rand.N(delay/2+1)):
 		}
-		delay = min(delay*2, jmapWatchRetryMax)
+		delay = min(delay*2, longest)
 	}
+}
+
+// noteWatchFailure logs and journals the event source's failure err, met at its try-th opening
+// after took, unless it is the failure last noted (noted, its code); it answers the code now
+// noted. Its code says what failed, never the server's words.
+func (s *JMAPSyncer) noteWatchFailure(err error, noted string, try int, took time.Duration) string {
+	se := asSync(jmapErr(err))
+	code := se.Code()
+	if se.Kind == KindCancelled || code == noted {
+		return noted
+	}
+	id := s.Account().ID
+	if s.log != nil {
+		s.log.Info("event source failed", "account", string(id), "protocol", "jmap", "command", "GET", "code", code,
+			"ms", took.Milliseconds(), "attempt", try)
+	}
+	if s.journal != nil {
+		s.journal.NoteSync(id, AreaMail, code, failure.Of(se))
+	}
+	return code
+}
+
+// eventSourcePing is the ping the account's event source is asked for: the one kept for it
+// (SettingEventSourcePing), else jmapPing; never under jmapPingLeast nor over jmapPing.
+func (s *JMAPSyncer) eventSourcePing(ctx context.Context) time.Duration {
+	held, ok, err := s.store.AccountSetting(ctx, s.Account().ID, store.SettingEventSourcePing)
+	if err != nil || !ok {
+		return jmapPing
+	}
+	seconds, err := strconv.Atoi(held)
+	if err != nil {
+		return jmapPing
+	}
+	least, most := int(jmapPingLeast/time.Second), int(jmapPing/time.Second)
+	return time.Duration(min(max(seconds, least), most)) * time.Second
+}
+
+// lowerPing is the ping to ask for after a stream that opened ended with err, quiet for quiet, and
+// the quiet of the last stream that looked cut for being quiet (cut, 0 for none). A stream broken
+// quiet for at least jmapPingLeast yet before its ping was due looks cut for being quiet; when the
+// one before it did too, quiet as long within jmapCutAgree, a limit on quiet connections (a
+// proxy's) cuts them, so the ping is lowered to half that quiet, never under jmapPingLeast, and
+// kept for the account. A network breaking by chance seldom does so twice at the same quiet.
+func (s *JMAPSyncer) lowerPing(ctx context.Context, err error, ping, cut, quiet time.Duration) (time.Duration, time.Duration) {
+	if !errors.Is(err, jmap.ErrTransport) || quiet < jmapPingLeast || quiet >= ping {
+		return ping, 0
+	}
+	if cut == 0 || (quiet-cut).Abs() > jmapCutAgree {
+		return ping, quiet
+	}
+	lower := max((quiet / 2).Truncate(time.Second), jmapPingLeast)
+	if lower >= ping {
+		return ping, 0
+	}
+	id := s.Account().ID
+	if s.log != nil {
+		s.log.Info("event source ping lowered", "account", string(id), "quiet_ms", quiet.Milliseconds(), "ping_s", int(lower/time.Second))
+	}
+	// Kept in the account's turn, so a reset (which renews the syncer in it) is never undone by an
+	// old one; apart from the reader, which opens the stream again meanwhile. The watch stopping
+	// while it waits for the turn does not drop it: what was learned is kept all the same.
+	go func() {
+		err := s.exclusive(context.WithoutCancel(ctx), func(ctx context.Context) error {
+			return s.store.SetAccountSetting(ctx, id, store.SettingEventSourcePing, strconv.Itoa(int(lower/time.Second)))
+		})
+		if err != nil && s.log != nil {
+			s.log.Info("event source ping not kept", "account", string(id), "err", err)
+		}
+	}()
+	return lower, 0
+}
+
+// noteWatchEnd logs the end of an event source that opened and stayed up for lasted: it is opened
+// again, no failure of the account's mail, so nothing is journaled.
+func (s *JMAPSyncer) noteWatchEnd(err error, lasted time.Duration) {
+	se := asSync(jmapErr(err))
+	if se.Kind == KindCancelled || s.log == nil {
+		return
+	}
+	s.log.Info("event source ended", "account", string(s.Account().ID), "protocol", "jmap", "code", se.Code(),
+		"ms", lasted.Milliseconds())
+}
+
+// waitToWatch is the wait of d before the event source is opened again: watchWait, else a timer
+// stopped when ctx ends.
+func (s *JMAPSyncer) waitToWatch(ctx context.Context, d time.Duration) <-chan time.Time {
+	if s.watchWait != nil {
+		return s.watchWait(d)
+	}
+	t := time.NewTimer(d)
+	context.AfterFunc(ctx, func() { t.Stop() })
+	return t.C
 }
 
 // Disconnect stops reading the event source and waits (up to jmapStopWait) for the reader to end;

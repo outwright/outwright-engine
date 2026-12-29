@@ -74,7 +74,7 @@ func (s *Store) sealedHolders(ctx context.Context, m *sealedMatch, n int) ([]int
 	if m == nil {
 		return nil, nil
 	}
-	return idColumn(ctx, s.db, `SELECT DISTINCT message FROM sealed_word WHERE word IN (`+placeholders(len(m.every))+`) LIMIT ?`,
+	return idColumn(ctx, s.readDB(ctx), `SELECT DISTINCT message FROM sealed_word WHERE word IN (`+placeholders(len(m.every))+`) LIMIT ?`,
 		append(slices.Clone(m.every), n)...)
 }
 
@@ -84,7 +84,7 @@ func (s *Store) sealedCheck(ctx context.Context, m *sealedMatch, ids []int64) ([
 	if m == nil || len(ids) == 0 {
 		return nil, nil
 	}
-	held, err := idColumn(ctx, s.db, `SELECT DISTINCT message FROM sealed_word WHERE message IN (`+placeholders(len(ids))+`)`, int64s(ids)...)
+	held, err := idColumn(ctx, s.readDB(ctx), `SELECT DISTINCT message FROM sealed_word WHERE message IN (`+placeholders(len(ids))+`)`, int64s(ids)...)
 	if err != nil || len(held) == 0 {
 		return nil, err
 	}
@@ -94,7 +94,7 @@ func (s *Store) sealedCheck(ctx context.Context, m *sealedMatch, ids []int64) ([
 	}
 	for _, w := range m.words {
 		in := map[int64]bool{}
-		indexed, err := idColumn(ctx, s.db, `SELECT rowid FROM message_fts WHERE message_fts MATCH ? AND rowid IN (`+
+		indexed, err := idColumn(ctx, s.readDB(ctx), `SELECT rowid FROM message_fts WHERE message_fts MATCH ? AND rowid IN (`+
 			placeholders(len(held))+`)`, append([]any{w.fts}, int64s(held)...)...)
 		if err != nil {
 			return nil, err
@@ -105,7 +105,7 @@ func (s *Store) sealedCheck(ctx context.Context, m *sealedMatch, ids []int64) ([
 		if len(w.parts) > 0 {
 			parts := map[int64]int{}
 			for _, hashes := range w.parts {
-				got, err := idColumn(ctx, s.db, `SELECT DISTINCT message FROM sealed_word WHERE word IN (`+placeholders(len(hashes))+
+				got, err := idColumn(ctx, s.readDB(ctx), `SELECT DISTINCT message FROM sealed_word WHERE word IN (`+placeholders(len(hashes))+
 					`) AND message IN (`+placeholders(len(held))+`)`, append(slices.Clone(hashes), int64s(held)...)...)
 				if err != nil {
 					return nil, err

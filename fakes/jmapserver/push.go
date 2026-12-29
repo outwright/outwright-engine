@@ -51,6 +51,15 @@ type push struct {
 	withhold  bool
 	streams   map[*stream]bool
 	streamsUp int
+	// closeAtOnce ends each event source stream right after its 200 (CloseEventSourcesAtOnce).
+	closeAtOnce bool
+	// cutOpen cuts each event source's connection right after its 200 and a ping, inside an event
+	// (CutEventSources).
+	cutOpen bool
+	// asPage answers each event source with an ordinary page (ServeEventSourcesAsPage).
+	asPage bool
+	// pingsAsked is the ping each event source asked for, in seconds (EventSourcePings).
+	pingsAsked []int
 }
 
 func (p *push) init() {
@@ -82,6 +91,37 @@ func (s *Server) DropPushSubscription(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.subs, id)
+}
+
+// CloseEventSourcesAtOnce makes each event source stream end right after its 200, as a server or
+// proxy that answers and closes at once.
+func (s *Server) CloseEventSourcesAtOnce(close bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeAtOnce = close
+}
+
+// CutEventSources makes each event source's connection be cut right after its 200 and a ping, in
+// the middle of an event, as a proxy that times a long answer out does.
+func (s *Server) CutEventSources(cut bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cutOpen = cut
+}
+
+// ServeEventSourcesAsPage makes each event source be answered 200 with an ordinary page, as a
+// captive portal or a wrong address does.
+func (s *Server) ServeEventSourcesAsPage(page bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.asPage = page
+}
+
+// EventSourcePings is the ping each event source opened asked for, in seconds, in order.
+func (s *Server) EventSourcePings() []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.pingsAsked)
 }
 
 // OpenEventSources is how many event source streams are open now.
@@ -329,9 +369,20 @@ func (s *Server) eventSource(w http.ResponseWriter, r *http.Request) {
 		ping = 0
 	}
 	ping = min(ping, maxPing)
+	s.mu.Lock()
+	s.pingsAsked = append(s.pingsAsked, ping)
+	s.mu.Unlock()
 	flusher, ok := w.(http.Flusher)
 	if r.Method != "GET" || !ok {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	page := s.asPage
+	s.mu.Unlock()
+	if page {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(w, "<html><body>Sign in to the network</body></html>")
 		return
 	}
 	st := &stream{types: types, notify: make(chan struct{}, 1)}
@@ -351,7 +402,16 @@ func (s *Server) eventSource(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 	s.mu.Lock()
 	s.streamsUp++
+	atOnce, cut := s.closeAtOnce, s.cutOpen
 	s.mu.Unlock()
+	if atOnce {
+		return
+	}
+	if cut {
+		_, _ = fmt.Fprint(w, "event: ping\ndata: {}\n\nevent: state\ndata: {")
+		flusher.Flush()
+		panic(http.ErrAbortHandler)
+	}
 	var tick <-chan time.Time
 	if ping > 0 {
 		ticker := time.NewTicker(time.Duration(ping) * time.Second)

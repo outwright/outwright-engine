@@ -4,6 +4,7 @@
 package transport
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,9 @@ type conn struct {
 	clientName string
 	// listening is whether the client opted in to broadcasts at the handshake.
 	listening atomic.Bool
+	// life is the connection's own context: it ends with the connection's serving, and carries
+	// what an event no command answers (a broadcast, a command's progress) is sent under.
+	life context.Context
 	// broadcastSession is the session a broadcast is addressed on, which the receiver ignores.
 	broadcastSession acp.SessionId
 	// withoutJob and withoutLogs are the broadcasts the client said at the handshake it does not
@@ -163,11 +167,11 @@ func (g *gatedReader) Read(p []byte) (int, error) {
 }
 
 func (s *Server) serveConn(ctx context.Context, nc net.Conn, owner bool) {
-	c := &conn{s: s, id: newID(), nc: nc, owner: owner, ready: make(chan struct{}), broadcastSession: acp.SessionId(newID())}
+	c := &conn{s: s, id: newID(), nc: nc, owner: owner, ready: make(chan struct{}), broadcastSession: acp.SessionId(newID()), life: ctx}
 	if p := s.cfg.Platform.Peers; p != nil {
 		c.ours = p.IsOurApp(nc)
 	}
-	out := newOutbox(nc, s.writeTimeout)
+	out := newOutbox(nc, s.writeTimeout, s.maxQueued, s.log)
 	defer out.close()
 	c.acp = acp.NewAgentSideConnection(c, out, &gatedReader{r: nc, ready: c.ready})
 	c.acp.SetLogger(sdkLogger(s.log))
@@ -245,7 +249,7 @@ func (c *conn) send(ctx context.Context, session acp.SessionId, e protocol.Event
 	}
 	// The event goes as the text of a JSON-RPC message, escaped once more: one that could outgrow a
 	// line fails its command, and anything else that would is not sent, so the connection goes on.
-	if escapedLen(b)+lineEnvelope > protocol.MaxLine {
+	if escapedLen(b)+lineEnvelope > cmp.Or(c.s.maxLine, protocol.MaxLine) {
 		c.s.log.Warn("event too large for a line", "job", e.JobID, "type", e.Type)
 		if e.Type != protocol.TypeResult {
 			return

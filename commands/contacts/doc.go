@@ -30,7 +30,14 @@ type Changes interface {
 type Deps struct {
 	DAV  *davsync.Service
 	Mail Changes
+	// Limits are the page sizes of the commands; zero is today's.
+	Limits Limits
 }
+
+// Limits are the sizes of a page: contacts.search shows SearchDefault contacts and at most
+// SearchMax (20 and 100), contacts.list ListDefault and at most ListMax (200 and 500, the books it
+// takes too).
+type Limits struct{ SearchDefault, SearchMax, ListDefault, ListMax int }
 
 func (d Deps) changed(account model.AccountID) {
 	if d.Mail != nil && account != "" {
@@ -236,4 +243,18 @@ func count(n int, what string) string {
 		return "1 " + what + "."
 	}
 	return strconv.Itoa(n) + " " + what + "s."
+}
+
+// limits are the page sizes with today's for each one left zero.
+func (d Deps) limits() Limits {
+	l := d.Limits
+	for _, v := range []struct {
+		to *int
+		is int
+	}{{&l.SearchDefault, defaultLimit}, {&l.SearchMax, maxLimit}, {&l.ListDefault, defaultListed}, {&l.ListMax, maxListedPage}} {
+		if *v.to <= 0 {
+			*v.to = v.is
+		}
+	}
+	return l
 }

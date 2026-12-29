@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/outwright/outwright-engine/adapters/textcodec"
 )
 
 // The tests of Tests/OutwrightMIMETests/WriterTests.swift and ExtraHeaderTests.swift.
@@ -583,5 +585,25 @@ func TestAMessageIDOutsidePrintableASCIIIsLeftOut(t *testing.T) {
 	}
 	if CanWriteMessageID("café@example.org") {
 		t.Fatal("a non-ASCII own id can be written")
+	}
+}
+
+func TestQuotedPrintableNeverStartsALineWithFrom(t *testing.T) {
+	for column := 60; column <= 90; column++ {
+		for _, pad := range []string{"a", "=", " ", "é"} {
+			text := strings.Repeat(pad, column) + "From me, and From you\nFrom here"
+			encoded := encodeQuotedPrintable(text)
+			for line := range strings.SplitSeq(string(encoded), "\r\n") {
+				if strings.HasPrefix(line, "From ") {
+					t.Fatalf("a line starts with From after %d of %q: %q", column, pad, encoded)
+				}
+				if len(line) > 76 {
+					t.Fatalf("a line of %d characters: %q", len(line), line)
+				}
+			}
+			if got := string(textcodec.QuotedPrintable(encoded, false)); got != strings.ReplaceAll(text, "\n", "\r\n") {
+				t.Fatalf("read back %q from %q", got, encoded)
+			}
+		}
 	}
 }

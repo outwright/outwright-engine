@@ -18,7 +18,7 @@ func (s *Store) OneCopyEach(ctx context.Context, ids []model.MessageID) ([]model
 	seen := map[model.MessageID]bool{}
 	for _, id := range ids {
 		var kept int64
-		err := s.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT k.id FROM message k JOIN folder fk ON fk.id = k.folder
+		err := s.readDB(ctx).QueryRowContext(ctx, `SELECT COALESCE((SELECT k.id FROM message k JOIN folder fk ON fk.id = k.folder
 			WHERE m.email_id != '' AND k.email_id != '' AND k.account = m.account AND k.email_id = m.email_id
 			ORDER BY (fk.kind = 'archive'), k.id LIMIT 1), m.id) FROM message m WHERE m.id = ?`, int64(id)).Scan(&kept)
 		if err != nil {
@@ -42,7 +42,7 @@ const maxWithoutEmailID = 2000
 // (kept before the server's ids were read, or written here: a draft, a sent mail), at most
 // maxWithoutEmailID.
 func (s *Store) UIDsWithoutEmailID(ctx context.Context, folder model.FolderID) ([]uint32, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT uid FROM message WHERE folder = ? AND uid > 0 AND email_id = ''
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT uid FROM message WHERE folder = ? AND uid > 0 AND email_id = ''
 		ORDER BY uid LIMIT ?`, int64(folder), maxWithoutEmailID)
 	if err != nil {
 		return nil, wrap("uids without email id", err)
@@ -76,7 +76,7 @@ func (s *Store) UnpairedCopies(ctx context.Context, ids []model.MessageID) ([]Un
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT o.folder, o.uid FROM message m
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT DISTINCT o.folder, o.uid FROM message m
 		JOIN message o ON o.account = m.account AND o.message_id_header = m.message_id_header
 		WHERE m.id IN (SELECT value FROM json_each(?)) AND m.email_id != '' AND m.message_id_header != ''
 		AND o.id != m.id AND o.uid > 0 AND o.email_id = ''

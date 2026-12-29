@@ -33,7 +33,15 @@ func endPiece(ctx context.Context, p *activity.Piece, err error, count int, byte
 // for it, else the Go type of the error at the bottom (no text of it, which may hold a server's
 // words); "" for any other failure, and for none.
 func cause(ctx context.Context, err error) string {
-	if err == nil || ctx.Err() != nil {
+	if ctx.Err() != nil {
+		return ""
+	}
+	return causeOf(err)
+}
+
+// causeOf is cause of a failure that is no ctx's to end.
+func causeOf(err error) string {
+	if err == nil {
 		return ""
 	}
 	se := asSync(err)

@@ -16,7 +16,10 @@ import (
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/protocol"
 	accountservice "github.com/outwright/outwright-engine/services/accounts"
+	"github.com/outwright/outwright-engine/services/activity"
 	mailservice "github.com/outwright/outwright-engine/services/mail"
+	setupservice "github.com/outwright/outwright-engine/services/setup"
+	"github.com/outwright/outwright-engine/services/syncerr"
 )
 
 // The default ports of a server given without one, and the security of one given without.
@@ -37,6 +40,9 @@ type Deps struct {
 	// Forget is the daemon's secret store when it can remove every secret (accounts.forget), nil
 	// where it cannot.
 	Forget SecretsRemover
+	// OwnerSign makes, on the owner of a command's sink, what a source told of an account about
+	// to be removed signs with; nil gives none.
+	OwnerSign func(commands.Owner) setupservice.SignFunc
 }
 
 // DAVSettings is what the account commands ask of the calendars and contacts beside the mail:
@@ -56,11 +62,17 @@ type DAVSettings interface {
 // Push is what the account commands tell the push to the phone of an account changed:
 // push.Service in a daemon.
 type Push interface {
-	// AccountChanged takes the account as it is now (its name) into its push registration.
+	// AccountChanged takes the account as it is now (its name) into its push registration, behind
+	// the answer.
 	AccountChanged(ctx context.Context, a model.Account)
 	// MailboxChanged is the account now signed in to another mailbox (another user name or IMAP
-	// host): its push is made again there.
-	MailboxChanged(ctx context.Context, a model.Account) error
+	// host): its push is made again there, behind the answer, and how that ended is told by the push
+	// broadcast.
+	MailboxChanged(ctx context.Context, a model.Account)
+	// Enable makes push for the account; Disable takes it away (the account turned on and off on
+	// this device).
+	Enable(ctx context.Context, a model.Account) error
+	Disable(ctx context.Context, id model.AccountID) error
 }
 
 // AddAnswer is accounts.add's answer: the account kept.
@@ -70,6 +82,11 @@ type AddAnswer struct {
 
 // RemoveAnswer is accounts.remove's answer: the account removed.
 type RemoveAnswer struct {
+	ID string `json:"id"`
+}
+
+// ResetAnswer is accounts.reset's answer: the account reset.
+type ResetAnswer struct {
 	ID string `json:"id"`
 }
 
@@ -122,7 +139,7 @@ const group = "Accounts"
 // confirmTime bounds looking up the account a question names.
 const confirmTime = 5 * time.Second
 
-// Change is accounts.add and accounts.remove (accounts), and accounts.check (read).
+// Change is accounts.add, accounts.remove and accounts.reset (accounts), and accounts.check (read).
 func Change(d Deps) []commands.Spec {
 	return []commands.Spec{
 		{
@@ -172,6 +189,17 @@ func Change(d Deps) []commands.Spec {
 		},
 		{
 			Command: protocol.Command{
+				Name: "accounts.reset", CLIPath: "accounts reset", Title: "Reset an account", Group: group,
+				Summary: "Reset an account: its mail, calendars and contacts kept here are deleted and downloaded again from the server. The account, its password and its settings stay.",
+				Class:   protocol.ClassAccounts, Destructive: true,
+				Params:  []protocol.Param{accountParam},
+				Trusted: []string{"id"},
+			},
+			Run:     d.reset,
+			Confirm: d.confirmReset,
+		},
+		{
+			Command: protocol.Command{
 				Name: "accounts.check", CLIPath: "accounts check", Title: "Check an account", Group: group,
 				Summary: "Check that an account's servers still take its password.",
 				Class:   protocol.ClassRead, Read: true,
@@ -209,6 +237,9 @@ func endpoint(text string, port uint16) (*model.Endpoint, error) {
 	}
 	if e.Host == "" {
 		return nil, commands.Fail(protocol.CodeResolveFailed, "a server needs its name, such as imap.example.org")
+	}
+	if !model.IsServerHost(e.Host) {
+		return nil, commands.Fail(protocol.CodeResolveFailed, "a server is a host name or an address, such as imap.example.org")
 	}
 	return &e, nil
 }
@@ -257,11 +288,13 @@ func (d Deps) add(ctx context.Context, req commands.Request, sink commands.Sink)
 		// The owner said yes: the address's provider is looked up now, its domain's mail exchangers
 		// too, and one that signs in in the browser signs the address in there.
 		if provider := d.Accounts.ProviderFor(ctx, r.Email); d.oauthProvider(provider) {
-			return d.signInTo(ctx, sink, provider, r.Email)
+			return d.signInTo(ctx, sink, func(ctx context.Context) (model.Account, error) {
+				return d.Accounts.SignIn(ctx, provider, r.Email)
+			})
 		}
 		return commands.Result{}, commands.Fail(protocol.CodeResolveFailed, "this address signs in with a password, and none was given")
 	}
-	a, err := d.Accounts.Add(ctx, r)
+	added, err := d.Accounts.AddAccount(ctx, r)
 	var consent *accountservice.NeedsConsentError
 	if errors.As(err, &consent) {
 		// The servers found are elsewhere: the owner says whether the password goes there.
@@ -269,17 +302,24 @@ func (d Deps) add(ctx context.Context, req commands.Request, sink commands.Sink)
 			return commands.Result{}, err
 		}
 		r.ConsentOutsideDomain = true
-		a, err = d.Accounts.Add(ctx, r)
+		added, err = d.Accounts.AddAccount(ctx, r)
 	}
 	if err != nil {
 		return commands.Result{}, addErr(err)
 	}
+	a := added.Account
 	if err := d.Mail.AccountsChanged(ctx); err != nil {
 		return commands.Result{}, err
 	}
+	sync := refusedSync(added.Refused)
+	answer := "Added " + a.Email + "."
+	if sync.Area != "" {
+		answer += fmt.Sprintf(" Its %s server refused when asked with the password (%s): %s will not sync until that is put right.",
+			sync.Area, sync.Code, sync.Area)
+	}
 	return commands.Result{
-		Payload: AddAnswer{Account: accountOf(a, Sync{})},
-		Answer:  "Added " + a.Email + ".",
+		Payload: AddAnswer{Account: accountOf(a, sync)},
+		Answer:  answer,
 	}, nil
 }
 
@@ -364,6 +404,9 @@ func (d Deps) remove(ctx context.Context, req commands.Request, sink commands.Si
 	if err != nil {
 		return commands.Result{}, err
 	}
+	if o, ok := sink.(commands.Owner); ok && d.OwnerSign != nil {
+		ctx = setupservice.WithSignFunc(ctx, d.OwnerSign(o))
+	}
 	// Marked leaving and its secrets gone first, so its sync stops before any of it is deleted; a
 	// removal cut off after that is finished by the next, or by the store's upkeep.
 	if err := d.Accounts.Leave(ctx, id); err != nil {
@@ -395,6 +438,33 @@ func (d Deps) removable(ctx context.Context, id string) (model.AccountID, string
 	return "", "", commands.Fail(protocol.CodeNotFound, "you have no such account")
 }
 
+func (d Deps) confirmReset(req commands.Request) protocol.Ask {
+	ctx, cancel := context.WithTimeout(context.Background(), confirmTime)
+	defer cancel()
+	name := req.Params["id"]
+	if a, err := d.account(ctx, name); err == nil {
+		name = a.Email
+	}
+	report, _ := json.Marshal(map[string]string{"account": name})
+	return protocol.Ask{Text: fmt.Sprintf("Reset the account %s, and download its mail again?", strconv.Quote(name)), Report: report}
+}
+
+// reset drops what is held of the account's mail, calendars and contacts and syncs it again, in
+// the account's turn, telling how far the deletion of its mail has got as a removal does.
+func (d Deps) reset(ctx context.Context, req commands.Request, sink commands.Sink) (commands.Result, error) {
+	a, err := d.account(ctx, req.Params["id"])
+	if err != nil {
+		return commands.Result{}, err
+	}
+	err = d.Accounts.Reset(ctx, a.ID, func(ctx context.Context) error {
+		return d.Mail.ResetAccount(ctx, a.ID, removeReporter(sink))
+	})
+	if err != nil {
+		return commands.Result{}, err
+	}
+	return commands.Result{Payload: ResetAnswer{ID: string(a.ID)}, Answer: "Reset " + a.Email + ": its mail is downloaded again."}, nil
+}
+
 func (d Deps) check(ctx context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {
 	a, err := d.account(ctx, req.Params["id"])
 	if err != nil {
@@ -417,4 +487,24 @@ func (d Deps) check(ctx context.Context, req commands.Request, _ commands.Sink) 
 		}
 	}
 	return commands.Result{Payload: answer, Answer: text}, nil
+}
+
+// refusedSync is the sync state an account just added starts with: the DAV side its server refused
+// when asked with the password, as sync would report it, contacts before calendars (as the clients
+// show one); none when every side answered or one only did not answer in time.
+func refusedSync(refused []accountservice.DAVRefusal) Sync {
+	for _, service := range []accountservice.DAVService{accountservice.CardDAV, accountservice.CalDAV} {
+		for _, r := range refused {
+			// A server that did not answer in time is not reported, as sync reports none either.
+			if r.Service != service || syncerr.DAVCode(r.Err) == "cancelled" {
+				continue
+			}
+			area := activity.AreaCalendar
+			if service == accountservice.CardDAV {
+				area = activity.AreaContacts
+			}
+			return Sync{Area: string(area), Code: syncerr.DAVCode(r.Err)}
+		}
+	}
+	return Sync{}
 }

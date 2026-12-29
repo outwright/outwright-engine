@@ -148,6 +148,8 @@ type intake struct {
 	// calendarsBehind: the message says the server's calendars are ahead of what is held (a
 	// guest's answer the server took, an invitation waiting for Exchange's copy).
 	calendarsBehind bool
+	// forwardedBy is, for a REQUEST one of the meeting's guests passed on, that guest's address.
+	forwardedBy string
 }
 
 // process runs once per message (IsInvitationRecorded); true when the calendar was written (an
@@ -170,6 +172,38 @@ func (in *intake) process(ctx context.Context, parsed mime.Message, folder model
 	}
 	in.method = model.InvitationMethod(read.Method)
 	trusted := folder.Kind != model.FolderJunk && ical.SenderMayApply(read, in.row.From.Email)
+	if !trusted && folder.Kind != model.FolderJunk && ical.IsForward(read, in.row.From.Email) {
+		read, trusted = in.forwarded(read)
+	}
+	switch read.Method {
+	case ical.MethodCounter, ical.MethodDeclineCounter:
+		// About a meeting the calendars hold: before they are listed (the first sync) the message
+		// waits for them, and is taken again after a calendar sync.
+		if waiting, err := in.calendarsUnlisted(ctx); err != nil || (waiting && trusted) {
+			if err != nil {
+				return false, err
+			}
+			return false, in.record(ctx, read, 0, false, recordFacts{awaitingCalendar: true})
+		}
+	}
+	switch read.Method {
+	case ical.MethodCounter:
+		// Recorded with who proposes, as a REPLY names who answered.
+		if err := in.recordReply(ctx, read, trusted); err != nil || !trusted {
+			return false, err
+		}
+		return false, in.takeCounter(ctx, read)
+	case ical.MethodDeclineCounter:
+		// Recorded with the organiser as who declined, when it came from them.
+		var who *model.InvitationReply
+		if trusted {
+			who = &model.InvitationReply{Email: strings.ToLower(in.row.From.Email), Response: model.ResponseDeclined}
+		}
+		if err := in.record(ctx, read, 0, false, recordFacts{reply: who}); err != nil || !trusted {
+			return false, err
+		}
+		return false, in.takeDeclineCounter(ctx, read)
+	}
 	if read.Method == ical.MethodReply {
 		if err := in.recordReply(ctx, read, trusted); err != nil || !trusted {
 			return false, err
@@ -198,6 +232,10 @@ func (in *intake) process(ctx context.Context, parsed mime.Message, folder model
 	if err != nil {
 		return false, storeErr(err)
 	}
+	if ok && in.forwardedBy != "" {
+		// Only the organiser changes a meeting the calendar holds: a forward of it is the guest's copy.
+		return false, in.record(ctx, read, 0, false, recordFacts{})
+	}
 	if !ok {
 		if read.Method == ical.MethodCancel {
 			return false, in.record(ctx, read, 0, false, recordFacts{})
@@ -205,6 +243,51 @@ func (in *intake) process(ctx context.Context, parsed mime.Message, folder model
 		return in.insert(ctx, read)
 	}
 	return in.change(ctx, held, read)
+}
+
+// forwarded is a guest's forward of an invitation (RFC 5546 › 3.2.2.6) as the account takes it:
+// the account's address (the one the meeting lists, else the one the message came to) on every
+// VEVENT as a guest, so each occurrence's answer goes to the organiser as any guest's does. The
+// organiser's copy need not list that address, so a server that schedules is not trusted with the
+// answer: the copy is the client's to answer from (RFC 6638 › 7.1), and the engine mails it. False
+// for a meeting the account organises, and for the account's own mail (its forward, read back).
+func (in *intake) forwarded(m ical.ITIPMessage) (ical.ITIPMessage, bool) {
+	own := in.account.OwnEmails()
+	lead, ok := leadOfUID(m.Calendar, m.UID)
+	from := strings.ToLower(address(in.row.From.Email))
+	if !ok || model.IsOrganizer(lead, own) || slices.Contains(own, from) {
+		return m, false
+	}
+	in.forwardedBy = from
+	guest := in.invitedAddress()
+	if me, listed := model.OwnAttendee(lead, own); listed {
+		guest = me.Email
+	}
+	invited := ical.Inviting(m, guest)
+	invited.Calendar = ical.SettingScheduleAgentClient(invited.Calendar)
+	return invited, true
+}
+
+// invitedAddress is the account's address the message came to, else the account's own.
+func (in *intake) invitedAddress() string {
+	for _, a := range slices.Concat(in.row.To, in.row.Cc) {
+		if slices.ContainsFunc(in.account.OwnEmails(), func(own string) bool { return strings.EqualFold(own, a.Email) }) {
+			return a.Email
+		}
+	}
+	return in.account.Email
+}
+
+// calendarsUnlisted is whether the account keeps calendars whose list is not in the store yet.
+func (in *intake) calendarsUnlisted(ctx context.Context) (bool, error) {
+	if in.account.CalDAVOff {
+		return false, nil
+	}
+	listed, err := in.s.store.Calendars(ctx, in.account.ID)
+	if err != nil {
+		return false, storeErr(err)
+	}
+	return len(listed) == 0, nil
 }
 
 // refusal is why an invitation was not taken, for the log: nothing from the message itself.
@@ -270,7 +353,7 @@ func (in *intake) record(ctx context.Context, m ical.ITIPMessage, event model.Ev
 	}
 	return storeErr(in.s.store.RecordInvitation(ctx, store.InvitationRecord{Message: in.row.ID, Method: in.method, UID: m.UID,
 		RecurrenceID: recurrence, Sequence: m.Sequence, Event: event, Applied: applied, Reply: f.reply,
-		AwaitingCalendar: f.awaitingCalendar, IsUpdate: f.isUpdate, TimeMoved: f.timeMoved, Title: lead.Title}))
+		AwaitingCalendar: f.awaitingCalendar, IsUpdate: f.isUpdate, TimeMoved: f.timeMoved, Title: lead.Title, ForwardedBy: in.forwardedBy}))
 }
 
 // recordReply records a REPLY; it names who answered only when it came from that attendee.
@@ -353,8 +436,10 @@ func (in *intake) takeGuestAnswer(ctx context.Context, m ical.ITIPMessage) (bool
 				continue
 			}
 			if own.Response != model.ResponseNeedsAction && own.Response != model.ResponseDelegated {
+				// Someone the meeting was forwarded to answers it: the store adds them to the
+				// meeting (RFC 5546 › 3.2.3), only for this one guest, the REPLY's one ATTENDEE.
 				if _, err := st.TakeGuestAnswer(ctx, event, store.GuestAnswer{Guest: guest, Response: own.Response,
-					Scope: ans.scope, Sequence: ans.details.Sequence, Stamp: stamp}); err != nil {
+					Scope: ans.scope, Sequence: ans.details.Sequence, Stamp: stamp, Add: true}); err != nil {
 					return false, storeErr(err)
 				}
 			}
@@ -465,7 +550,7 @@ func (in *intake) change(ctx context.Context, id model.EventID, read ical.ITIPMe
 			moved := movesTime(message, held)
 			timeMoved = &moved
 		}
-		result := ical.Applying(message, &held, in.account.OwnEmails())
+		result := withoutGoneOverrides(ical.Applying(message, &held, in.account.OwnEmails()), message, in.zone)
 		series, ok := seriesOfUID(result, message.UID)
 		if !ok {
 			return false, in.record(ctx, message, id, false, recordFacts{})
@@ -481,6 +566,66 @@ func (in *intake) change(ctx context.Context, id model.EventID, read ical.ITIPMe
 	// An update the engine applied; one the server applied first is told by the store from the
 	// earlier messages of this account (Invitation).
 	return apply, in.record(ctx, message, id, true, recordFacts{isUpdate: timeMoved != nil, timeMoved: timeMoved})
+}
+
+// withoutGoneOverrides is the copy after a REQUEST of the series without the overrides of
+// occurrences the series no longer has. A RECURRENCE-ID names an instance of the recurrence set
+// (RFC 5545 § 3.8.4.4), and the organiser's REQUEST of the series is that set as it now is (RFC
+// 5546 § 3.2.2): an override of an instance outside it stands for nothing. An override the
+// message carries stays, as does one whose time does not read, and one the series' layout could
+// not reach within its budget. The series is laid out once, over the span of the overrides.
+func withoutGoneOverrides(c ical.Component, m ical.ITIPMessage, zone *time.Location) ical.Component {
+	if m.Method != ical.MethodRequest || m.RecurrenceID != nil {
+		return c
+	}
+	series, ok := seriesOfUID(c, m.UID)
+	if !ok || series.Base == nil {
+		return c
+	}
+	series.Overrides = nil
+	theirs := Zones(m.Calendar)
+	var carried []time.Time
+	for _, e := range m.Calendar.Components {
+		if line, ok := e.First("RECURRENCE-ID"); e.Name == "VEVENT" && ok {
+			if at, ok := instantOf(line, theirs, zone); ok {
+				carried = append(carried, at)
+			}
+		}
+	}
+	ours := Zones(c)
+	// The instant each override of the UID names, by its place in c; those not carried are asked
+	// about together.
+	held := map[int]time.Time{}
+	var asked []time.Time
+	for i, e := range c.Components {
+		uid, _ := e.First("UID")
+		line, ok := e.First("RECURRENCE-ID")
+		if e.Name != "VEVENT" || !ok || strings.TrimSpace(uid.Value) != m.UID {
+			continue
+		}
+		if at, ok := instantOf(line, ours, zone); ok && !slices.ContainsFunc(carried, at.Equal) {
+			held[i] = at
+			asked = append(asked, at)
+		}
+	}
+	if len(asked) == 0 {
+		return c
+	}
+	is, known := model.InstancesAt(series, asked, zone)
+	gone := map[int64]bool{}
+	for i, at := range asked {
+		if known[i] && !is[i] {
+			gone[at.Unix()] = true
+		}
+	}
+	result := c
+	result.Components = nil
+	for i, e := range c.Components {
+		if at, ok := held[i]; !ok || !gone[at.Unix()] {
+			result.Components = append(result.Components, e)
+		}
+	}
+	return result
 }
 
 // onlyUID is whether the copy has VEVENTs, every one of uid.

@@ -21,3 +21,10 @@ func FuzzPushIncluded(f *testing.F) {
 	pushIncludedSeeds(f, func(value string) { f.Add(value) })
 	f.Fuzz(checkPushIncluded)
 }
+
+// Any value of a switch's wait is refused or taken as yes or no, never a panic: no keeps the
+// owner's wish and answers at once, yes switches as before.
+func FuzzPushWait(f *testing.F) {
+	pushWaitSeeds(f, func(command, value string) { f.Add(command, value) })
+	f.Fuzz(checkPushWait)
+}

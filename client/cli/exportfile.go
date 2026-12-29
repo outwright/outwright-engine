@@ -90,15 +90,13 @@ func (f *outFile) check(command string) error {
 
 // exportPayload is setup.export's answer as the CLI reads it.
 type exportPayload struct {
-	Download   string            `json:"download"`
-	Size       int               `json:"size"`
-	Passphrase string            `json:"passphrase"`
-	Items      []json.RawMessage `json:"items"`
+	Download string            `json:"download"`
+	Size     int               `json:"size"`
+	Items    []json.RawMessage `json:"items"`
 }
 
 // writeExport reads the setup file the daemon made, keeps it readable by the owner alone, and
-// tells the owner where it is and the passphrase made for it, once; the file's bytes never reach
-// the terminal.
+// tells the owner where it is; the file's bytes never reach the terminal.
 func (f outFile) writeExport(ctx context.Context, conn Conn, e protocol.Event, out io.Writer, asJSON bool) error {
 	var p exportPayload
 	if err := json.Unmarshal(e.Payload, &p); err != nil {
@@ -116,16 +114,12 @@ func (f outFile) writeExport(ctx context.Context, conn Conn, e protocol.Event, o
 	}
 	out = f.said(out)
 	if asJSON {
-		b, _ := json.Marshal(map[string]string{"out": f.path, "passphrase": p.Passphrase})
+		b, _ := json.Marshal(map[string]string{"out": f.path})
 		fmt.Fprintln(out, string(b))
 		return nil
 	}
-	// The daemon's answer is not shown: what it says is here, from the payload, and the passphrase
-	// once.
+	// The daemon's answer is not shown: what it says is here, from the payload.
 	fmt.Fprintf(out, "Made a setup file of %d items, written to %s\n", len(p.Items), f.path)
-	if p.Passphrase != "" {
-		fmt.Fprintln(out, "Its passphrase, shown only now:", p.Passphrase)
-	}
 	return nil
 }
 

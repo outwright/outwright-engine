@@ -6,6 +6,7 @@ package model
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // Behind is the work parts of the engine run behind a command's answer or a sync's note (a check
@@ -79,8 +80,15 @@ func (b *Behind) done() {
 	}
 }
 
-// Wait waits for the work under way.
-func (b *Behind) Wait() { _ = b.waitUntil(context.Background()) }
+// waitLimit is the longest Wait waits.
+const waitLimit = time.Minute
+
+// Wait waits for the work under way, at most waitLimit.
+func (b *Behind) Wait() {
+	ctx, cancel := context.WithTimeout(context.Background(), waitLimit)
+	defer cancel()
+	_ = b.waitUntil(ctx)
+}
 
 // waitUntil waits for the work under way until ctx ends.
 func (b *Behind) waitUntil(ctx context.Context) error {

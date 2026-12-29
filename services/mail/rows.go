@@ -127,13 +127,15 @@ func htmlStart(p *imap.PreviewPart) *imap.PreviewPart {
 
 // rowBuilder turns summaries into rows: threaded (across the batch too), classified, previewed.
 type rowBuilder struct {
-	store          *store.Store
-	account        model.Account
-	folder         model.Folder
-	correspondents map[string]bool
-	overrides      map[string]model.InboxClass
-	threads        map[string]model.ThreadID
-	ownThreads     map[model.ThreadID]bool
+	store   *store.Store
+	account model.Account
+	folder  model.Folder
+	// sender tells whether the account knows an address (store.SenderCheck); known keeps its answers.
+	sender     func(ctx context.Context, address string) (bool, error)
+	known      map[string]bool
+	overrides  map[string]model.InboxClass
+	threads    map[string]model.ThreadID
+	ownThreads map[model.ThreadID]bool
 }
 
 func (s *Syncer) newRowBuilder(ctx context.Context, folder model.Folder) (*rowBuilder, error) {
@@ -142,7 +144,7 @@ func (s *Syncer) newRowBuilder(ctx context.Context, folder model.Folder) (*rowBu
 
 // buildRows is a row builder for the account's folder.
 func buildRows(ctx context.Context, st *store.Store, a model.Account, folder model.Folder) (*rowBuilder, error) {
-	correspondents, err := st.KnownSenders(ctx, a.ID)
+	sender, err := st.SenderCheck(ctx, a.ID)
 	if err != nil {
 		return nil, storeErr(err)
 	}
@@ -151,9 +153,24 @@ func buildRows(ctx context.Context, st *store.Store, a model.Account, folder mod
 		return nil, storeErr(err)
 	}
 	return &rowBuilder{
-		store: st, account: a, folder: folder, correspondents: correspondents, overrides: overrides,
+		store: st, account: a, folder: folder, sender: sender, known: map[string]bool{}, overrides: overrides,
 		threads: map[string]model.ThreadID{}, ownThreads: map[model.ThreadID]bool{},
 	}, nil
+}
+
+// knownSender is whether the account has written to address or holds it as a contact; one the
+// store cannot tell is not known, and asked again.
+func (b *rowBuilder) knownSender(ctx context.Context, address string) bool {
+	key := strings.ToLower(address)
+	if known, seen := b.known[key]; seen {
+		return known
+	}
+	known, err := b.sender(ctx, address)
+	if err != nil {
+		return false
+	}
+	b.known[key] = known
+	return known
 }
 
 func (b *rowBuilder) row(ctx context.Context, sum summary) model.MessageRow {
@@ -180,7 +197,8 @@ func (b *rowBuilder) row(ctx context.Context, sum summary) model.MessageRow {
 		b.threads[parsed.MessageID] = thread
 	}
 	isReply := len(parsed.InReplyTo) > 0 || len(parsed.References) > 0
-	class := model.ClassifyFocused(from, parsed.Bulk, isReply && b.ownerTookPart(ctx, thread), b.correspondents, b.overrides)
+	class := model.ClassifyFocused(from, parsed.Bulk, isReply && b.ownerTookPart(ctx, thread),
+		map[string]bool{strings.ToLower(from.Email): b.knownSender(ctx, from.Email)}, b.overrides)
 	preview := ""
 	switch {
 	case protected:

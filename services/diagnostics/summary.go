@@ -60,33 +60,49 @@ func entryLine(e Entry, numbers map[model.AccountID]int) string {
 	switch {
 	case e.Code == "":
 		return line + " ok"
-	case e.Retryable:
-		return line + " " + e.Code + " retryable"
+	case e.Class != model.FailureNone:
+		return line + " " + e.Code + " " + string(e.Class)
 	}
 	return line + " " + e.Code
 }
 
-// health is how an area of an account stands from its outcomes, oldest first.
-func health(outcomes []Entry) string {
-	var lastOK *time.Time
+// areaHealth is how an area of an account stands: its last outcome, when it last worked, its last
+// error and how many of its syncs failed in a row up to now.
+type areaHealth struct {
+	last      Entry
+	lastOK    *time.Time
+	lastError string
+	inARow    int
+}
+
+// healthOf is how an area of an account stands from its outcomes, oldest first (at least one).
+func healthOf(outcomes []Entry) areaHealth {
+	h := areaHealth{last: outcomes[len(outcomes)-1]}
 	for i := range outcomes {
 		if outcomes[i].Code == "" {
-			lastOK = &outcomes[i].Time
+			h.lastOK = &outcomes[i].Time
 		}
 	}
-	last := outcomes[len(outcomes)-1]
-	if last.Code == "" {
-		return "ok " + stamp(last.Time)
-	}
-	inARow := 0
+	h.lastError = h.last.Code
 	for i := len(outcomes) - 1; i >= 0 && outcomes[i].Code != ""; i-- {
-		inARow++
+		// An entry stands for itself and the same failures after it not kept on their own.
+		h.inARow += 1 + outcomes[i].Repeats
+	}
+	return h
+}
+
+// health is how an area of an account stands from its outcomes, oldest first, as the summary
+// says it.
+func health(outcomes []Entry) string {
+	h := healthOf(outcomes)
+	if h.last.Code == "" {
+		return "ok " + stamp(h.last.Time)
 	}
 	since := "never ok"
-	if lastOK != nil {
-		since = "last ok " + stamp(*lastOK)
+	if h.lastOK != nil {
+		since = "last ok " + stamp(*h.lastOK)
 	}
-	return since + ", last error " + last.Code + ", " + itoa(inARow) + " in a row"
+	return since + ", last error " + h.lastError + ", " + itoa(h.inARow) + " in a row"
 }
 
 // fingerprint is the first 8 hex digits of the SHA-256 of the account's id as the app writes it

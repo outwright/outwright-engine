@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/outwright/outwright-engine/adapters/textcodec"
 )
 
 // The content-line syntax vCard (RFC 6350) and iCalendar (RFC 5545) share: folding, parameters,
@@ -114,6 +116,11 @@ type Line struct {
 // parameter (vCard 2.1's TEL;CELL:) is TYPE=CELL when bareAsType, else a parameter without
 // values.
 func ParseLine(line []byte, bareAsType bool) (Line, bool) {
+	return ParseLineWithin(line, bareAsType, MaxLineParameters)
+}
+
+// ParseLineWithin is ParseLine leaving out a line of more than maxParameters parameter values.
+func ParseLineWithin(line []byte, bareAsType bool, maxParameters int) (Line, bool) {
 	i := 0
 	for i < len(line) && line[i] != ':' && line[i] != ';' {
 		i++
@@ -133,7 +140,7 @@ func ParseLine(line []byte, bareAsType bool) (Line, bool) {
 		return Line{}, false
 	}
 	out.Name = strings.ToUpper(string(nameBytes))
-	params, ok := parseParameters(line, &i, bareAsType)
+	params, ok := parseParameters(line, &i, bareAsType, maxParameters)
 	if !ok || i >= len(line) || line[i] != ':' {
 		return Line{}, false
 	}
@@ -153,11 +160,11 @@ func allNameBytes(b []byte) bool {
 
 // parseParameters reads ;NAME=v,"v" runs from i; false when a quote is left open, or past
 // MaxLineParameters values.
-func parseParameters(line []byte, i *int, bareAsType bool) ([]Parameter, bool) {
+func parseParameters(line []byte, i *int, bareAsType bool, maxParameters int) ([]Parameter, bool) {
 	var params []Parameter
 	count := 0
 	for *i < len(line) && line[*i] == ';' {
-		if count++; count > MaxLineParameters {
+		if count++; count > maxParameters {
 			return nil, false
 		}
 		*i++
@@ -186,7 +193,7 @@ func parseParameters(line []byte, i *int, bareAsType bool) ([]Parameter, bool) {
 			}
 			values = append(values, CaretDecode(v))
 			if *i < len(line) && line[*i] == ',' {
-				if count++; count > MaxLineParameters {
+				if count++; count > maxParameters {
 					return nil, false
 				}
 				*i++
@@ -255,16 +262,7 @@ func Decode(b []byte) string {
 	if utf8.Valid(b) {
 		return string(b)
 	}
-	return Latin1(b)
-}
-
-// Latin1 reads bytes as ISO-8859-1.
-func Latin1(b []byte) string {
-	runes := make([]rune, len(b))
-	for i, c := range b {
-		runes[i] = rune(c)
-	}
-	return string(runes)
+	return textcodec.Latin1(b)
 }
 
 // Unescape resolves TEXT escapes: \n and \N a line break, \\ \, \; \: themselves.

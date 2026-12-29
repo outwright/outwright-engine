@@ -57,6 +57,9 @@ type Config struct {
 	// served (the daemon re-entering its queue); a client that connects meanwhile waits. An error
 	// stops the daemon with it.
 	BeforeAccept func(ctx context.Context) error
+	// AppListening, when set, is called each time an Outwright app (as BroadcastToApps means one)
+	// opts in to broadcasts, once it receives them (the faults held for want of one are told).
+	AppListening func()
 }
 
 // ErrRunning is answered by Serve when another daemon already serves this home.
@@ -149,6 +152,18 @@ type Server struct {
 	// writeTimeout is how long one write to a client may take before it is dropped; zero is
 	// the outbox's writeTimeout. A test sets it past its own limit, so only maxQueued drops.
 	writeTimeout time.Duration
+	// maxQueued is how much a connection may fall behind before it is dropped; zero is the
+	// outbox's maxQueued.
+	maxQueued int
+	// maxLine is the longest event a line carries before its command fails; zero is
+	// protocol.MaxLine.
+	maxLine int
+	// graceOver, when set (by tests), ends the time a stopping daemon gives its clients to go, in
+	// place of stopGrace: the test ends it by hand, once it has its answers.
+	graceOver chan struct{}
+	// pause is how a stop and a wait for running jobs rest before they look again; nil rests 10 ms.
+	// A test gives it a yield, so nothing waits on a short duration.
+	pause func()
 	// askTimer makes the timer a question waits on before it is declined, and its stop; nil is a
 	// time.Timer of d. A test sets it to fire by hand.
 	askTimer func(d time.Duration) (<-chan time.Time, func())
@@ -312,6 +327,6 @@ func (s *Server) subscribe(c *conn) {
 	c.listening.Store(true)
 	s.sendTail(c)
 	for _, key := range slices.Sorted(maps.Keys(s.sticky)) {
-		c.emit(context.Background(), c.broadcastSession, s.sticky[key])
+		c.emit(c.life, c.broadcastSession, s.sticky[key])
 	}
 }

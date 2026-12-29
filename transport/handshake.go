@@ -32,6 +32,9 @@ func (c *conn) Initialize(_ context.Context, req acp.InitializeRequest) (acp.Ini
 	}
 	if on, _ := req.Meta[protocol.MetaBroadcasts].(bool); on {
 		c.s.subscribe(c)
+		if c.ownersApp() && c.s.cfg.AppListening != nil {
+			c.s.cfg.AppListening()
+		}
 	}
 	// Each handshake answered is logged: an engine opened whose first answer never came shows (#301).
 	c.s.log.Info("initialize", "client", c.clientName, "owner", c.ownersApp())

@@ -5,6 +5,7 @@ package accounts
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -145,35 +146,26 @@ func wellKnown(host string, port uint16, path string) *url.URL {
 
 func normalizeHost(host string) string { return strings.TrimRight(strings.ToLower(host), ".") }
 
-// CollectionsExist is whether the account has at least one calendar (CalDAV) or address book
-// (CardDAV) at address, asked with its password (DAVCollections.swift): the lookup that found the
-// address asked without one, and only learnt that the server speaks DAV. known is false when it
-// could not be told: a refused password, an unreachable server, an address that is no URL. The
-// password goes only to DAVHosts. h is the HTTP client (nil for dav's own).
-func CollectionsExist(ctx context.Context, service DAVService, address string, a model.Account, password model.Secret, h *http.Client) (exist, known bool) {
+// errNoDAVService is a DAVService that is neither CalDAV nor CardDAV.
+var errNoDAVService = errors.New("accounts: no such DAV service")
+
+// collections is how many calendars (CalDAV) or address books (CardDAV) the account has at address,
+// asked with its password, or why the server could not be asked.
+func collections(ctx context.Context, service DAVService, address string, a model.Account, password model.Secret, h *http.Client) (int, error) {
 	at, err := url.Parse(address)
 	if err != nil || at.Hostname() == "" {
-		return false, false
+		return 0, ErrBadDAVAddress
 	}
 	client := dav.Client{HTTP: h, User: a.User, Password: password, Hosts: DAVHosts(at, a)}
-	var n int
 	switch service {
 	case CalDAV:
 		calendars, err := dav.NewCalDAV(client, at).Calendars(ctx)
-		if err != nil {
-			return false, false
-		}
-		n = len(calendars)
+		return len(calendars), err
 	case CardDAV:
 		books, err := dav.NewCardDAV(client, at).AddressBooks(ctx)
-		if err != nil {
-			return false, false
-		}
-		n = len(books)
-	default:
-		return false, false
+		return len(books), err
 	}
-	return n > 0, true
+	return 0, errNoDAVService
 }
 
 // LookForDAV is the account with its CalDAV and CardDAV addresses looked for, where it has neither
@@ -212,19 +204,39 @@ func (s *Service) LookForDAV(ctx context.Context, a model.Account) (_ model.Acco
 // confirmDAV turns off the DAV addresses the server says have nothing behind them for this
 // account, the address kept for the owner to turn on later (#60); one that could not be asked
 // stays on, and sync reports what is wrong.
-func (s *Service) confirmDAV(ctx context.Context, a model.Account, password model.Secret) model.Account {
+func (s *Service) confirmDAV(ctx context.Context, a model.Account, password model.Secret) (model.Account, []DAVRefusal) {
 	h := s.httpClient()
+	var refused []DAVRefusal
 	if a.CalDAV != "" && !a.CalDAVOff {
-		if exist, known := CollectionsExist(ctx, CalDAV, a.CalDAV, a, password, h); known && !exist {
+		switch n, err := collections(ctx, CalDAV, a.CalDAV, a, password, h); {
+		case err != nil:
+			refused = append(refused, DAVRefusal{Service: CalDAV, Err: err})
+		case n == 0:
 			a.CalDAVOff = true
 		}
 	}
 	if a.CardDAV != "" && !a.CardDAVOff {
-		if exist, known := CollectionsExist(ctx, CardDAV, a.CardDAV, a, password, h); known && !exist {
+		switch n, err := collections(ctx, CardDAV, a.CardDAV, a, password, h); {
+		case err != nil:
+			refused = append(refused, DAVRefusal{Service: CardDAV, Err: err})
+		case n == 0:
 			a.CardDAVOff = true
 		}
 	}
-	return a
+	return a, refused
+}
+
+// Added is an account just added, with what its DAV servers refused when asked with its password.
+type Added struct {
+	Account model.Account
+	// Refused is each DAV side that stays on but could not be asked: sync reports it from then on.
+	Refused []DAVRefusal
+}
+
+// DAVRefusal is a DAV side the server would not answer, and why.
+type DAVRefusal struct {
+	Service DAVService
+	Err     error
 }
 
 // probe is the service's Probe, dav.ProbeWellKnown over its HTTP client when it has none.

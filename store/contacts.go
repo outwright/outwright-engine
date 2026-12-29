@@ -34,6 +34,9 @@ const contactColumns = `id, account, address_book, details_json, photo, conflict
 // shownContact leaves out a contact whose delete is queued.
 const shownContact = `(pending_change IS NULL OR pending_change != 'delete')`
 
+// listedContact is a shown contact of an account not hidden (hiddenAccounts), for the lists.
+const listedContact = shownContact + ` AND account NOT IN ` + hiddenAccounts
+
 // protectedContact is a contact whose owner's change, held conflict or failed edit is not settled:
 // the server must not overwrite or remove it.
 const protectedContact = `(pending_change IS NOT NULL OR conflict_json IS NOT NULL OR change_failed = 1)`
@@ -52,7 +55,7 @@ func scanContact(r scanner) (model.Contact, error) {
 }
 
 func (s *Store) contactsWhere(ctx context.Context, op, query string, args ...any) ([]model.Contact, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readDB(ctx).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, wrap(op, err)
 	}
@@ -144,7 +147,7 @@ func reindexContact(ctx context.Context, tx execer, id int64, account string, d 
 
 // AddressBooks is the account's address books the server lists, by name.
 func (s *Store) AddressBooks(ctx context.Context, account model.AccountID) ([]model.AddressBook, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, account, href, name, is_read_only FROM address_book WHERE account = ? AND gone = 0
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT id, account, href, name, is_read_only FROM address_book WHERE account = ? AND gone = 0
 		ORDER BY name, id LIMIT ?`, string(account), maxRows)
 	if err != nil {
 		return nil, wrap("address books", err)
@@ -217,7 +220,7 @@ func (s *Store) ReplaceAddressBooks(ctx context.Context, account model.AccountID
 // AddressBookSyncToken is the book's last sync token; "" for none.
 func (s *Store) AddressBookSyncToken(ctx context.Context, id model.AddressBookID) (string, error) {
 	var token sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT sync_token FROM address_book WHERE id = ?`, int64(id)).Scan(&token)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT sync_token FROM address_book WHERE id = ?`, int64(id)).Scan(&token)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -233,7 +236,7 @@ func (s *Store) SetAddressBookSyncToken(ctx context.Context, id model.AddressBoo
 // RemoteContactETags is href to ETag of every card of the book the server has (not one only
 // created here).
 func (s *Store) RemoteContactETags(ctx context.Context, book model.AddressBookID) (map[string]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT href, etag FROM contact WHERE address_book = ? AND href IS NOT NULL LIMIT ?`,
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT href, etag FROM contact WHERE address_book = ? AND href IS NOT NULL LIMIT ?`,
 		int64(book), maxRows*10)
 	if err != nil {
 		return nil, wrap("remote contact tags", err)
@@ -357,7 +360,7 @@ func (s *Store) ContactsAfter(ctx context.Context, books []model.AddressBookID, 
 	}
 	next = at
 	for read := 0; read < maxContactsRead; {
-		rows, err := s.db.QueryContext(ctx, `SELECT `+contactColumns+`, sort_key FROM contact WHERE `+shownContact+filter+`
+		rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT `+contactColumns+`, sort_key FROM contact WHERE `+listedContact+filter+`
 			AND (sort_key, id) > (?, ?) ORDER BY sort_key, id LIMIT ?`, append(slices.Clone(args), next.Key, int64(next.ID), contactsGroup)...)
 		if err != nil {
 			return nil, at, false, wrap("contacts", err)
@@ -409,7 +412,7 @@ func contactHolds(d model.ContactDetails, needle string) bool {
 
 // Contact is one contact; false when it is not held.
 func (s *Store) Contact(ctx context.Context, id model.ContactID) (model.Contact, bool, error) {
-	c, err := scanContact(s.db.QueryRowContext(ctx, `SELECT `+contactColumns+` FROM contact WHERE id = ?`, int64(id)))
+	c, err := scanContact(s.readDB(ctx).QueryRowContext(ctx, `SELECT `+contactColumns+` FROM contact WHERE id = ?`, int64(id)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Contact{}, false, nil
 	}
@@ -422,7 +425,7 @@ func (s *Store) Contact(ctx context.Context, id model.ContactID) (model.Contact,
 // ContactHref is where the server keeps the contact; "" before its first send.
 func (s *Store) ContactHref(ctx context.Context, id model.ContactID) (string, error) {
 	var href sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT href FROM contact WHERE id = ?`, int64(id)).Scan(&href)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT href FROM contact WHERE id = ?`, int64(id)).Scan(&href)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -432,7 +435,7 @@ func (s *Store) ContactHref(ctx context.Context, id model.ContactID) (string, er
 // ContactIsShown is whether the contact is held and not waiting to be deleted.
 func (s *Store) ContactIsShown(ctx context.Context, id model.ContactID) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM contact WHERE id = ? AND `+shownContact, int64(id)).Scan(&n)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT count(*) FROM contact WHERE id = ? AND `+shownContact, int64(id)).Scan(&n)
 	return n > 0, wrap("contact is shown", err)
 }
 
@@ -448,7 +451,7 @@ func (s *Store) ContactsHolding(ctx context.Context, emails []string) ([]model.C
 		args = append(args, strings.ToLower(e))
 	}
 	// Sorted here: the contacts read are those of the addresses given, never more.
-	rows, err := s.db.QueryContext(ctx, `SELECT `+contactColumns+`, sort_key FROM contact WHERE `+shownContact+`
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT `+contactColumns+`, sort_key FROM contact WHERE `+listedContact+`
 		AND id IN (SELECT contact FROM contact_email WHERE email IN (`+placeholders(len(emails))+`)) LIMIT ?`, append(args, maxRows)...)
 	if err != nil {
 		return nil, wrap("contacts holding", err)
@@ -481,13 +484,13 @@ func (s *Store) ContactsHolding(ctx context.Context, emails []string) ([]model.C
 
 // ContactsWithEmail is the contacts holding an address, any case.
 func (s *Store) ContactsWithEmail(ctx context.Context, email string) ([]model.Contact, error) {
-	return s.contactsWhere(ctx, "contacts with email", `SELECT `+contactColumns+` FROM contact WHERE `+shownContact+`
+	return s.contactsWhere(ctx, "contacts with email", `SELECT `+contactColumns+` FROM contact WHERE `+listedContact+`
 		AND id IN (SELECT contact FROM contact_email WHERE email = ?) ORDER BY sort_key, id LIMIT ?`, strings.ToLower(email), maxRows)
 }
 
 // ContactEmails is the lowercase addresses of the account's contacts.
 func (s *Store) ContactEmails(ctx context.Context, account model.AccountID) (map[string]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT e.email FROM contact_email e JOIN contact c ON c.id = e.contact
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT DISTINCT e.email FROM contact_email e JOIN contact c ON c.id = e.contact
 		WHERE e.account = ? AND (c.pending_change IS NULL OR c.pending_change != 'delete') LIMIT ?`, string(account), maxRows*10)
 	if err != nil {
 		return nil, wrap("contact emails", err)
@@ -519,6 +522,34 @@ func (s *Store) KnownSenders(ctx context.Context, account model.AccountID) (map[
 		known[e] = true
 	}
 	return known, nil
+}
+
+// SenderCheck is how the account's senders are told known (KnownSenders: written to, or held as
+// contacts), a sender at a time: from the accounts' people kept as mail is written and the
+// contacts, by their indexes, once the people are filled; until then from the set KnownSenders
+// reads.
+func (s *Store) SenderCheck(ctx context.Context, account model.AccountID) (func(ctx context.Context, address string) (bool, error), error) {
+	filled, err := fillDone(ctx, s.readDB(ctx), fillPeopleAccount)
+	if err != nil {
+		return nil, wrap("sender check", err)
+	}
+	if !filled {
+		known, err := s.KnownSenders(ctx, account)
+		if err != nil {
+			return nil, err
+		}
+		return func(_ context.Context, address string) (bool, error) {
+			return known[strings.ToLower(address)], nil
+		}, nil
+	}
+	return func(ctx context.Context, address string) (bool, error) {
+		var known bool
+		err := s.readDB(ctx).QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM person_account WHERE account = ?1 AND address = ?2 AND sent > 0)
+			OR EXISTS (SELECT 1 FROM contact_email e JOIN contact c ON c.id = e.contact
+				WHERE e.account = ?1 AND e.email = ?3 AND (c.pending_change IS NULL OR c.pending_change != 'delete'))`,
+			string(account), personKey(address), strings.ToLower(strings.TrimSpace(address))).Scan(&known)
+		return known, wrap("sender check", err)
+	}, nil
 }
 
 // FocusContactsMail moves the account's mail from a contact out of Other into Focused, unless the
@@ -704,7 +735,7 @@ type PhotoToSend struct {
 // PhotosToSend is the photos the owner gave or took away that wait to go to a server keeping
 // photos apart, for contacts the server has with no change of their fields queued, failed or held.
 func (s *Store) PhotosToSend(ctx context.Context, account model.AccountID) ([]PhotoToSend, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, href, photo, revision, vcard FROM contact
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT id, href, photo, revision, vcard FROM contact
 		WHERE account = ? AND photo_pending = 1 AND pending_change IS NULL AND change_failed = 0 AND conflict_json IS NULL
 			AND href IS NOT NULL AND href != '' ORDER BY id LIMIT ?`, string(account), maxRows)
 	if err != nil {
@@ -761,7 +792,7 @@ func (s *Store) SetServerPhoto(ctx context.Context, id model.ContactID, photo []
 // ServerCard is the card as the server last gave it; nil when it never had the contact.
 func (s *Store) ServerCard(ctx context.Context, id model.ContactID) ([]byte, error) {
 	var card []byte
-	err := s.db.QueryRowContext(ctx, `SELECT vcard FROM contact WHERE id = ?`, int64(id)).Scan(&card)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT vcard FROM contact WHERE id = ?`, int64(id)).Scan(&card)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -821,26 +852,73 @@ type UnreadableContact struct {
 	VCard   []byte
 }
 
-// UnreadableContacts is the account's contacts whose stored details cannot be read.
+// UnreadableContacts is the account's contacts whose stored details cannot be read. Only details
+// written since they were last read back are read (details_check), as many as maxRows*10 a call;
+// those that read well are marked so, and the rest stay marked until repaired. The details are read
+// outside any write, so the owner's changes never wait for them.
 func (s *Store) UnreadableContacts(ctx context.Context, account model.AccountID) ([]UnreadableContact, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, details_json, vcard FROM contact WHERE account = ? ORDER BY id LIMIT ?`,
-		string(account), maxRows*10)
+	readable, out, err := s.checkedContacts(ctx, account)
 	if err != nil {
-		return nil, wrap("unreadable contacts", err)
+		return nil, err
 	}
-	defer rows.Close()
+	return out, s.clearChecked(ctx, readable)
+}
+
+// checkedContact is a contact whose details read well, with the stamp they were read at.
+type checkedContact struct {
+	id    int64
+	stamp int64
+}
+
+// checkedContacts reads the account's marked contacts: those whose details read well, and those
+// whose details cannot be read.
+func (s *Store) checkedContacts(ctx context.Context, account model.AccountID) ([]checkedContact, []UnreadableContact, error) {
+	var readable []checkedContact
 	var out []UnreadableContact
-	for rows.Next() {
-		var u UnreadableContact
-		var details sql.NullString
-		if err := rows.Scan(&u.Contact, &details, &u.VCard); err != nil {
-			return nil, wrap("unreadable contacts", err)
+	err := s.read(ctx, "unreadable contacts", func(tx execer) error {
+		rows, err := tx.QueryContext(ctx, `SELECT id, stamp, details_json, vcard FROM contact
+			WHERE account = ? AND details_check = 1 ORDER BY id LIMIT ?`, string(account), maxRows*10)
+		if err != nil {
+			return err
 		}
-		if _, ok := decoded[model.ContactDetails](details); !ok {
-			out = append(out, u)
+		defer rows.Close()
+		for rows.Next() {
+			var u UnreadableContact
+			var stamp int64
+			var details sql.NullString
+			if err := rows.Scan(&u.Contact, &stamp, &details, &u.VCard); err != nil {
+				return err
+			}
+			if _, ok := decoded[model.ContactDetails](details); ok {
+				readable = append(readable, checkedContact{int64(u.Contact), stamp})
+			} else {
+				out = append(out, u)
+			}
+		}
+		return rows.Err()
+	})
+	return readable, out, err
+}
+
+// clearChecked marks contacts read back as readable, each only while it holds the details read
+// (its stamp unchanged): details written since are checked again. It writes a few hundred at a
+// time, so the owner's changes go between.
+func (s *Store) clearChecked(ctx context.Context, readable []checkedContact) error {
+	for chunk := range slices.Chunk(readable, 500) {
+		err := s.write(ctx, "unreadable contacts", func(tx execer) error {
+			for _, c := range chunk {
+				if _, err := tx.ExecContext(ctx, `UPDATE contact SET details_check = 0 WHERE id = ? AND stamp = ?`,
+					c.id, c.stamp); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 	}
-	return out, wrap("unreadable contacts", rows.Err())
+	return nil
 }
 
 // RepairContactDetails writes unreadable details again, read from the server's card (or empty
@@ -872,6 +950,6 @@ func (s *Store) ClearContacts(ctx context.Context, account model.AccountID) erro
 // yet.
 func (s *Store) PendingContactChangeCount(ctx context.Context, account model.AccountID) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM contact WHERE account = ? AND pending_change IS NOT NULL`, string(account)).Scan(&n)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT count(*) FROM contact WHERE account = ? AND pending_change IS NOT NULL`, string(account)).Scan(&n)
 	return n, wrap("pending contact change count", err)
 }

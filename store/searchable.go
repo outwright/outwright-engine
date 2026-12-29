@@ -57,7 +57,7 @@ type WaitingRule struct {
 // IndexBodies.
 func (s *Store) IndexWaiting(ctx context.Context, account model.AccountID, r WaitingRule) error {
 	for {
-		junk, err := messageIDs(ctx, s.db, `SELECT m.id FROM folder f JOIN message m ON m.folder = f.id
+		junk, err := messageIDs(ctx, s.readDB(ctx), `SELECT m.id FROM folder f JOIN message m ON m.folder = f.id
 			WHERE f.account = ? AND f.kind = 'junk' AND m.indexed = 1 LIMIT ?`, string(account), waitingGroup)
 		if err != nil {
 			return wrap("index waiting", err)
@@ -87,7 +87,7 @@ func (s *Store) IndexWaiting(ctx context.Context, account model.AccountID, r Wai
 		if leftOut == nil {
 			leftOut = []model.FolderID{}
 		}
-		ids, err := messageIDs(ctx, s.db, `SELECT m.id FROM message m INDEXED BY message_waiting
+		ids, err := messageIDs(ctx, s.readDB(ctx), `SELECT m.id FROM message m INDEXED BY message_waiting
 			JOIN folder f ON f.id = m.folder
 			WHERE m.account = ? AND m.indexed = 0 AND m.id > ? AND m.body IS NULL AND f.kind != 'junk'
 			AND (? OR m.id IN (SELECT value FROM json_each(?)) OR m.folder IN (SELECT value FROM json_each(?))
@@ -117,7 +117,7 @@ func (s *Store) IndexWaiting(ctx context.Context, account model.AccountID, r Wai
 // WaitingWithBodies is up to limit of the account's messages holding a body whose words are not in
 // the search index (outside Junk): IndexBodies indexes them by their body's words.
 func (s *Store) WaitingWithBodies(ctx context.Context, account model.AccountID, limit int) ([]model.MessageID, error) {
-	out, err := messageIDs(ctx, s.db, `SELECT m.id FROM message m INDEXED BY message_waiting
+	out, err := messageIDs(ctx, s.readDB(ctx), `SELECT m.id FROM message m INDEXED BY message_waiting
 		JOIN folder f ON f.id = m.folder
 		WHERE m.account = ? AND m.indexed = 0 AND m.body IS NOT NULL AND f.kind != 'junk' ORDER BY m.id LIMIT ?`,
 		string(account), clampLimit(limit, maxRows))

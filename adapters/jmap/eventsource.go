@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -45,10 +46,11 @@ var eventHeadersTimer = func(d time.Duration, f func()) (stop func() bool) { ret
 var errEventTooLong = errors.New("jmap: event too long")
 
 // Watch reads the event source for the types (e.g. "Email", "Mailbox") with a ping every ping:
-// opened is called once the stream is up, each with the account's changed states (type to state)
-// on every state event of the mail account. It returns when ctx ends (ErrCancelled), or the
+// opened is called once the stream is up, heard (when given) on every line it sends after, pings
+// included, each with the account's changed states (type to state) on every state event of the
+// mail account. It returns when ctx ends (ErrCancelled), or the
 // stream ends or breaks: a stream quiet for longer than ping and eventSlack is broken.
-func (c *Client) Watch(ctx context.Context, types []string, ping time.Duration, opened func(), each func(map[string]string)) error {
+func (c *Client) Watch(ctx context.Context, types []string, ping time.Duration, opened, heard func(), each func(map[string]string)) error {
 	pingSeconds := max(int(ping/time.Second), 1)
 	target := expand(c.session.EventSourceURL, map[string]string{"types": strings.Join(types, ","),
 		"closeafter": "no", "ping": strconv.Itoa(pingSeconds)})
@@ -81,7 +83,7 @@ func (c *Client) Watch(ctx context.Context, types []string, ping time.Duration, 
 		if errors.Is(err, httpx.ErrNotSent) {
 			return &HTTPError{Status: http.StatusTooManyRequests}
 		}
-		return ErrTransport
+		return transportErr(err)
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -91,6 +93,10 @@ func (c *Client) Watch(ctx context.Context, types []string, ping time.Duration, 
 	default:
 		return httpError(resp)
 	}
+	// A 200 that is no event stream (a captive portal's page, a wrong address) never opened.
+	if mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mediaType != "text/event-stream" {
+		return ErrMalformed
+	}
 	quiet := time.Duration(pingSeconds)*time.Second + eventSlack
 	timer := time.AfterFunc(quiet, cancel)
 	defer timer.Stop()
@@ -98,7 +104,12 @@ func (c *Client) Watch(ctx context.Context, types []string, ping time.Duration, 
 		opened()
 	}
 	account := c.session.MailAccount
-	err = readEvents(resp.Body, func() { timer.Reset(quiet) }, func(event, data string) {
+	err = readEvents(resp.Body, func() {
+		timer.Reset(quiet)
+		if heard != nil {
+			heard()
+		}
+	}, func(event, data string) {
 		if event != "state" {
 			return
 		}
@@ -109,10 +120,12 @@ func (c *Client) Watch(ctx context.Context, types []string, ping time.Duration, 
 	if ctx.Err() != nil {
 		return ErrCancelled
 	}
-	if err == nil || errors.Is(err, io.EOF) {
-		return ErrTransport
+	if errors.Is(err, errEventTooLong) {
+		return err
 	}
-	return err
+	// Its end, a cut connection (a proxy timing the long answer out) or a stream gone quiet: the
+	// connection broke, whatever the read said.
+	return ErrTransport
 }
 
 // readEvents reads a text/event-stream (the HTML Living Standard's "server-sent events"): each

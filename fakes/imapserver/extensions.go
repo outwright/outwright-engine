@@ -227,21 +227,38 @@ func esearchAnswer(tag string, found []uint32, byUID bool) string {
 
 // binarySection is the section a BINARY.PEEK[<section>] (or BINARY[<section>]) item asks for.
 func binarySection(item string) (string, bool) {
+	section, _, ok := binaryRange(item)
+	return section, ok
+}
+
+// binaryRange is the section a BINARY.PEEK[<section>] item asks for, and the count of its range
+// (BINARY.PEEK[<section>]<0.<count>>), -1 for none.
+func binaryRange(item string) (string, int, bool) {
 	rest, ok := strings.CutPrefix(item, "BINARY.PEEK[")
 	if !ok {
 		rest, ok = strings.CutPrefix(item, "BINARY[")
 	}
 	if !ok {
-		return "", false
+		return "", -1, false
 	}
-	return strings.CutSuffix(rest, "]")
+	section, partial, ranged := strings.Cut(rest, "]<0.")
+	if !ranged {
+		section, ok = strings.CutSuffix(rest, "]")
+		return section, -1, ok
+	}
+	count, closed := strings.CutSuffix(partial, ">")
+	n, err := strconv.Atoi(count)
+	if !closed || err != nil || n < 0 {
+		return "", -1, false
+	}
+	return section, n, true
 }
 
 // binaryItem answers BINARY.PEEK[<section>]: the part's body decoded, as a literal8; nil when the
 // item is not one or the message has no such part, and known false when the part's encoding is
 // not one the server can undo.
 func binaryItem(item string, m stored) (answer []byte, known bool) {
-	section, ok := binarySection(item)
+	section, count, ok := binaryRange(item)
 	if !ok {
 		return nil, true
 	}
@@ -254,7 +271,11 @@ func binaryItem(item string, m stored) (answer []byte, known bool) {
 	if !known {
 		return nil, false
 	}
-	out := []byte("BINARY[" + section + "] ~{" + strconv.Itoa(len(plain)) + "}\r\n")
+	name := "BINARY[" + section + "]"
+	if count >= 0 {
+		name, plain = name+"<0>", plain[:min(len(plain), count)]
+	}
+	out := []byte(name + " ~{" + strconv.Itoa(len(plain)) + "}\r\n")
 	return append(out, plain...), true
 }
 

@@ -87,11 +87,17 @@ type Account struct {
 	Sync  Sync `json:"sync"`
 	// JMAPOffered is whether the account's server offers JMAP, as it last answered.
 	JMAPOffered bool `json:"jmap_offered"`
+	// ServerSignIn is whether the account may sign in on its own server's page, as accounts.get
+	// gives it.
+	ServerSignIn bool `json:"server_sign_in"`
 	// Senders are the extra addresses the account sends from (accounts.addresses); none: omitted.
 	Senders []Sender `json:"senders,omitempty"`
 	// Attention is what needs the owner's attention about the account now (accounts.Attention);
 	// never null.
 	Attention []AttentionItem `json:"attention"`
+	// Off is whether the account is turned off on this device (accounts.set_off): held, but
+	// neither synced nor shown here.
+	Off bool `json:"off,omitempty"`
 }
 
 // AttentionItem is one thing about an account its owner should see, as accounts.list gives it:
@@ -99,9 +105,11 @@ type Account struct {
 // and the codes and facts a client words it from, never anyone's text.
 type AttentionItem struct {
 	ID string `json:"id"`
-	// Code is the failure's code, where the item is one; Retryable whether it is worth another try
-	// without the owner doing anything.
+	// Code is the failure's code, where the item is one, and Class how it stands
+	// (model.FailureClass); Retryable whether it is worth another try without the owner doing
+	// anything (its class passing; kept for clients that read no class).
 	Code      string `json:"code,omitempty"`
+	Class     string `json:"class,omitempty"`
 	Retryable bool   `json:"retryable,omitempty"`
 	// At is when the item's moment is (RFC 3339), where it has one: a certificate's expiry.
 	At string `json:"at,omitempty"`
@@ -113,7 +121,7 @@ type AttentionItem struct {
 func attentionOf(items []model.AttentionItem) []AttentionItem {
 	out := make([]AttentionItem, 0, len(items))
 	for _, i := range items {
-		item := AttentionItem{ID: i.ID, Code: i.Code, Retryable: i.Retryable, Address: i.Address}
+		item := AttentionItem{ID: i.ID, Code: i.Code, Class: string(i.Class), Retryable: i.Class.Retryable(), Address: i.Address}
 		if !i.At.IsZero() {
 			item.At = i.At.UTC().Format(time.RFC3339)
 		}
@@ -161,7 +169,7 @@ type LeavingAccount struct {
 
 // accountTrusted are the fields of an account answered that are ours: its id, provider and how
 // its sync stands.
-var accountTrusted = []string{"id", "provider", "state", "area", "code", "synced_at", "kind", "folder", "waiting", "at", "deleted", "total"}
+var accountTrusted = []string{"id", "provider", "off", "state", "area", "code", "synced_at", "kind", "folder", "waiting", "at", "deleted", "total"}
 
 // Read is the read commands: accounts.list, each account with what needs the owner's attention
 // about it (attention; nil: nothing).
@@ -181,6 +189,10 @@ func Read(mail *mailservice.Coordinator, attention *accountservice.Attention) []
 			if err != nil {
 				return commands.Result{}, err
 			}
+			off, err := mail.OffAccounts(ctx)
+			if err != nil {
+				return commands.Result{}, err
+			}
 			answer := ListAnswer{Accounts: make([]Account, 0, len(list))}
 			for _, a := range list {
 				sync, err := syncOf(ctx, mail, a.ID)
@@ -188,7 +200,9 @@ func Read(mail *mailservice.Coordinator, attention *accountservice.Attention) []
 					return commands.Result{}, err
 				}
 				row := accountOf(a, sync)
+				row.Off = off[a.ID]
 				row.JMAPOffered = mail.JMAPOffered(ctx, a.ID)
+				row.ServerSignIn = mail.ServerSignIn(ctx, a)
 				if attention != nil {
 					row.Attention = attentionOf(attention.Items(ctx, a.ID))
 				}

@@ -8,19 +8,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/outwright/outwright-engine/client"
+	"github.com/outwright/outwright-engine/fakes/wait"
+	"github.com/outwright/outwright-engine/protocol"
 	"io"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
-
-	"github.com/outwright/outwright-engine/fakes/wait"
-	"github.com/outwright/outwright-engine/protocol"
 )
 
 // fakeExe is the executable on disk as a stat sees it.
@@ -318,6 +320,32 @@ func (c *lineClient) callLine(tool string) (int, []byte) {
 }
 
 // await is the first message from the server that ok takes.
+// awaitLooking is await that calls look whenever no message is waiting: the server moves on only
+// as the test moves it.
+func (c *lineClient) awaitLooking(what string, ok func(map[string]any) bool, look func()) map[string]any {
+	c.t.Helper()
+	var found map[string]any
+	wait.Until(c.t, what, func() bool {
+		for _, m := range c.seen {
+			if ok(m) {
+				found = m
+				return true
+			}
+		}
+		select {
+		case m, open := <-c.got:
+			if !open {
+				c.t.Fatalf("%s: the server ended", what)
+			}
+			c.seen = append(c.seen, m)
+		default:
+			look()
+		}
+		return false
+	})
+	return found
+}
+
 func (c *lineClient) await(what string, ok func(map[string]any) bool) map[string]any {
 	c.t.Helper()
 	// Messages come in their own order (a notification may come before an answer awaited
@@ -428,121 +456,6 @@ func received(t *testing.T, g *rig) resume {
 	return wait.Recv(t, "the move to the new executable", g.committed)
 }
 
-func TestAReplacedExecutableTakesTheSessionOver(t *testing.T) {
-	oldD := &fakeDaemon{catalog: catalogOf("about", "mail.read")}
-	newD := &fakeDaemon{catalog: catalogOf("about", "mail.read", "mail.search")}
-	exe := &fakeExe{st: oldBuild}
-	g := newRig(t, newD)
-	c := startSession(t, oldD, g.switcher(exe))
-	c.handshake()
-	initID := c.id
-	if got := c.toolNames(); !slices.Equal(got, []string{"about", "mail_read"}) {
-		t.Fatalf("the old build offers %v", got)
-	}
-	exe.set(newBuild, nil)
-	r := g.moved()
-	if !bytes.Equal(r.Init, c.init) || !bytes.Equal(r.Initialized, c.done) {
-		t.Fatalf("handed over %q and %q, want the client's initialize and initialized", r.Init, r.Initialized)
-	}
-	c.await("the tools' change", isToolsChange)
-	if got := c.toolNames(); !slices.Equal(got, []string{"about", "mail_read", "mail_search"}) {
-		t.Fatalf("after the move the tools are %v, want the new build's", got)
-	}
-	id, line := c.callLine("mail_search")
-	c.write(line)
-	c.await("the call", answerTo(id))
-	if !ran(newD, "mail.search") {
-		t.Fatal("the new build did not run the call")
-	}
-	if n := c.answers(initID); n != 1 {
-		t.Fatalf("the client was answered initialize %d times, want once", n)
-	}
-}
-
-func TestACallInFlightHoldsTheMove(t *testing.T) {
-	release := make(chan struct{})
-	oldD := &fakeDaemon{catalog: catalogOf("about", "mail.read"), answer: func(req protocol.CommandRequest) protocol.Event {
-		if req.Command == "mail.read" {
-			<-release
-		}
-		return protocol.Event{Type: protocol.TypeResult, JobID: "j1", Answer: "Done."}
-	}}
-	newD := &fakeDaemon{catalog: catalogOf("about", "mail.read")}
-	exe := &fakeExe{st: oldBuild}
-	g := newRig(t, newD)
-	c := startSession(t, oldD, g.switcher(exe))
-	c.handshake()
-	id := c.request("tools/call", map[string]any{"name": "mail_read", "arguments": map[string]any{"id": "m1"}})
-	wait.Until(t, "the call to reach the old server", func() bool { return ran(oldD, "mail.read") })
-	exe.set(newBuild, nil)
-	// The new file is tried and ready; a look with the call in flight still does not move.
-	g.look()
-	wait.Recv(t, "the try of the new executable", g.ready)
-	g.looked()
-	if len(g.committed) > 0 {
-		t.Fatal("moved with a call in flight")
-	}
-	close(release)
-	m := c.await("the call in flight", answerTo(id))
-	if _, ok := m["result"]; !ok {
-		t.Fatalf("the call in flight was answered %v", m)
-	}
-	g.moved()
-	c.await("the tools' change", isToolsChange)
-}
-
-func TestAPartlyReadLineIsCarriedToTheNewServer(t *testing.T) {
-	oldD := &fakeDaemon{catalog: catalogOf("about")}
-	newD := &fakeDaemon{catalog: catalogOf("about")}
-	exe := &fakeExe{st: oldBuild}
-	g := newRig(t, newD)
-	c := startSession(t, oldD, g.switcher(exe))
-	c.handshake()
-	id, line := c.callLine("about")
-	half := len(line) / 2
-	c.write(line[:half])
-	c.taken()
-	exe.set(newBuild, nil)
-	r := g.moved()
-	if !bytes.Equal(r.Carry, line[:half]) {
-		t.Fatalf("carried %q, want the line read so far %q", r.Carry, line[:half])
-	}
-	c.await("the tools' change", isToolsChange)
-	c.write(line[half:])
-	c.await("the call", answerTo(id))
-	if ran(oldD, "about") || !ran(newD, "about") {
-		t.Fatal("the call was not run by the new build")
-	}
-}
-
-func TestACallDuringTheMoveIsAnsweredByTheNewServer(t *testing.T) {
-	oldD := &fakeDaemon{catalog: catalogOf("about")}
-	newD := &fakeDaemon{catalog: catalogOf("about", "mail.read")}
-	exe := &fakeExe{st: oldBuild}
-	g := newRig(t, newD)
-	// No look while idle: only a call makes the session look at its executable.
-	c := startSession(t, oldD, g.switcher(exe))
-	c.handshake()
-	exe.set(newBuild, nil)
-	// The first call starts a try of the new file and is answered by the old server meanwhile.
-	first, line := c.callLine("about")
-	c.write(line)
-	c.await("the first call", answerTo(first))
-	tried(t, g)
-	wait.Recv(t, "the try of the new executable", g.ready)
-	id, line := c.callLine("mail_read")
-	c.write(line)
-	r := received(t, g)
-	if !bytes.HasPrefix(r.Carry, line) {
-		t.Fatalf("carried %q, want the call", r.Carry)
-	}
-	c.await("the call", answerTo(id))
-	if ran(oldD, "mail.read") || !ran(newD, "mail.read") {
-		t.Fatal("the call was not run by the new build")
-	}
-	c.await("the tools' change", isToolsChange)
-}
-
 // heldOut passes the session's output on, and holds the write of the answer to call id after the
 // client has it, until release closes: the session is still in toClient, as a busy machine leaves
 // it.
@@ -561,205 +474,9 @@ func (h *heldOut) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// #241: a call the client sends as soon as it has the answer to the one before finds nothing in
-// flight, and moves the session, however late the session is in counting that answer out.
-func TestACallSentAsTheAnswerArrivesMovesTheSession(t *testing.T) {
-	oldD := &fakeDaemon{catalog: catalogOf("about")}
-	newD := &fakeDaemon{catalog: catalogOf("about", "mail.read")}
-	exe := &fakeExe{st: oldBuild}
-	g := newRig(t, newD)
-	release := make(chan struct{})
-	var once sync.Once
-	letGo := func() { once.Do(func() { close(release) }) }
-	t.Cleanup(letGo)
-	c := startSessionOut(t, oldD, g.switcher(exe), func(w io.Writer) io.Writer {
-		return &heldOut{w: w, id: 2, release: release}
-	})
-	c.handshake()
-	exe.set(newBuild, nil)
-	first, line := c.callLine("about")
-	if first != 2 {
-		t.Fatalf("the first call is %d, the held answer is to 2", first)
-	}
-	c.write(line)
-	c.await("the first call", answerTo(first))
-	tried(t, g)
-	wait.Recv(t, "the try of the new executable", g.ready)
-	id, line := c.callLine("mail_read")
-	c.write(line)
-	// The session waits for the answer still being written before it moves.
-	wait.Recv(t, "the session to find the answer still being written", g.heldByAnswer)
-	letGo()
-	received(t, g)
-	c.await("the call", answerTo(id))
-	if ran(oldD, "mail.read") || !ran(newD, "mail.read") {
-		t.Fatal("the call was not run by the new build")
-	}
-}
-
-func TestAnUnchangedOrMissingExecutableStaysPut(t *testing.T) {
-	oldD := &fakeDaemon{catalog: catalogOf("about")}
-	exe := &fakeExe{st: oldBuild}
-	g := newRig(t, &fakeDaemon{catalog: catalogOf("about")})
-	c := startSession(t, oldD, g.switcher(exe))
-	c.handshake()
-	stayed(t, g)
-	exe.set(stamp{}, fs.ErrNotExist)
-	stayed(t, g)
-	id, line := c.callLine("about")
-	c.write(line)
-	c.await("the call", answerTo(id))
-	exe.set(oldBuild, nil)
-	stayed(t, g)
-	if !ran(oldD, "about") {
-		t.Fatal("the old server did not answer")
-	}
-}
-
 func tried(t *testing.T, g *rig) {
 	t.Helper()
 	wait.Recv(t, "a try of the new executable", g.tried)
-}
-
-func TestAFailedStartKeepsTheOldServer(t *testing.T) {
-	oldD := &fakeDaemon{catalog: catalogOf("about")}
-	newD := &fakeDaemon{catalog: catalogOf("about", "mail.read")}
-	exe := &fakeExe{st: oldBuild}
-	g := newRig(t, newD)
-	g.failing(true)
-	c := startSession(t, oldD, g.switcher(exe))
-	c.handshake()
-	exe.set(newBuild, nil)
-	g.lookUntil("a try of the new executable", func() bool { return g.starts.Load() >= 1 })
-	id, line := c.callLine("about")
-	c.write(line)
-	c.await("the call", answerTo(id))
-	if !ran(oldD, "about") {
-		t.Fatal("the old server did not go on serving")
-	}
-	g.lookUntil("a try again later", func() bool { return g.starts.Load() >= 2 })
-	g.failing(false)
-	g.lookUntil("the tools' change", func() bool { return c.saw(isToolsChange) })
-	if got := c.toolNames(); !slices.Equal(got, []string{"about", "mail_read"}) {
-		t.Fatalf("after the retry the tools are %v", got)
-	}
-}
-
-func TestANewExecutableThatHangsDoesNotHoldTheClient(t *testing.T) {
-	oldD := &fakeDaemon{catalog: catalogOf("about")}
-	exe := &fakeExe{st: oldBuild}
-	g := newRig(t, &fakeDaemon{catalog: catalogOf("about")})
-	g.hang = make(chan struct{})
-	defer close(g.hang)
-	c := startSession(t, oldD, g.switcher(exe))
-	c.handshake()
-	exe.set(newBuild, nil)
-	g.look()
-	tried(t, g)
-	// The try hangs until the test ends: a call held by it is never answered.
-	id, line := c.callLine("about")
-	c.write(line)
-	c.await("the call while the new executable hangs", answerTo(id))
-	if !ran(oldD, "about") {
-		t.Fatal("the old server did not answer")
-	}
-}
-
-func TestANewExecutableIsGivenUpAfterSoManyTries(t *testing.T) {
-	exe := &fakeExe{st: oldBuild}
-	g := newRig(t, &fakeDaemon{catalog: catalogOf("about")})
-	g.failing(true)
-	sw := g.switcher(exe)
-	sw.tries = 3
-	c := startSession(t, &fakeDaemon{catalog: catalogOf("about")}, sw)
-	c.handshake()
-	exe.set(newBuild, nil)
-	g.lookUntil("three failed tries", func() bool { return g.outcomes.Load() >= 3 })
-	// The look after the third outcome counts it; the one after that would start a fourth try.
-	g.looked()
-	g.looked()
-	if n := g.starts.Load(); n != 3 {
-		t.Fatalf("the new executable was tried %d times, want 3", n)
-	}
-	// Another new file is tried afresh.
-	exe.set(stamp{{ok: true, ino: 3, size: 130, mod: 3}}, nil)
-	g.lookUntil("a try of another new file", func() bool { return g.starts.Load() == 4 })
-}
-
-func TestNoMoveWhileALineTooLongIsPassedOn(t *testing.T) {
-	oldD := &fakeDaemon{catalog: catalogOf("about")}
-	exe := &fakeExe{st: oldBuild}
-	g := newRig(t, &fakeDaemon{catalog: catalogOf("about")})
-	sw := g.switcher(exe)
-	sw.maxLine = 1 << 10
-	c := startSession(t, oldD, sw)
-	c.handshake()
-	c.id++
-	id := c.id
-	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call",
-		"params": map[string]any{"name": "about", "arguments": map[string]any{}, "_meta": map[string]any{"pad": strings.Repeat("a", 4<<10)}}})
-	c.write(b[:3<<10])
-	c.taken()
-	exe.set(newBuild, nil)
-	stayed(t, g)
-	c.write(append(b[3<<10:], '\n'))
-	c.await("the long call", answerTo(id))
-	if !ran(oldD, "about") {
-		t.Fatal("the long call did not reach the old server whole")
-	}
-	g.moved()
-}
-
-func TestAHandshakeTheNewServerRefusesEndsIt(t *testing.T) {
-	d := &fakeDaemon{catalog: catalogOf("about")}
-	ctx := wait.Context(t)
-	inR, inW := io.Pipe()
-	defer func() { _ = inW.Close() }()
-	var out bytes.Buffer
-	res := resume{Init: []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":"not an object"}` + "\n"),
-		Initialized: []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n")}
-	err := run(ctx, func(ctx context.Context) (*sdk.Server, error) { return newServerWith(ctx, d, passThrough(*d.catalog)) },
-		inR, &out, &res, nil)
-	if err == nil {
-		t.Fatal("a refused handshake was taken")
-	}
-	if out.Len() != 0 {
-		t.Fatalf("the client was sent %q", out.String())
-	}
-}
-
-func TestTheServerSaysItsToolsMayChange(t *testing.T) {
-	s := serveStdio(t, &fakeDaemon{catalog: &protocol.Catalog{}})
-	m := s.send("initialize", map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{},
-		"clientInfo": map[string]any{"name": "test", "version": "1"}})
-	res, _ := m["result"].(map[string]any)
-	caps, _ := res["capabilities"].(map[string]any)
-	tools, _ := caps["tools"].(map[string]any)
-	if tools["listChanged"] != true {
-		t.Fatalf("capabilities %v do not offer the tools' change", caps)
-	}
-}
-
-func TestASessionIsHandedOverWhole(t *testing.T) {
-	r := resume{Init: []byte(`{"jsonrpc":"2.0","id":"a","method":"initialize","params":{}}` + "\n"),
-		Initialized: []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n"), Carry: []byte(`{"jsonrpc":"2.0","id":7,"me`),
-		Children: []int{42}}
-	line, err := r.line()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.IndexByte(line, '\n') != len(line)-1 {
-		t.Fatal("a handover is not one line")
-	}
-	got, ok := decodeResume(line)
-	if !ok || !bytes.Equal(got.Init, r.Init) || !bytes.Equal(got.Initialized, r.Initialized) || !bytes.Equal(got.Carry, r.Carry) ||
-		!slices.Equal(got.Children, r.Children) {
-		t.Fatalf("handed over %+v, want %+v", got, r)
-	}
-	env := withHandover([]string{"HOME=/x", handoverEnv + "=fd:9"}, "stdin")
-	if !slices.Equal(env, []string{"HOME=/x", handoverEnv + "=stdin"}) {
-		t.Fatalf("the environment is %v", env)
-	}
 }
 
 // classifySeeds are FuzzClassify's seeds, run as unit cases by TestClassifySeeds.
@@ -767,10 +484,6 @@ func classifySeeds(_ testing.TB, add func(b []byte)) {
 	add([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`))
 	add([]byte(`[{"id":"x"},{"method":"m"},1]`))
 	add([]byte(`{"id":{"a":1},"error":null}`))
-}
-
-func TestClassifySeeds(t *testing.T) {
-	classifySeeds(t, func(b []byte) { checkClassify(t, b) })
 }
 
 func checkClassify(t *testing.T, b []byte) {
@@ -790,10 +503,6 @@ func decodeResumeSeeds(_ testing.TB, add func(v []byte)) {
 	add([]byte("{}"))
 }
 
-func TestDecodeResumeSeeds(t *testing.T) {
-	decodeResumeSeeds(t, func(v []byte) { checkDecodeResume(t, v) })
-}
-
 func checkDecodeResume(t *testing.T, v []byte) {
 	r, ok := decodeResume(v)
 	if !ok {
@@ -805,5 +514,604 @@ func checkDecodeResume(t *testing.T, v []byte) {
 	}
 	if _, ok := decodeResume(again); !ok {
 		t.Fatal("a session read once does not read again")
+	}
+}
+
+// fakeConn is one connection to a fake daemon: it ends (Done) when the daemon goes, and a call
+// over an ended one fails as a broken pipe does.
+type fakeConn struct {
+	*fakeDaemon
+	done   chan struct{}
+	once   sync.Once
+	closed bool
+	// breakOn ends the connection while a call of this command runs, after the daemon saw it.
+	breakOn string
+	// gone is a daemon gone before its connection's end was seen: a call fails before it is sent.
+	gone bool
+}
+
+var errGone = fmt.Errorf("%w: write unix ->daemon.sock: write: broken pipe", client.ErrNotSent)
+
+func (c *fakeConn) Catalog(ctx context.Context) (protocol.Catalog, error) {
+	if c.gone {
+		return protocol.Catalog{}, errGone
+	}
+	return c.fakeDaemon.Catalog(ctx)
+}
+
+func (c *fakeConn) Settings(ctx context.Context, req protocol.SettingsRequest) (protocol.SettingsResponse, error) {
+	if c.gone {
+		return protocol.SettingsResponse{}, errGone
+	}
+	return c.fakeDaemon.Settings(ctx, req)
+}
+
+func newFakeConn(d *fakeDaemon) *fakeConn { return &fakeConn{fakeDaemon: d, done: make(chan struct{})} }
+
+func (c *fakeConn) Done() <-chan struct{} { return c.done }
+
+func (c *fakeConn) end() { c.once.Do(func() { close(c.done) }) }
+
+func (c *fakeConn) Close() error { c.closed = true; c.end(); return nil }
+
+func (c *fakeConn) Run(ctx context.Context, req protocol.CommandRequest, on func(protocol.Event)) (protocol.Event, error) {
+	select {
+	case <-c.done:
+		return protocol.Event{}, errors.New("write unix ->daemon.sock: write: broken pipe")
+	default:
+	}
+	if c.gone {
+		return protocol.Event{}, errGone
+	}
+	if req.Command == c.breakOn {
+		_, _ = c.fakeDaemon.Run(ctx, req, on)
+		c.end()
+		return protocol.Event{}, errors.New("peer disconnected before response")
+	}
+	return c.fakeDaemon.Run(ctx, req, on)
+}
+
+// dialer hands out connections to one fake daemon, counting the dials.
+type dialer struct {
+	d     *fakeDaemon
+	mu    sync.Mutex
+	conns []*fakeConn
+	fail  error
+	// breakOn is set on every connection it makes.
+	breakOn string
+}
+
+func (x *dialer) dial(context.Context) (conn, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.fail != nil {
+		return nil, x.fail
+	}
+	c := newFakeConn(x.d)
+	c.breakOn = x.breakOn
+	x.conns = append(x.conns, c)
+	return c, nil
+}
+
+func (x *dialer) count() int {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return len(x.conns)
+}
+
+func found() *fakeDaemon {
+	return &fakeDaemon{answer: func(protocol.CommandRequest) protocol.Event {
+		return protocol.Event{Type: protocol.TypeResult, JobID: "j1", Answer: "Found.", Payload: json.RawMessage(`{"messages":[]}`)}
+	}}
+}
+
+func logLines(t *testing.T, path string) []string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+}
+
+// endsPromptly runs a session on in, ends its context once it waits for input, and fails when
+// the session does not end then: its wait for input runs an hour, and nothing comes on in.
+func endsPromptly(t *testing.T, in io.Reader) {
+	t.Helper()
+	d := &fakeDaemon{catalog: catalogOf("about")}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	waiting := make(chan struct{}, 1)
+	sw := &switcher{interval: time.Hour, stat: func() (stamp, error) { return stamp{}, fs.ErrNotExist },
+		onWait: func() {
+			select {
+			case waiting <- struct{}{}:
+			default:
+			}
+		}}
+	outR, outW := io.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, outR) }()
+	defer func() { _ = outR.Close() }()
+	cat, _ := d.Catalog(ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, func(ctx context.Context) (*sdk.Server, error) { return newServerWith(ctx, d, passThrough(cat)) },
+			in, outW, nil, sw)
+	}()
+	wait.Recv(t, "the session to wait for input", waiting)
+	cancel()
+	wait.Recv(t, "the session to end once stopped", done)
+}
+
+// A session on a replaced executable: the old build keeps serving while the new one is tried and
+// only the session itself decides when to move, never in the middle of a call or of a line; then
+// the new build has the client's handshake, what was read so far and every later call, and the
+// client is told once that the tools may have changed.
+func TestTheSessionFollowsTheExecutable(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	letGo := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(letGo)
+	oldD := &fakeDaemon{catalog: catalogOf("about", "mail.read"), answer: func(req protocol.CommandRequest) protocol.Event {
+		if req.Command == "mail.read" {
+			select {
+			case <-release:
+			case <-wait.Timeout():
+			}
+		}
+		return protocol.Event{Type: protocol.TypeResult, JobID: "j1", Answer: "Done."}
+	}}
+	newD := &fakeDaemon{catalog: catalogOf("about", "mail.read", "mail.search")}
+	exe := &fakeExe{st: oldBuild}
+	g := newRig(t, newD)
+	hang := make(chan struct{})
+	hangOpen := sync.OnceFunc(func() { close(hang) })
+	t.Cleanup(hangOpen)
+	logPath := filepath.Join(t.TempDir(), "mcp.log")
+	sw := g.switcher(exe)
+	sw.maxLine, sw.tries = 1<<10, 3
+	sw.say = moveLog(logPath, 1<<20)
+	c := startSession(t, oldD, sw)
+	callAbout := func(what string) {
+		t.Helper()
+		id, line := c.callLine("about")
+		c.write(line)
+		c.await(what, answerTo(id))
+	}
+
+	if !t.Run("the session starts on the old build and says what it watches", func(t *testing.T) {
+		c.handshake()
+		if got := c.toolNames(); !slices.Equal(got, []string{"about", "mail_read"}) {
+			t.Fatalf("the old build offers %v", got)
+		}
+		if lines := logLines(t, logPath); len(lines) == 0 {
+			t.Error("the session said nothing of the executable it watches")
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("an executable that is unchanged or missing is not tried", func(t *testing.T) {
+		stayed(t, g)
+		exe.set(stamp{}, fs.ErrNotExist)
+		stayed(t, g)
+		exe.set(oldBuild, nil)
+		stayed(t, g)
+		callAbout("a call on the old build")
+	}) {
+		return
+	}
+
+	if !t.Run("a start that fails keeps the old build, and is given up after three tries", func(t *testing.T) {
+		g.failing(true)
+		exe.set(newBuild, nil)
+		g.lookUntil("a try of the new executable", func() bool { return g.starts.Load() >= 1 })
+		callAbout("a call while the new executable fails")
+		g.lookUntil("three failed tries", func() bool { return g.outcomes.Load() >= 3 })
+		g.looked()
+		g.looked()
+		if n := g.starts.Load(); n != 3 {
+			t.Fatalf("the new executable was tried %d times, want 3", n)
+		}
+		if len(g.committed) > 0 {
+			t.Fatal("moved to an executable that never started")
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("another new file is tried afresh, and a start that hangs holds no call", func(t *testing.T) {
+		g.failing(false)
+		g.mu.Lock()
+		g.hang = hang
+		g.mu.Unlock()
+		exe.set(stamp{{ok: true, ino: 3, size: 130, mod: 3}}, nil)
+		g.lookUntil("a try of another new file", func() bool { return g.starts.Load() == 4 })
+		callAbout("a call while the new executable hangs")
+		if len(g.committed) > 0 {
+			t.Fatal("moved to an executable that has not started")
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a call in flight and a line half read each hold the move", func(t *testing.T) {
+		id := c.request("tools/call", map[string]any{"name": "mail_read", "arguments": map[string]any{"id": "m1"}})
+		wait.Until(t, "the call to reach the old build", func() bool { return ran(oldD, "mail.read") })
+		hangOpen()
+		wait.Recv(t, "the try of the new executable", g.ready)
+		g.looked()
+		if len(g.committed) > 0 {
+			t.Fatal("moved with a call in flight")
+		}
+		c.id++
+		long := c.id
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": long, "method": "tools/call",
+			"params": map[string]any{"name": "about", "arguments": map[string]any{}, "_meta": map[string]any{"pad": strings.Repeat("a", 4<<10)}}})
+		c.write(b[:3<<10])
+		c.taken()
+		letGo()
+		if m := c.await("the call in flight", answerTo(id)); m["result"] == nil {
+			t.Fatalf("the call in flight was answered %v", m)
+		}
+		g.looked()
+		if len(g.committed) > 0 {
+			t.Fatal("moved with a line longer than the session holds half passed on")
+		}
+		c.write(append(b[3<<10:], '\n'))
+		c.await("the long call", answerTo(long))
+	}) {
+		return
+	}
+
+	if !t.Run("the move carries the handshake and the line read so far, and the new build answers it", func(t *testing.T) {
+		const initID = 1 // the handshake's initialize, the first request
+		id, line := c.callLine("mail_search")
+		half := len(line) / 2
+		c.write(line[:half])
+		c.taken()
+		r := g.moved()
+		if !bytes.Equal(r.Init, c.init) || !bytes.Equal(r.Initialized, c.done) || !bytes.Equal(r.Carry, line[:half]) {
+			t.Fatalf("handed over %q, %q and %q", r.Init, r.Initialized, r.Carry)
+		}
+		c.await("the tools' change", isToolsChange)
+		c.write(line[half:])
+		c.await("the call", answerTo(id))
+		if ran(oldD, "mail.search") || !ran(newD, "mail.search") {
+			t.Fatal("the call was not run by the new build")
+		}
+		if got := c.toolNames(); !slices.Equal(got, []string{"about", "mail_read", "mail_search"}) {
+			t.Fatalf("after the move the tools are %v", got)
+		}
+		changes := 0
+		for _, m := range c.seen {
+			if isToolsChange(m) {
+				changes++
+			}
+		}
+		if n := c.answers(initID); n != 1 || changes != 1 {
+			t.Fatalf("initialize answered %d times and the tools' change told %d times, want once each", n, changes)
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("every step of the move was written to the log, in order, by the owner alone", func(t *testing.T) {
+		lines := logLines(t, logPath)
+		if len(lines) < 3 {
+			t.Fatalf("the log holds %q", lines)
+		}
+		for _, l := range lines {
+			if _, err := time.Parse(time.RFC3339Nano, strings.Fields(l)[0]); err != nil {
+				t.Errorf("a step without when it happened: %q", l)
+			}
+		}
+		if info, err := os.Stat(logPath); err != nil || info.Mode().Perm() != 0o600 {
+			t.Errorf("the log is %v (%v), want the owner's alone", info, err)
+		}
+	}) {
+		return
+	}
+}
+
+// A call is what moves a session that is waiting for nothing: the call that comes while a new
+// executable is ready, and the answer of the call before it still being written, wait for the
+// answer and then go to the new build.
+func TestACallMovesTheSession(t *testing.T) {
+	oldD := &fakeDaemon{catalog: catalogOf("about")}
+	newD := &fakeDaemon{catalog: catalogOf("about", "mail.read")}
+	exe := &fakeExe{st: oldBuild}
+	g := newRig(t, newD)
+	release := make(chan struct{})
+	var once sync.Once
+	letGo := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(letGo)
+	c := startSessionOut(t, oldD, g.switcher(exe), func(w io.Writer) io.Writer { return &heldOut{w: w, id: 2, release: release} })
+	c.handshake()
+	var second int
+	var line2 []byte
+
+	if !t.Run("the first call after a new file is answered by the old build while it is tried", func(t *testing.T) {
+		exe.set(newBuild, nil)
+		first, line := c.callLine("about")
+		if first != 2 {
+			t.Fatalf("the first call is %d, the held answer is to 2", first)
+		}
+		c.write(line)
+		c.await("the first call", answerTo(first))
+		tried(t, g)
+		wait.Recv(t, "the try of the new executable", g.ready)
+		if !ran(oldD, "about") || len(g.committed) > 0 {
+			t.Fatal("the old build did not answer, or the session moved")
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("the next call waits for the answer still being written, then goes to the new build", func(t *testing.T) {
+		second, line2 = c.callLine("mail_read")
+		c.write(line2)
+		wait.Recv(t, "the session to find the answer still being written", g.heldByAnswer)
+		letGo()
+		r := received(t, g)
+		if !bytes.HasPrefix(r.Carry, line2) {
+			t.Fatalf("carried %q, want the call", r.Carry)
+		}
+		c.await("the call", answerTo(second))
+		if ran(oldD, "mail.read") || !ran(newD, "mail.read") {
+			t.Fatal("the call was not run by the new build")
+		}
+		c.await("the tools' change", isToolsChange)
+	}) {
+		return
+	}
+}
+
+// A session handed over, and one that is not: a handshake the new build refuses ends it before
+// the client hears anything, the handover is one line that reads back whole, the server says its
+// tools may change, and a session on any input ends when stopped.
+func TestASessionIsHandedOverAndEnds(t *testing.T) {
+	if !t.Run("a handshake the new build refuses ends the session, and the client is sent nothing", func(t *testing.T) {
+		d := &fakeDaemon{catalog: catalogOf("about")}
+		inR, inW := io.Pipe()
+		t.Cleanup(func() { _ = inW.Close() })
+		var out bytes.Buffer
+		res := resume{Init: []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":"not an object"}` + "\n"),
+			Initialized: []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n")}
+		err := run(wait.Context(t), func(ctx context.Context) (*sdk.Server, error) { return newServerWith(ctx, d, passThrough(*d.catalog)) }, inR, &out, &res, nil)
+		if err == nil || out.Len() != 0 {
+			t.Fatalf("a refused handshake: error %v, the client was sent %q", err, out.String())
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a handover is one line that reads back whole, and names where the next process reads it", func(t *testing.T) {
+		r := resume{Init: []byte(`{"jsonrpc":"2.0","id":"a","method":"initialize","params":{}}` + "\n"),
+			Initialized: []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n"), Carry: []byte(`{"jsonrpc":"2.0","id":7,"me`), Children: []int{42}}
+		line, err := r.line()
+		if err != nil || bytes.IndexByte(line, '\n') != len(line)-1 {
+			t.Fatalf("a handover is not one line (%v)", err)
+		}
+		got, ok := decodeResume(line)
+		if !ok || !bytes.Equal(got.Init, r.Init) || !bytes.Equal(got.Initialized, r.Initialized) || !bytes.Equal(got.Carry, r.Carry) || !slices.Equal(got.Children, r.Children) {
+			t.Fatalf("handed over %+v, want %+v", got, r)
+		}
+		if env := withHandover([]string{"HOME=/x", handoverEnv + "=fd:9"}, "stdin"); !slices.Equal(env, []string{"HOME=/x", handoverEnv + "=stdin"}) {
+			t.Fatalf("the environment is %v", env)
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("the server says its tools may change, so a client asks again after a move", func(t *testing.T) {
+		s := serveStdio(t, &fakeDaemon{catalog: &protocol.Catalog{}})
+		m := s.send("initialize", map[string]any{"protocolVersion": "2025-06-18", "capabilities": map[string]any{}, "clientInfo": map[string]any{"name": "test", "version": "1"}})
+		res, _ := m["result"].(map[string]any)
+		caps, _ := res["capabilities"].(map[string]any)
+		if tools, _ := caps["tools"].(map[string]any); tools["listChanged"] != true {
+			t.Fatalf("capabilities %v do not offer the tools' change", caps)
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a session ends promptly when stopped, whatever its input", func(t *testing.T) {
+		inR, inW := io.Pipe()
+		t.Cleanup(func() { _ = inW.Close() })
+		endsPromptly(t, io.MultiReader(bytes.NewReader(nil), inR))
+	}) {
+		return
+	}
+}
+
+// The session follows a daemon that restarts: a call is dialled again on a new connection, what
+// was only read is asked again and what was sent is never repeated once the daemon may have had
+// it, a daemon that stays down or cannot be used says so, and the catalog of the daemon reached
+// is the one answers are framed by.
+func TestTheSessionFollowsTheDaemon(t *testing.T) {
+	d := found()
+	x := &dialer{d: d}
+	r, err := newRedialer(context.Background(), x.dial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := connect(t, r)
+	last := func() *fakeConn { x.mu.Lock(); defer x.mu.Unlock(); return x.conns[len(x.conns)-1] }
+	set := func(f func()) { x.mu.Lock(); defer x.mu.Unlock(); f() }
+	search := func() *sdk.CallToolResult { return call(t, cs, "mail_search", map[string]any{"query": "x"}) }
+	send := func() *sdk.CallToolResult {
+		return call(t, cs, "mail_write", map[string]any{"to": "anna@example.org", "send": true})
+	}
+	// freshConnection ends the daemon's connection and has the next call that dials do so now,
+	// so that connection is the one made with the dialer's present settings.
+	freshConnection := func() {
+		last().end()
+		if _, err := r.Catalog(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writes := func() int { return len(d.sentTo("mail.write")) }
+
+	if !t.Run("a daemon restarted between two calls is dialled again, and the old connection let go", func(t *testing.T) {
+		if res := search(); res.IsError {
+			t.Fatalf("first call: %s", text(res))
+		}
+		first := last()
+		first.end()
+		if res := search(); res.IsError {
+			t.Fatalf("after the restart: %s", text(res))
+		}
+		if x.count() != 2 || !first.closed {
+			t.Errorf("dials %d, old closed %v", x.count(), first.closed)
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a daemon gone before its end was seen is dialled again by a send, the catalog and the settings, the send run once", func(t *testing.T) {
+		old, dials := last(), x.count()
+		old.gone = true
+		if res := send(); res.IsError || writes() != 1 || x.count() != dials+1 || !old.closed {
+			t.Fatalf("answer %q, mail.write ran %d times, dials %d, old closed %v", text(res), writes(), x.count()-dials, old.closed)
+		}
+		last().gone = true
+		if _, err := r.Catalog(context.Background()); err != nil || x.count() != dials+2 {
+			t.Errorf("catalog: %v, dials %d", err, x.count()-dials)
+		}
+		last().gone = true
+		if _, err := r.Settings(context.Background(), protocol.SettingsRequest{Operation: protocol.SettingsGet}); err != nil || x.count() != dials+3 {
+			t.Errorf("settings: %v, dials %d", err, x.count()-dials)
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a read that broke half way is asked again on a new connection", func(t *testing.T) {
+		set(func() { x.breakOn = "mail.search" })
+		freshConnection()
+		set(func() { x.breakOn = "" })
+		dials := x.count()
+		if res := search(); res.IsError || x.count() != dials+1 {
+			t.Errorf("answer %q, dials %d", text(res), x.count()-dials)
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a send that broke after the daemon had it is not known, and not sent again", func(t *testing.T) {
+		set(func() { x.breakOn = "mail.write" })
+		freshConnection()
+		set(func() { x.breakOn = "" })
+		before := writes()
+		res := send()
+		if !res.IsError || !strings.Contains(text(res), "not known") || writes() != before+1 {
+			t.Errorf("answer %q, mail.write ran %d times", text(res), writes()-before)
+		}
+		if res := search(); res.IsError {
+			t.Errorf("the next call: %s", text(res))
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a send sent again over a connection known gone and broken after it was sent is not known either", func(t *testing.T) {
+		last().gone = true
+		set(func() { x.breakOn = "mail.write" })
+		before := writes()
+		if _, err := r.Run(context.Background(), protocol.CommandRequest{Command: "mail.write"}, nil); !errors.Is(err, errUnknownOutcome) {
+			t.Errorf("run: %v", err)
+		}
+		set(func() { x.breakOn = "" })
+		if writes() != before+1 {
+			t.Errorf("mail.write ran %d times", writes()-before)
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a daemon that is not up yet says so, and one this server cannot use says that", func(t *testing.T) {
+		last().end()
+		set(func() { x.fail = errors.New("no daemon") })
+		if res := search(); !res.IsError || !strings.Contains(text(res), "no daemon") {
+			t.Errorf("answer %s", text(res))
+		}
+		set(func() { x.fail = fmt.Errorf("%w: client 0.3.0, daemon 0.2.3", client.ErrMismatch) })
+		if _, err := r.Run(context.Background(), protocol.CommandRequest{Command: "mail.search"}, nil); !errors.Is(err, client.ErrMismatch) {
+			t.Errorf("run: %v", err)
+		}
+		set(func() { x.fail = nil })
+		if res := search(); res.IsError {
+			t.Errorf("after it came up: %s", text(res))
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a restarted daemon may be a newer one: its catalog is read anew, and answers are framed by it", func(t *testing.T) {
+		newer := testCatalog
+		newer.Commands = slices.Clone(newer.Commands)
+		for i := range newer.Commands {
+			if newer.Commands[i].Name == "mail.search" {
+				newer.Commands[i].Class = protocol.ClassChange
+				newer.Commands[i].Trusted = []string{"id", "subject"}
+			}
+		}
+		d.mu.Lock()
+		d.catalog = &newer
+		d.answer = func(protocol.CommandRequest) protocol.Event {
+			return protocol.Event{Type: protocol.TypeResult, JobID: "j1", Payload: json.RawMessage(`{"messages":[{"id":"m1","subject":"Hi"}]}`)}
+		}
+		d.mu.Unlock()
+		last().end()
+		if res := search(); !strings.Contains(text(res), `"subject": "Hi"`) {
+			t.Errorf("answer %s", text(res))
+		}
+		// A search is a change now, so one that breaks on the new connection is not asked again.
+		set(func() { x.breakOn = "mail.search" })
+		freshConnection()
+		if _, err := r.Run(context.Background(), protocol.CommandRequest{Command: "mail.search"}, nil); !errors.Is(err, errUnknownOutcome) {
+			t.Errorf("a change asked again after a restart: %v", err)
+		}
+		if r.redialled() == nil {
+			t.Error("the server is not given the new catalog")
+		}
+	}) {
+		return
+	}
+}
+
+// The move log: each step of a move is written with when and by which process, a log is turned
+// over at its limit with the earlier steps kept beside it, and a missing home is never made.
+func TestTheMoveLogKeepsTheSteps(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mcp.log")
+	if !t.Run("a log turns over at its limit and keeps the earlier steps beside it", func(t *testing.T) {
+		say := moveLog(path, 2<<10)
+		for i := range 60 {
+			say(fmt.Sprintf("step %02d %s", i, strings.Repeat("x", 40)))
+		}
+		info, err := os.Stat(path)
+		if err != nil || info.Size() > 2<<10 {
+			t.Fatalf("the log is %v (%v), past its limit of 2 KiB", info, err)
+		}
+		if _, err := os.Stat(path + ".1"); err != nil {
+			t.Fatalf("the earlier steps were not kept beside it: %v", err)
+		}
+		lines := logLines(t, path)
+		if last := lines[len(lines)-1]; !strings.Contains(last, "step 59") {
+			t.Errorf("the last step is %q", last)
+		}
+	}) {
+		return
+	}
+	if !t.Run("no log is made where there is no home", func(t *testing.T) {
+		missing := filepath.Join(dir, "absent")
+		moveLog(filepath.Join(missing, "mcp.log"), 1<<20)("one")
+		if _, err := os.Stat(missing); !os.IsNotExist(err) {
+			t.Fatalf("the missing home was made: %v", err)
+		}
+	}) {
+		return
 	}
 }

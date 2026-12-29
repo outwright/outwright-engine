@@ -9,6 +9,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -160,11 +161,11 @@ func (s *Store) DeleteFolder(ctx context.Context, id model.FolderID) error {
 // subfolders go in groups, each with the changes queued for it, so the folders go after in one
 // short write. A folder DeleteFolder refuses keeps its mail.
 func (s *Store) dropTreeMail(ctx context.Context, id model.FolderID) error {
-	f, err := editable(ctx, s.db, id)
+	f, err := editable(ctx, s.readDB(ctx), id)
 	if err != nil {
 		return err
 	}
-	tree, err := subtree(ctx, s.db, f)
+	tree, err := subtree(ctx, s.readDB(ctx), f)
 	if err != nil {
 		return wrap("delete folder", err)
 	}
@@ -214,7 +215,7 @@ func completeRefused(ctx context.Context, tx execer, completing int64, told *Fol
 // FolderRefusals is the refusals the owner has not seen, of the account ("": every account's), by
 // account.
 func (s *Store) FolderRefusals(ctx context.Context, account model.AccountID) ([]FolderRefusal, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT account, change, name, gave_up FROM folder_refusal
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT account, change, name, gave_up FROM folder_refusal
 		WHERE ? = '' OR account = ? ORDER BY account`, string(account), string(account))
 	if err != nil {
 		return nil, wrap("folder refusals", err)
@@ -252,7 +253,7 @@ func (s *Store) DismissFolderRefusal(ctx context.Context, change int64) (bool, e
 // FolderChangesWaiting is the accounts ("": of every account, else only that one) with a folder
 // change waiting for the server.
 func (s *Store) FolderChangesWaiting(ctx context.Context, account model.AccountID) ([]model.AccountID, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT account, action FROM pending_action
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT account, action FROM pending_action
 		WHERE json_extract(action, '$.kind') IN (?, ?, ?) AND (? = '' OR account = ?)`,
 		string(model.ActionCreateFolder), string(model.ActionRenameFolder), string(model.ActionDeleteFolder),
 		string(account), string(account))
@@ -677,7 +678,7 @@ func queueFolder(ctx context.Context, tx execer, a model.Action, account model.A
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO pending_action (account, action, source_folder, source_uid) VALUES (?, ?, ?, 0)`,
-		string(account), data, int64(a.Folder))
+	_, err = tx.ExecContext(ctx, `INSERT INTO pending_action (account, action, source_folder, source_uid, queued_at)
+		VALUES (?, ?, ?, 0, ?)`, string(account), data, int64(a.Folder), time.Now().UnixNano())
 	return err
 }

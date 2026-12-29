@@ -28,12 +28,12 @@ type Store interface {
 	SetDefaultAccount(ctx context.Context, id model.AccountID) error
 	Notifies(ctx context.Context, id model.AccountID) (bool, error)
 	SetNotifies(ctx context.Context, id model.AccountID, on bool) error
-	SyncWindowDays(ctx context.Context) (int, error)
-	SetSyncWindowDays(ctx context.Context, days int) error
-	FetchAhead(ctx context.Context) (model.FetchAhead, error)
-	SetFetchAheadOn(ctx context.Context, on bool) error
-	SetFetchAheadOnMetered(ctx context.Context, on bool) error
-	SetFetchAheadMessageMB(ctx context.Context, mb int) error
+	SyncWindowDays(ctx context.Context, account model.AccountID) (int, error)
+	SetSyncWindowDays(ctx context.Context, account model.AccountID, days int) error
+	FetchAhead(ctx context.Context, account model.AccountID) (model.FetchAhead, error)
+	SetFetchAheadOn(ctx context.Context, account model.AccountID, on bool) error
+	SetFetchAheadOnMetered(ctx context.Context, account model.AccountID, on bool) error
+	SetFetchAheadMessageMB(ctx context.Context, account model.AccountID, mb int) error
 	SetFetchAheadTotalMB(ctx context.Context, mb int) error
 }
 
@@ -306,54 +306,60 @@ func textOf(v json.RawMessage) string {
 	return text
 }
 
-// addMailKept adds the settings of what mail is kept here: the sync window, and the bodies fetched
-// ahead of being opened (on or off, on a metered connection too, and their limits).
+// addMailKept adds the settings of what mail is kept here: each account's sync window and how its
+// bodies are fetched ahead of being opened (on or off, on a metered connection too, the largest
+// message; L184), and the device's space for the bodies held.
 func addMailKept(r *Registry, st Store) {
-	ahead := func(ctx context.Context) (model.FetchAhead, error) { return st.FetchAhead(ctx) }
-	number := func(name, title string, deflt int, choices []int, get func(context.Context) (int, error),
-		set func(context.Context, int) error, unit string) {
+	number := func(name, title, group string, perAccount bool, deflt int, choices []int,
+		get func(context.Context, model.AccountID) (int, error), set func(context.Context, model.AccountID, int) error, unit string) {
 		offered := make([]Choice, 0, len(choices))
 		for _, n := range choices {
 			offered = append(offered, Choice{Value: strconv.Itoa(n), Title: strconv.Itoa(n) + " " + unit})
 		}
 		r.Add(Setting{
-			Name: name, Title: title, Group: groupMail, Control: Select,
+			Name: name, PerAccount: perAccount, Title: title, Group: group, Control: Select,
 			Default: json.RawMessage(strconv.Quote(strconv.Itoa(deflt))),
 			Choices: staticChoices(offered...),
-			Get: func(ctx context.Context, _ model.AccountID) (any, error) {
-				n, err := get(ctx)
+			Get: func(ctx context.Context, id model.AccountID) (any, error) {
+				n, err := get(ctx, id)
 				return strconv.Itoa(n), err
 			},
-			Set: func(ctx context.Context, _ model.AccountID, v json.RawMessage, _ Confirm) error {
+			Set: func(ctx context.Context, id model.AccountID, v json.RawMessage, _ Confirm) error {
 				n, err := strconv.Atoi(textOf(v))
 				if err != nil {
 					return errors.New("the value is a whole number, in quotes")
 				}
-				return set(ctx, n)
+				return set(ctx, id, n)
 			},
 		})
 	}
-	toggle := func(name, title string, get func(model.FetchAhead) bool, set func(context.Context, bool) error) {
+	toggle := func(name, title string, get func(model.FetchAhead) bool, set func(context.Context, model.AccountID, bool) error) {
 		r.Add(Setting{
-			Name: name, Title: title, Group: groupMail, Control: Toggle, Default: json.RawMessage("true"),
-			Get: func(ctx context.Context, _ model.AccountID) (any, error) {
-				f, err := ahead(ctx)
+			Name: name, PerAccount: true, Title: title, Group: groupAccounts, Control: Toggle, Default: json.RawMessage("true"),
+			Get: func(ctx context.Context, id model.AccountID) (any, error) {
+				f, err := st.FetchAhead(ctx, id)
 				return get(f), err
 			},
-			Set: func(ctx context.Context, _ model.AccountID, v json.RawMessage, _ Confirm) error {
-				return set(ctx, boolOf(v))
+			Set: func(ctx context.Context, id model.AccountID, v json.RawMessage, _ Confirm) error {
+				return set(ctx, id, boolOf(v))
 			},
 		})
 	}
-	number("sync_window_days", "Mail kept in step", model.DefaultSyncWindowDays,
+	number("sync_window_days", "Mail kept in sync", groupAccounts, true, model.DefaultSyncWindowDays,
 		[]int{7, 14, 30, 60, 90, 180, 365, 730, 1825, model.MaxSyncWindowDays}, st.SyncWindowDays, st.SetSyncWindowDays, "days")
 	toggle("fetch_ahead", "Download messages ahead", func(f model.FetchAhead) bool { return f.On }, st.SetFetchAheadOn)
 	toggle("fetch_ahead_metered", "Download ahead on mobile data", func(f model.FetchAhead) bool { return f.OnMetered },
 		st.SetFetchAheadOnMetered)
-	number("fetch_ahead_message_mb", "Largest message downloaded ahead", model.DefaultFetchAheadMessageMB,
+	number("fetch_ahead_message_mb", "Largest message downloaded ahead", groupAccounts, true, model.DefaultFetchAheadMessageMB,
 		[]int{1, 2, 5, 10, 25, 50, model.MaxFetchAheadMessageMB},
-		func(ctx context.Context) (int, error) { f, err := ahead(ctx); return f.MessageMB, err }, st.SetFetchAheadMessageMB, "MB")
-	number("fetch_ahead_total_mb", "Space for messages downloaded ahead", model.DefaultFetchAheadTotalMB,
+		func(ctx context.Context, id model.AccountID) (int, error) {
+			f, err := st.FetchAhead(ctx, id)
+			return f.MessageMB, err
+		}, st.SetFetchAheadMessageMB, "MB")
+	number("fetch_ahead_total_mb", "Space for messages downloaded ahead", groupMail, false, model.DefaultFetchAheadTotalMB,
 		[]int{256, 512, 1024, 2048, 5120, 10240, 20480, 51200},
-		func(ctx context.Context) (int, error) { f, err := ahead(ctx); return f.TotalMB, err }, st.SetFetchAheadTotalMB, "MB")
+		func(ctx context.Context, _ model.AccountID) (int, error) {
+			f, err := st.FetchAhead(ctx, "")
+			return f.TotalMB, err
+		}, func(ctx context.Context, _ model.AccountID, mb int) error { return st.SetFetchAheadTotalMB(ctx, mb) }, "MB")
 }

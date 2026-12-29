@@ -25,7 +25,7 @@
 // AnswerResyncBeforeClosed, WithholdUnselect, StripStartTLS; KeepDovecotLimits (Dovecot's
 // connection and line limits); Identify (ID); OfferMetadata, RefuseMetadataWrites, FailMetadata
 // and ServerMetadata (RFC 5464 server entries);
-// OnAppend (a push script's hook); AcceptPassword; AcceptToken, OfferSASLIR (XOAUTH2);
+// OnAppend (a push script's hook); AcceptPassword; AcceptToken, OfferSASLIR (XOAUTH2), OfferOAuthBearer;
 // OfferCondstoreOnly, OfferNoCondstore, WithholdModSeq, RefuseNextQResyncSelect (RFC 7162);
 // OfferNotify, OfferCompress, OfferESearch, OfferBinary (RFC 5465, 4978, 4731, 3516), with
 // NotifyingSessions and CompressedBytes; AskToWait and ByeAtGreeting (RFC 5530's asks to wait).
@@ -33,6 +33,7 @@ package imapserver
 
 import (
 	"crypto/tls"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -94,6 +95,7 @@ type session struct {
 	// challenge).
 	saslTag         string
 	saslAwaitingAck bool
+	saslBearer      bool // the AUTHENTICATE under way is OAUTHBEARER, not XOAUTH2
 	// commandsLeft is how many more commands are served; -1 for no limit.
 	commandsLeft int
 	enabled      map[string]bool
@@ -145,6 +147,10 @@ type Server struct {
 	// negative, is the RFC822.SIZE it answers for every message (a server's estimate).
 	omitSizes bool
 	sizeAs    int
+	// partSizeAs, when not negative, is the size BODYSTRUCTURE answers for every part (a server
+	// that lies about them); fetchedBytes counts the bytes of the FETCH answers sent.
+	partSizeAs   int
+	fetchedBytes int
 	// ranges is how a range of a whole message is answered: rangesKept, rangesIgnored (the whole
 	// message) or rangesFromStart (from offset 0 whatever was asked); changing makes every range
 	// read come from another making of the message (its bytes past the first 100 changed each
@@ -175,8 +181,11 @@ type Server struct {
 	refusesStores                  bool
 	// permanentFlags is what a SELECT says in PERMANENTFLAGS; nil says nothing. permanentFlagsIn
 	// is what it says in one folder, before permanentFlags.
-	permanentFlags     *string
-	permanentFlagsIn   map[string]string
+	permanentFlags   *string
+	permanentFlagsIn map[string]string
+	// wholeFetches counts each message's FETCHes of its whole body (BODY.PEEK[] or BODY[], not a
+	// range or a part), by its folder's key and UID.
+	wholeFetches       map[string]map[uint32]int
 	refusesQResync     bool
 	resyncBeforeClosed bool
 	offersUnselect     bool
@@ -189,6 +198,9 @@ type Server struct {
 	limitRefusals      int
 	oauthTokens        map[string]string
 	offersSASLIR       bool
+	offersBearer       bool
+	bearerOpenID       string
+	authenticates      int
 	identity           map[string]string
 	idRequests         int
 	appendHandlers     []func(path string, data []byte)
@@ -199,7 +211,9 @@ type Server struct {
 	meta               metadata
 	// gmail: the server is Gmail (BeGmail); objectID: it offers OBJECTID (OfferObjectID).
 	gmail, objectID bool
-	nextEmailID     uint64
+	// hidden are the Gmail folders shown to no IMAP client (HideFromIMAP).
+	hidden      map[string]bool
+	nextEmailID uint64
 	// ext is NOTIFY, COMPRESS=DEFLATE, ESEARCH and BINARY as offered (extensions.go).
 	ext extensions
 
@@ -222,6 +236,12 @@ type Server struct {
 	bodiesHeld bool
 	// searching is how many SEARCHes are being served now, peakSearching the most at once.
 	searching, peakSearching int
+	// afterStartTLS is a line written after the STARTTLS answer, before the handshake
+	// (SendAfterStartTLS).
+	afterStartTLS string
+	// before and beforeVerbs are Before's hook.
+	before      func()
+	beforeVerbs []string
 	// asks is the commands asked to wait (AskToWait), by verb; byes how many more connections
 	// are turned away at the greeting with byeCode (ByeAtGreeting).
 	asks    map[string]*asking
@@ -247,8 +267,10 @@ func Start(t testing.TB, o Options) *Server {
 		sessions:       map[int]*session{},
 		pendingDrop:    -1,
 		sizeAs:         -1,
+		partSizeAs:     -1,
 		nilFrom:        -1,
 		unlisted:       map[string]bool{},
+		hidden:         map[string]bool{},
 		subscribed:     map[string]bool{},
 		refused:        map[string]*refusal{},
 		delimiter:      "/",
@@ -320,6 +342,7 @@ func (s *Server) serve(c *fakes.Conn) {
 		if !ok {
 			return
 		}
+		s.runBefore(command)
 		s.mu.Lock()
 		if sess.commandsLeft == 0 {
 			s.mu.Unlock()
@@ -345,7 +368,7 @@ func (s *Server) serve(c *fakes.Conn) {
 		selected := sess.selected
 		searching := s.startSearch(command)
 		s.mu.Unlock()
-		s.slowAnswer(command, selected)
+		s.slowAnswer(c, command, selected)
 		s.mu.Lock()
 		o := s.handle(id, command)
 		if searching {
@@ -359,6 +382,29 @@ func (s *Server) serve(c *fakes.Conn) {
 			s.holdLogoutEnd(command)
 			return
 		}
+	}
+}
+
+// Before runs f once, as the next command named one of verbs arrives, before it is served: what
+// another client does between two of the client's commands.
+func (s *Server) Before(f func(), verbs ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.before, s.beforeVerbs = f, verbs
+}
+
+// runBefore runs the hook Before set for line, outside the lock.
+func (s *Server) runBefore(line []byte) {
+	s.mu.Lock()
+	f := s.before
+	if cmd, ok := parseCommand(line); !ok || !slices.Contains(s.beforeVerbs, cmd.verb) {
+		f = nil
+	} else if f != nil {
+		s.before = nil
+	}
+	s.mu.Unlock()
+	if f != nil {
+		f()
 	}
 }
 
@@ -540,7 +586,11 @@ func (s *Server) startTLS(id int, tag string) outcome {
 		s.reply(id, tag+" BAD STARTTLS not offered")
 		return keepOpen
 	}
-	s.reply(id, tag+" OK Begin TLS negotiation now")
+	answer := tag + " OK Begin TLS negotiation now"
+	if s.afterStartTLS != "" {
+		answer += "\r\n" + s.afterStartTLS
+	}
+	s.reply(id, answer)
 	cfg := s.opts.STARTTLSConfig
 	return outcome{after: func() bool {
 		sess.out.flush()

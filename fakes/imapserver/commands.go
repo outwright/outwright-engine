@@ -86,7 +86,7 @@ func (s *Server) selectFolder(id int, tag string, arguments []token, resync, wit
 	sess := s.sessions[id]
 	path, ok := firstPath(arguments)
 	f := s.folders[path]
-	if !ok || f == nil {
+	if !ok || f == nil || s.hidden[path] {
 		sess.selected = ""
 		s.reply(id, tag+" NO [NONEXISTENT] No such mailbox")
 		return
@@ -285,6 +285,12 @@ func parseSearch(arguments []token) searchCriteria {
 			wanted, _ := at(index + 2)
 			c.headers = append(c.headers, headerWanted{strings.ToLower(value), strings.ToLower(wanted)})
 			index += 3
+		case "KEYWORD", "UNKEYWORD":
+			if c.flags == nil {
+				c.flags = map[string]bool{}
+			}
+			c.flags[value] = k == "KEYWORD"
+			index += 2
 		case "SEEN", "UNSEEN", "FLAGGED", "UNFLAGGED":
 			if c.flags == nil {
 				c.flags = map[string]bool{}
@@ -427,10 +433,15 @@ func (s *Server) fetch(id int, tag string, arguments []token, byUID bool) {
 				continue
 			} else if item == "RFC822.SIZE" && s.sizeAs >= 0 {
 				parts = append(parts, []byte("RFC822.SIZE "+strconv.Itoa(s.sizeAs)))
+			} else if item == "BODYSTRUCTURE" && s.partSizeAs >= 0 {
+				parts = append(parts, []byte("BODYSTRUCTURE "+structurePart(m.data, 0, s.partSizeAs)))
 			} else if part := s.rangeAnswer(item, m); part != nil {
 				parts = append(parts, part)
 			} else if part := fetchItem(item, m); part != nil {
 				parts = append(parts, part)
+				if item == "BODY.PEEK[]" || item == "BODY[]" {
+					s.countWholeFetch(sess.selected, m.uid)
+				}
 			}
 		}
 		if withModSeq {
@@ -444,6 +455,7 @@ func (s *Server) fetch(id int, tag string, arguments []token, byUID bool) {
 			out = append(out, part...)
 		}
 		out = append(out, ")\r\n"...)
+		s.fetchedBytes += len(out)
 		sess.out.send(out)
 		sent++
 	}
@@ -470,6 +482,10 @@ func (s *Server) storeFlags(id int, tag string, arguments []token, byUID bool) {
 		if text, ok := v.text(); ok {
 			flags[text] = true
 		}
+	}
+	if s.gmail && strings.HasPrefix(mode, "+X-GM-LABELS") {
+		s.addLabels(id, tag, path, matching(set, f, byUID), flags)
+		return
 	}
 	targets := map[uint32]bool{}
 	for _, match := range matching(set, f, byUID) {
@@ -533,7 +549,14 @@ func (s *Server) copy(id int, tag string, arguments []token, byUID, move bool) {
 		s.reply(id, tag+" BAD needs a set and a mailbox")
 		return
 	}
-	if s.folders[destination] == nil {
+	verb := "COPY"
+	if move {
+		verb = "MOVE"
+	}
+	if s.refuses(id, tag, verb, destination) {
+		return
+	}
+	if s.folders[destination] == nil || s.hidden[destination] {
 		s.reply(id, tag+" NO [TRYCREATE] No such mailbox")
 		return
 	}

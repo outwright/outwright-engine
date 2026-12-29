@@ -127,14 +127,22 @@ func (s *Service) ProviderFor(ctx context.Context, email string) model.ProviderI
 	return model.Standard
 }
 
-// Standard is an account that goes by the standards alone, with a password. Every build registers it.
-type Standard struct{}
+// Standard is an account that goes by the standards alone: a password, or OAuth to its own server
+// where that offers it (NewStandard). Every build registers it. The zero value renews no tokens:
+// its accounts sign in with a password.
+type Standard struct{ own *ownTokens }
 
 // ID is model.Standard.
 func (Standard) ID() model.ProviderID { return model.Standard }
 
-// Tokens is nil: a standard account signs in with a password.
-func (Standard) Tokens() TokenSource { return nil }
+// Tokens renews own-server OAuth accounts' tokens, each against its own server (NewStandard); nil
+// for the zero value.
+func (s Standard) Tokens() TokenSource {
+	if s.own == nil {
+		return nil
+	}
+	return s.own.tokens
+}
 
 // OwnerKeepsRecords is true: a standard account's domain is taken to be the owner's.
 func (Standard) OwnerKeepsRecords(model.Account, string) bool { return true }

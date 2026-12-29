@@ -51,3 +51,43 @@ var (
 	ErrMalformed = errors.New("ical: the calendar is malformed")
 	ErrTooLarge  = errors.New("ical: the calendar is past a limit")
 )
+
+// Limits is the bounds a read holds a calendar to; DefaultLimits is the constants above. A zero
+// field is the constant's value, so a Limits with one field set holds the rest to the defaults. A
+// test sets them small to cross each with a few items.
+type Limits struct {
+	MaxBytes           int
+	MaxLineParameters  int
+	MaxComponents      int
+	MaxDepth           int
+	MaxProperties      int
+	MaxAlarms          int
+	MaxFeedBytes       int
+	MaxFeedComponents  int
+	MaxFeedObjects     int
+	MaxFeedZoneBytes   int
+	MaxFeedOutputBytes int
+}
+
+// DefaultLimits is the bounds Read, ReadPublished and ReadFeed hold to.
+func DefaultLimits() Limits {
+	return Limits{MaxBytes: MaxBytes, MaxLineParameters: MaxLineParameters, MaxComponents: MaxComponents,
+		MaxDepth: MaxDepth, MaxProperties: MaxProperties, MaxAlarms: MaxAlarms, MaxFeedBytes: MaxFeedBytes,
+		MaxFeedComponents: MaxFeedComponents, MaxFeedObjects: MaxFeedObjects, MaxFeedZoneBytes: MaxFeedZoneBytes,
+		MaxFeedOutputBytes: MaxFeedOutputBytes}
+}
+
+// orDefaults is the limits with each zero or negative field as its default.
+func (l Limits) orDefaults() Limits {
+	d := DefaultLimits()
+	for _, f := range []struct{ own, def *int }{{&l.MaxBytes, &d.MaxBytes}, {&l.MaxLineParameters, &d.MaxLineParameters},
+		{&l.MaxComponents, &d.MaxComponents}, {&l.MaxDepth, &d.MaxDepth}, {&l.MaxProperties, &d.MaxProperties},
+		{&l.MaxAlarms, &d.MaxAlarms}, {&l.MaxFeedBytes, &d.MaxFeedBytes}, {&l.MaxFeedComponents, &d.MaxFeedComponents},
+		{&l.MaxFeedObjects, &d.MaxFeedObjects}, {&l.MaxFeedZoneBytes, &d.MaxFeedZoneBytes},
+		{&l.MaxFeedOutputBytes, &d.MaxFeedOutputBytes}} {
+		if *f.own <= 0 {
+			*f.own = *f.def
+		}
+	}
+	return l
+}

@@ -10,7 +10,7 @@ import (
 
 // Sealer stores what was decrypted encrypted, under a key held only on this device, and makes the
 // fingerprints search finds it by. The full build sets one (SetSealer); the open build, which
-// decrypts nothing, sets none. Decrypted mail is never stored decrypted (docs/architecture.md).
+// decrypts nothing, sets none. Decrypted mail is never stored decrypted.
 type Sealer interface {
 	// Seal encrypts one value of row, bound to it.
 	Seal(row int64, plain []byte) ([]byte, error)

@@ -16,7 +16,15 @@ import (
 // is the system alert, and the app's own commands are refused to the app.
 var team string
 
+// clientDocument is the https URL of the build's OAuth Client ID Metadata Document, set by whoever
+// builds it (-ldflags -X main.clientDocument=…); empty, as the published build is, names none.
+var clientDocument string
+
 func main() {
 	darwin.OwnBundle()
-	darwin.Main(func() int { return compose.Daemon(compose.Open(darwin.Services(team))) })
+	darwin.Main(func() int {
+		o := compose.Open(darwin.Services(team))
+		o.ClientDocument = clientDocument
+		return compose.Daemon(o)
+	})
 }

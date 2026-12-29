@@ -12,6 +12,7 @@ import (
 
 	"github.com/outwright/outwright-engine/adapters/dav"
 	"github.com/outwright/outwright-engine/adapters/ical"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/store"
 )
@@ -53,6 +54,8 @@ type written struct {
 // account's setup stops the queue (the rest stays queued) and is returned. A change the server
 // itself failed serverAttempts times is marked failed (kept, shown) and the queue goes on.
 func (s *Syncer) runQueue(ctx context.Context, client *dav.CalDAV) error {
+	// The queue is the owner's own: never spaced, whatever sync sends it.
+	ctx = retry.Unpaced(ctx)
 	if err := s.store.QueueOwedMeetingMails(ctx, s.account.ID); err != nil {
 		return storeErr(err)
 	}
@@ -80,14 +83,14 @@ func (s *Syncer) runQueue(ctx context.Context, client *dav.CalDAV) error {
 		if !isServerTrouble(err) || isPassing(err) {
 			return err
 		}
-		attempts, aerr := s.store.EventChangeAttempted(ctx, change.Event, change.Revision, s.now(), tryGap(err))
+		attempts, aerr := s.store.EventChangeAttempted(ctx, change.Event, change.Revision, failureCode(err), s.now(), tryGap(err))
 		if aerr != nil {
 			return storeErr(aerr)
 		}
 		if attempts < serverAttempts {
 			return err
 		}
-		if err := s.failed(ctx, change); err != nil {
+		if err := s.refusedFor(ctx, change, err); err != nil {
 			return err
 		}
 	}
@@ -326,9 +329,9 @@ func (s *Syncer) refused(ctx context.Context, err error, change queued, href *ur
 		}
 		return s.conflicted(ctx, change, server)
 	case de.Kind == dav.KindPreconditionFailed, de.Kind == dav.KindNotFound, de.Kind == dav.KindAttendeeChangeRefused:
-		return s.failed(ctx, change)
+		return s.refusedFor(ctx, change, davErr(err))
 	case de.Kind == dav.KindStatus && refusedForGood(de.Status):
-		return s.failed(ctx, change)
+		return s.refusedFor(ctx, change, davErr(err))
 	}
 	return davErr(err)
 }
@@ -396,6 +399,15 @@ func (s *Syncer) held(ctx context.Context, href *url.URL, change queued, client 
 
 func (s *Syncer) failed(ctx context.Context, change queued) error {
 	return storeErr(s.store.EventChangeFailed(ctx, change.Event, change.Revision))
+}
+
+// refusedFor gives up a change the server refused for good (or kept refusing) with err, and tells
+// Refused of it.
+func (s *Syncer) refusedFor(ctx context.Context, change queued, err error) error {
+	if s.onRefused != nil {
+		s.onRefused(err)
+	}
+	return s.failed(ctx, change)
 }
 
 // conflicted keeps both versions: the server's becomes the event, the owner's edits are held

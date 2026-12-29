@@ -16,6 +16,7 @@ import (
 
 	"github.com/outwright/outwright-engine/adapters/lineconn"
 	"github.com/outwright/outwright-engine/adapters/retry"
+	"github.com/outwright/outwright-engine/adapters/wiretime"
 	"github.com/outwright/outwright-engine/model"
 )
 
@@ -48,6 +49,52 @@ type timing struct {
 	afterFunc func(d time.Duration, f func()) (stop func() bool)
 	// waits is the pauses of servers that asked to wait (retry.Shared but in a test).
 	waits *retry.Waits
+	// fetchChunk and storeChunk are how many UIDs one FETCH, or one STORE, MOVE or SEARCH, names, and maxUntagged
+	// the most untagged responses one command collects: zero is the constants, a test sets them small so
+	// the limits are crossed with a few messages.
+	fetchChunk, storeChunk, maxUntagged int
+	// setSlack is what one FETCH of bodies may take beyond its messages' sizes (bodySlackPerSet), and drain the
+	// most of a stopped set left to come that is still read (drainBytes).
+	setSlack, drain int
+	// readLimits are the sizes a response is read within: zero fields are the constants.
+	readLimits readLimits
+}
+
+// fetchChunkSize, storeChunkSize, untaggedLimit, setSlackBytes and drainBytes are the limits timing holds,
+// the constants when a test set none.
+func (t timing) fetchChunkSize() int {
+	if t.fetchChunk > 0 {
+		return t.fetchChunk
+	}
+	return fetchChunk
+}
+
+func (t timing) storeChunkSize() int {
+	if t.storeChunk > 0 {
+		return t.storeChunk
+	}
+	return storeChunk
+}
+
+func (t timing) untaggedLimit() int {
+	if t.maxUntagged > 0 {
+		return t.maxUntagged
+	}
+	return maxUntagged
+}
+
+func (t timing) setSlackBytes() int {
+	if t.setSlack > 0 {
+		return t.setSlack
+	}
+	return bodySlackPerSet
+}
+
+func (t timing) drainBytes() int {
+	if t.drain > 0 {
+		return t.drain
+	}
+	return drainBytes
 }
 
 // TimeIdlesWith has after start the IDLE's timers (its timeout, its refresh, the poll without
@@ -80,7 +127,9 @@ func defaultTiming() timing {
 // failure but a NO or BAD from the server (a timeout, a closed connection, a protocol violation)
 // the connection is closed and every later call fails with KindNet wrapping lineconn.ErrClosed.
 type Client struct {
-	conn   *lineconn.Conn
+	conn *lineconn.Conn
+	// server is the host and port, as the requests timed are told (wiretime).
+	server string
 	timing timing
 	// turn is held by the call that has the connection; the others wait for it in order.
 	turn   turn
@@ -99,8 +148,11 @@ type Client struct {
 	// compressed: COMPRESS=DEFLATE is on (within the turn only).
 	compressed bool
 
-	// server is the name the server's pause is kept under (serverName).
-	server string
+	// pauseName is the name the server's pause is kept under (serverName).
+	pauseName string
+	// account is the account the connection was made for (retry.WithAccount on Connect's
+	// context), named with its server's asks to wait; "" for none.
+	account string
 
 	// Within the turn only. ctx is the call's context while it has the turn (nil outside one).
 	tagNumber   int
@@ -148,8 +200,9 @@ func connectWith(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, t
 			}
 			return c, err
 		}
-		t.waits.Busy("imap", name, "greeting", code, 0)
+		t.waits.BusyIn(ctx, "imap", name, "greeting", code, 0)
 		if try >= retry.Tries {
+			t.waits.GaveUp(ctx, "imap", name, "greeting", code)
 			return c, err
 		}
 	}
@@ -174,7 +227,8 @@ func dial(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, t timing
 	if err != nil {
 		return nil, netError(err)
 	}
-	c := &Client{conn: conn, timing: t, server: name, caps: map[string]bool{}, enabled: map[string]bool{}}
+	c := &Client{conn: conn, server: wiretime.Server(e.Host, int(e.Port)), pauseName: name, timing: t, caps: map[string]bool{}, enabled: map[string]bool{},
+		account: retry.AccountOf(ctx)}
 	// Nothing is sent before the greeting: a ctx that ends while it is awaited closes the
 	// connection, so a server that never speaks does not hold the caller for the read timeout.
 	gaveUp := context.AfterFunc(ctx, c.closeNow)
@@ -193,7 +247,10 @@ func dial(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, t timing
 
 // serverName is the name a server's pause is kept under: its host, lower case without a trailing
 // dot, and port.
-func serverName(e lineconn.Endpoint) string {
+func serverName(e lineconn.Endpoint) string { return ServerName(e) }
+
+// ServerName is the name e's server is paused and paced under.
+func ServerName(e lineconn.Endpoint) string {
 	return net.JoinHostPort(strings.TrimSuffix(strings.ToLower(e.Host), "."), strconv.Itoa(int(e.Port)))
 }
 
@@ -214,7 +271,8 @@ func (c *Client) has(capability string) bool {
 }
 
 // Login signs in with a password. The server's words after a LOGIN may repeat what it was sent:
-// a refusal is KindAuthenticationFailed without them.
+// a failure never keeps them (signInFailure), and only a refused credential is
+// KindAuthenticationFailed.
 func (c *Client) Login(ctx context.Context, user string, password model.Secret) error {
 	return c.perform(ctx, func() error {
 		if c.has("LOGINDISABLED") {
@@ -225,7 +283,7 @@ func (c *Client) Login(ctx context.Context, user string, password model.Secret) 
 			return err
 		}
 		if done.status != statusOK {
-			return &Error{Kind: KindAuthenticationFailed}
+			return signInFailure(done)
 		}
 		if err := c.refreshCapabilities(done.code, done.hasCode); err != nil {
 			return err
@@ -331,11 +389,15 @@ func (c *Client) awaitServerClose() {
 // read ran out its time), at most afterLogoutResponses of them.
 func readUntilClosed(r lineReader, t timing) {
 	for range afterLogoutResponses {
-		if _, _, err := readResponse(r, t.perRead, t.response, t.literalBytesPerSecond); err != nil {
+		if _, _, err := readResponseWith(r, t.perRead, t.response, t.literalBytesPerSecond, t.readLimits); err != nil {
 			return
 		}
 	}
 }
+
+// WaitOn has the connection wait out and space by w's pauses in place of retry.Shared; called
+// before the connection is used.
+func (c *Client) WaitOn(w *retry.Waits) { c.timing.waits = w }
 
 // Close closes the connection at once, without LOGOUT and without waiting for the call that has
 // the connection (an IDLE on a server that stopped answering); that call fails.
@@ -454,6 +516,11 @@ func (c *Client) perform(ctx context.Context, body func() error) error {
 // connection, so the call returns then (its state is past knowing) with ctx's error. IDLE ends a
 // cancel its own way (DONE), keeping the connection, so it runs without cut.
 func (c *Client) performOn(ctx context.Context, cut bool, body func() error) error {
+	// A call nobody waits for (retry.Paced) takes its place on a server that asked to wait before
+	// it takes the connection's turn, so no owner's call queues behind the spacing.
+	if retry.IsPaced(ctx) && c.timing.waits != nil && c.timing.waits.Pace(ctx, c.pauseName) != nil {
+		return &Error{Kind: KindCancelled}
+	}
 	if err := c.acquire(ctx); err != nil {
 		return err
 	}
@@ -496,5 +563,9 @@ func breaksConnection(err error) bool {
 	if !errors.As(err, &e) {
 		return err != nil
 	}
-	return e.Kind == KindNet || e.Kind == KindProtocolViolation
+	switch e.Kind {
+	case KindNet, KindProtocolViolation, KindCertificate, KindUnknownHost, KindDataBeforeTLS:
+		return true
+	}
+	return false
 }

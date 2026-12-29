@@ -85,14 +85,19 @@ func (r Response) Property(name QName) (Property, bool) {
 // ParseMultistatus reads a multistatus of at most MaxResponseBytes. A document type is refused,
 // so no entity is ever declared, let alone expanded.
 func ParseMultistatus(r io.Reader) (Multistatus, error) {
-	data, err := io.ReadAll(io.LimitReader(r, MaxResponseBytes+1))
+	return ParseMultistatusWith(r, DefaultLimits())
+}
+
+// ParseMultistatusWith is ParseMultistatus within limits.
+func ParseMultistatusWith(r io.Reader, limits Limits) (Multistatus, error) {
+	data, err := io.ReadAll(io.LimitReader(r, int64(limits.MaxResponseBytes)+1))
 	if err != nil {
 		return Multistatus{}, netError(err)
 	}
-	if len(data) > MaxResponseBytes {
+	if len(data) > limits.MaxResponseBytes {
 		return Multistatus{}, fail(KindTooLarge)
 	}
-	var m multistatusReader
+	m := multistatusReader{limits: limits}
 	if err := m.read(data); err != nil {
 		return Multistatus{}, err
 	}
@@ -114,6 +119,7 @@ func statusCode(line string) int {
 
 // multistatusReader is a stack of element names and the response being built.
 type multistatusReader struct {
+	limits   Limits
 	result   Multistatus
 	sawRoot  bool
 	stack    []QName
@@ -129,7 +135,7 @@ func (m *multistatusReader) read(data []byte) error {
 	d := xml.NewDecoder(bytes.NewReader(data))
 	d.Strict = true
 	for tokens := 0; ; tokens++ {
-		if tokens == MaxXMLTokens {
+		if tokens == m.limits.MaxXMLTokens {
 			return fail(KindTooLarge)
 		}
 		token, err := d.Token()
@@ -166,7 +172,7 @@ func (m *multistatusReader) start(e xml.StartElement) error {
 	m.stack = append(m.stack, name)
 	m.text.Reset()
 	depth := len(m.stack)
-	if depth > MaxXMLDepth {
+	if depth > m.limits.MaxXMLDepth {
 		return fail(KindTooLarge)
 	}
 	switch {
@@ -176,7 +182,7 @@ func (m *multistatusReader) start(e xml.StartElement) error {
 			return fail(KindMalformed)
 		}
 	case depth == 2 && name == davName("response"):
-		if len(m.result.Responses) >= MaxResponses {
+		if len(m.result.Responses) >= m.limits.MaxResponses {
 			return fail(KindTooLarge)
 		}
 		m.response = &Response{}
@@ -188,7 +194,7 @@ func (m *multistatusReader) start(e xml.StartElement) error {
 	case depth >= 6 && m.property != nil:
 		m.property.Descendants[name] = true
 		for _, a := range e.Attr {
-			if a.Name.Space == "" && a.Name.Local == "name" && len(m.property.NameAttributes) < MaxNameAttributes {
+			if a.Name.Space == "" && a.Name.Local == "name" && len(m.property.NameAttributes) < m.limits.MaxNameAttributes {
 				m.property.NameAttributes = append(m.property.NameAttributes, a.Value)
 			}
 		}

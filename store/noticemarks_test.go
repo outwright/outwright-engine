@@ -13,7 +13,7 @@ var markTime = minutes(0)
 
 func uidsOf(f *fixture, kind string, now time.Time) []uint32 {
 	f.t.Helper()
-	rows, err := f.s.ClaimNewInbox(ctx, f.account.ID, kind, now)
+	rows, err := f.s.ClaimNew(ctx, f.account.ID, kind, now)
 	f.must(err)
 	var out []uint32
 	for _, r := range rows {
@@ -124,7 +124,7 @@ func TestMissedByPushAnswersOnlyMailAboveTheMarkAndOlderThanBefore(t *testing.T)
 	if !missed(minutes(11)) {
 		t.Fatal("unread mail above the mark not missed")
 	}
-	if _, err := f.s.ClaimNewInbox(ctx, f.account.ID, MarkPushes, markTime); err != nil {
+	if _, err := f.s.ClaimNew(ctx, f.account.ID, MarkPushes, markTime); err != nil {
 		t.Fatal(err)
 	}
 	if missed(minutes(60)) {

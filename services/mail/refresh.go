@@ -5,8 +5,11 @@ package mail
 
 import (
 	"context"
+	"slices"
 	"sync"
+	"time"
 
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 )
 
@@ -19,16 +22,22 @@ func (c *Coordinator) RefreshAccounts(ctx context.Context, ids []model.AccountID
 	beside func(context.Context, model.Account) error) {
 	ctx = model.BackgroundOf(ctx)
 	current := c.current(ctx)
+	off := c.offHere(ctx)
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		s, ok := current[id]
 		if !ok {
+			// One turned off here syncs no mail, but what its hooks carry (the setup) still goes.
+			if mail && off[id] {
+				c.afterRefresh(ctx, id)
+			}
 			continue
 		}
 		wg.Go(func() {
 			var err error
+			var t turn
 			if mail {
-				c.begin(ctx, id)
+				t = c.begin(ctx, id)
 				err = c.refresh(ctx, id, s)
 				c.journalSync(ctx, id, err)
 			}
@@ -37,19 +46,61 @@ func (c *Coordinator) RefreshAccounts(ctx context.Context, ids []model.AccountID
 				if derr := beside(ctx, s.Account()); err == nil {
 					err = derr
 				} else if derr != nil {
-					c.log.Warn("sync failed", append([]any{"account", string(id)}, asSync(derr).logged()...)...)
+					c.logFailure(id, asSync(derr), 0)
 				}
 			}
 			if mail {
-				c.record(ctx, id, err)
+				c.end(ctx, t, err)
 			} else if err != nil {
 				c.recordFailure(ctx, id, err)
 			}
 			accountDone(ctx, id, err)
+			if mail {
+				c.afterRefresh(ctx, id)
+			}
 		})
 	}
 	wg.Wait()
 }
+
+// Extend adds reserved folder names and after-refresh hooks to the coordinator's
+// (CoordinatorConfig's Reserved and AfterRefresh), for a composition whose hooks are made on the
+// coordinator itself. It is called before any account is synced: a syncer already made keeps the
+// names it was made with.
+func (c *Coordinator) Extend(reserved []string, after []func(context.Context, model.AccountID)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cfg.Reserved = append(slices.Clone(c.cfg.Reserved), reserved...)
+	c.cfg.AfterRefresh = append(slices.Clone(c.cfg.AfterRefresh), after...)
+}
+
+// afterRefresh runs the after-refresh hooks for the account a refresh brought in step, each in
+// turn, behind the refresh as the coordinator's own work (Wait, Pause and Stop wait for it): a
+// hook may sign in to a server and write there, which no refresh waits for. They run within
+// hookWithin of their start, whatever becomes of the refresh's ctx.
+func (c *Coordinator) afterRefresh(ctx context.Context, id model.AccountID) {
+	c.mu.Lock()
+	hooks := c.cfg.AfterRefresh
+	c.mu.Unlock()
+	if len(hooks) == 0 || ctx.Err() != nil {
+		return
+	}
+	c.goOwn(func() {
+		run, cancel := context.WithTimeout(context.WithoutCancel(ctx), hookWithin)
+		defer cancel()
+		for _, hook := range hooks {
+			if run.Err() != nil {
+				return
+			}
+			if hook != nil {
+				hook(run, id)
+			}
+		}
+	})
+}
+
+// hookWithin bounds the after-refresh hooks of one refresh.
+const hookWithin = 2 * time.Minute
 
 // NetworkChanged is the system's word that the device is on another network: the connections held
 // may be dead without a word (the old network's address is gone, or its NAT forgot them), so every
@@ -95,7 +146,7 @@ func (c *Coordinator) NetworkChanged() {
 		var wg sync.WaitGroup
 		for _, s := range syncers {
 			wg.Go(func() {
-				if err := comp.Refresh(run, s.Account()); err != nil && run.Err() == nil {
+				if err := comp.Refresh(retry.Paced(run), s.Account()); err != nil && run.Err() == nil {
 					c.recordFailure(run, s.Account().ID, err)
 				}
 			})

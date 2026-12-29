@@ -22,7 +22,8 @@ type Reply struct {
 // Invitation is the invitation a message carries, as an app's meeting card shows it: its method,
 // the meeting as the calendar holds it now, and what the owner can do with it.
 type Invitation struct {
-	// Method is request, add, cancel or reply.
+	// Method is request, add, cancel, reply, counter (a guest's proposal of a new time) or
+	// declinecounter (the organiser turned the owner's proposal down).
 	Method string `json:"method"`
 	// Shown: the message changed the calendar (or is a reply to the owner's own meeting from one of
 	// its guests); else it is an ordinary message, and no card is shown.
@@ -33,8 +34,15 @@ type Invitation struct {
 	// moved, when that is known.
 	Update    bool  `json:"update,omitempty"`
 	TimeMoved *bool `json:"time_moved,omitempty"`
-	// Reply is, for a reply, who answered and how.
+	// Reply is, for a reply, who answered and how; for a counter, who proposed (and the answer
+	// that came with it); for a declinecounter, the organiser who declined.
 	Reply *Reply `json:"reply,omitempty"`
+	// Proposal is, for a counter, the guest's proposal while it is current (not replaced, accepted,
+	// declined or made stale by a newer version of the meeting): calendar.accept_proposal and
+	// calendar.decline_proposal take it. Left out when it is no longer current.
+	Proposal *Proposal `json:"proposal,omitempty"`
+	// ForwardedBy is, for a request one of the meeting's guests passed on, that guest's address.
+	ForwardedBy string `json:"forwarded_by,omitempty"`
 	// Title is the meeting's title as the message gave it, for when the calendar holds it no more.
 	Title string `json:"title,omitempty"`
 	// Event is the occurrence the message is about, as calendar.event gives it; none when the
@@ -129,7 +137,7 @@ func (d Deps) invitation(ctx context.Context, req commands.Request, _ commands.S
 		return commands.Result{}, commands.Fail(protocol.CodeNotFound, "The message carries no invitation.")
 	}
 	inv := Invitation{Method: strings.ToLower(string(state.Method)), Outdated: state.IsOutdated, Update: state.IsUpdate,
-		TimeMoved: state.TimeMoved, Title: state.Title, WaitsForCalendar: state.WaitsForCalendar}
+		TimeMoved: state.TimeMoved, Title: state.Title, WaitsForCalendar: state.WaitsForCalendar, ForwardedBy: state.ForwardedBy}
 	if r := state.Reply; r != nil {
 		inv.Reply = &Reply{Email: r.Email, Response: text(r.Response)}
 	}
@@ -138,10 +146,12 @@ func (d Deps) invitation(ctx context.Context, req commands.Request, _ commands.S
 		if err := d.fillEvent(ctx, &inv, state, *e); err != nil {
 			return commands.Result{}, err
 		}
-	} else if state.Method == model.MethodReply {
+	} else if state.Method != model.MethodRequest && state.Method != model.MethodAdd && state.Method != model.MethodCancel {
 		inv.Shown = false
 	}
-	said := map[model.InvitationMethod]string{model.MethodCancel: "The meeting is cancelled.", model.MethodReply: "A guest answered your meeting."}[state.Method]
+	said := map[model.InvitationMethod]string{model.MethodCancel: "The meeting is cancelled.", model.MethodReply: "A guest answered your meeting.",
+		model.MethodCounter:        "A guest proposed a new time for your meeting.",
+		model.MethodDeclineCounter: "The organiser declined the time you proposed."}[state.Method]
 	if said == "" {
 		said = "An invitation."
 	}
@@ -159,10 +169,19 @@ func (d Deps) fillEvent(ctx context.Context, inv *Invitation, state model.Invita
 	inv.ForOccurrence = state.RecurrenceID != nil && e.IsSeries
 	inv.ReplyFailed, inv.ReplySentByServer = e.ReplyFailed, e.ReplySentByServer
 	details := e.Occurrence.Details
-	if state.Method == model.MethodReply {
-		// A reply is shown only from a guest of a meeting the account organises.
+	switch state.Method {
+	case model.MethodReply, model.MethodCounter:
+		// A reply or a proposal is shown only from a guest of a meeting the account organises.
 		own, err := d.DAV.AccountAddresses(ctx, e.AccountID)
 		inv.Shown = err == nil && state.Reply != nil && model.IsOrganizer(details, own) && hasAttendee(details, state.Reply.Email)
+		if inv.Shown && state.Method == model.MethodCounter {
+			if err := d.currentProposal(ctx, inv, state, e); err != nil {
+				return err
+			}
+		}
+	case model.MethodDeclineCounter:
+		// The organiser's refusal is shown only from the organiser of a meeting the owner is invited to.
+		inv.Shown = state.Reply != nil && e.IsInvitation && strings.EqualFold(state.Reply.Email, details.Organizer)
 	}
 	if start := details.Start; start.Kind == model.TimeZoned {
 		inv.Zone = start.Zone
@@ -186,6 +205,32 @@ func (d Deps) fillEvent(ctx context.Context, inv *Invitation, state model.Invita
 			return failure(err)
 		}
 		inv.CanWithholdReply = withholdable
+		// The card offers what the details offer: a new time and a forward.
+		offers := Event{CanAnswer: true}
+		if err := d.proposalDetails(ctx, &offers, e, writable); err != nil {
+			return err
+		}
+		row.CanPropose, row.CanForward, row.ForwardNote, row.OwnProposal = offers.CanPropose, offers.CanForward, offers.ForwardNote, offers.OwnProposal
+	}
+	return nil
+}
+
+// currentProposal is the counter's proposal on the card while it is the guest's current one for
+// the occurrence the message names.
+func (d Deps) currentProposal(ctx context.Context, inv *Invitation, state model.InvitationState, e model.CalendarEvent) error {
+	rows, err := d.proposalRows(ctx, e)
+	if err != nil {
+		return err
+	}
+	token := ""
+	if state.RecurrenceID != nil && e.IsSeries {
+		token = d.tokens().of(ctx, e)
+	}
+	for _, p := range rows {
+		if strings.EqualFold(p.Guest, state.Reply.Email) && p.Occurrence == token {
+			inv.Proposal = &p
+			return nil
+		}
 	}
 	return nil
 }

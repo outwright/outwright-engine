@@ -56,7 +56,8 @@ func (c *Client) ServerMetadata(ctx context.Context, names []string) (map[string
 	return entries, err
 }
 
-// MetadataEntries is every server entry under prefix, at any depth.
+// MetadataEntries is every server entry under prefix, at any depth. An entry the server answers
+// that is not prefix or under it is left out: what was asked is all a caller is given.
 func (c *Client) MetadataEntries(ctx context.Context, prefix string) (map[string]string, error) {
 	var entries map[string]string
 	err := c.perform(ctx, func() error {
@@ -68,6 +69,7 @@ func (c *Client) MetadataEntries(ctx context.Context, prefix string) (map[string
 			return err
 		}
 		entries = metadataEntries(done.untagged)
+		maps.DeleteFunc(entries, func(name, _ string) bool { return !underEntry(name, prefix) })
 		return nil
 	})
 	return entries, err
@@ -103,6 +105,13 @@ func (c *Client) SetServerMetadata(ctx context.Context, entries map[string]*stri
 		_, err := c.run(word("SETMETADATA"), str(""), word("("+strings.Join(list, " ")+")"))
 		return err
 	})
+}
+
+// underEntry is whether name is the entry prefix or one below it; entry names are compared
+// without case (RFC 5464).
+func underEntry(name, prefix string) bool {
+	name, prefix = strings.ToLower(name), strings.TrimSuffix(strings.ToLower(prefix), "/")
+	return name == prefix || strings.HasPrefix(name, prefix+"/")
 }
 
 // metadataText is a quoted 7-bit string for a METADATA list.

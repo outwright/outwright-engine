@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -86,9 +87,8 @@ func moduleFiles(t *testing.T) []goFile {
 	return files
 }
 
-// TestImportsFollowTheLayers holds the table in architecture.md: nothing imports upward.
-func TestImportsFollowTheLayers(t *testing.T) {
-	files := moduleFiles(t)
+// importsFollowTheLayers holds the table in architecture.md: nothing imports upward.
+func importsFollowTheLayers(t *testing.T, files []goFile) {
 	kinds := 0
 	for _, f := range files {
 		// mobile/check imports every package to build them for iOS; anything else in mobile (the
@@ -132,10 +132,9 @@ func TestImportsFollowTheLayers(t *testing.T) {
 var iosExcluded = []string{"cmd/", "client/cli", "platform/darwin", "fakes/", "mobile/check", "mobile/app",
 	"compose/composetest", "compose/storegen", "model/internal/genzones", "services/accounts/accountstest", "services/mail/mailtest"}
 
-// TestEveryPackageIsCheckedForIOS keeps mobile/check complete: every package the phone may link is
+// everyPackageIsCheckedForIOS keeps mobile/check complete: every package the phone may link is
 // imported there, so make engine-ios binds it for iOS, and a new one can't be forgotten.
-func TestEveryPackageIsCheckedForIOS(t *testing.T) {
-	files := moduleFiles(t)
+func everyPackageIsCheckedForIOS(t *testing.T, files []goFile) {
 	packages, imported := map[string]bool{}, map[string]bool{}
 	for _, f := range files {
 		dir := filepath.ToSlash(filepath.Dir(f.path))
@@ -160,10 +159,10 @@ func TestEveryPackageIsCheckedForIOS(t *testing.T) {
 	}
 }
 
-// TestNoCGoOutsideDarwin keeps CGo in platform/darwin, so every other package builds for
+// noCGoOutsideDarwin keeps CGo in platform/darwin, so every other package builds for
 // Windows and Linux.
-func TestNoCGoOutsideDarwin(t *testing.T) {
-	for _, f := range moduleFiles(t) {
+func noCGoOutsideDarwin(t *testing.T, files []goFile) {
+	for _, f := range files {
 		if f.cgo && !strings.HasPrefix(f.path, "platform/darwin/") {
 			t.Errorf("%s uses CGo outside platform/darwin", f.path)
 		}
@@ -174,10 +173,10 @@ func TestNoCGoOutsideDarwin(t *testing.T) {
 // imports: they may import the fakes as tests do.
 var testSupport = []string{"compose/composetest", "services/accounts/accountstest", "services/mail/mailtest"}
 
-// TestNothingInTheProductImportsFakes keeps the fakes test support: only tests, test support and
+// nothingInTheProductImportsFakes keeps the fakes test support: only tests, test support and
 // the fakes themselves may import them.
-func TestNothingInTheProductImportsFakes(t *testing.T) {
-	for _, f := range moduleFiles(t) {
+func nothingInTheProductImportsFakes(t *testing.T, files []goFile) {
+	for _, f := range files {
 		if strings.HasSuffix(f.path, "_test.go") || f.kind == "fakes" ||
 			slices.Contains(testSupport, filepath.ToSlash(filepath.Dir(f.path))) {
 			continue
@@ -197,16 +196,14 @@ func TestNothingInTheProductImportsFakes(t *testing.T) {
 // Throttle but are no delay.
 var clockAllowed = []string{
 	// graphserver's ThrottleBatch makes the fake answer 429 with Retry-After: an answer, no delay.
-	"adapters/graph/mail_test.go: .ThrottleBatch",
-	// The broker's own Throttle method is the product behaviour under test.
-	"services/mail/broker_test.go: .Throttle",
+	"adapters/graph/graph_test.go: .ThrottleBatch",
 	// The write timeout runs on the fake socket's own clock, which the test moves: no wall clock.
 	"adapters/lineconn/conn_test.go: Timeout",
 }
 
-// TestTestsLeaveTheClockToTheWaits keeps every test's order on gates and waits: no test code
+// testsLeaveTheClockToTheWaits keeps every test's order on gates and waits: no test code
 // outside fakes/wait sleeps, sets a short deadline, times itself or slows a fake.
-func TestTestsLeaveTheClockToTheWaits(t *testing.T) {
+func testsLeaveTheClockToTheWaits(t *testing.T, files []goFile) {
 	found, err := wait.ClockCalls(".", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -216,6 +213,93 @@ func TestTestsLeaveTheClockToTheWaits(t *testing.T) {
 		_, call, _ := strings.Cut(rest, ": ")
 		if !slices.Contains(clockAllowed, path+": "+call) {
 			t.Errorf("%s: a test takes its order from a gate or a wait (fakes/wait), never from the clock", f)
+		}
+	}
+}
+
+// rootsAllowed are the functions that start a context from context.Background() which the
+// engine's lifecycle ends, as "<file>:<func>".
+var rootsAllowed = map[string]bool{
+	// The daemon's and the command's process roots: a signal (SIGINT, SIGTERM) ends them.
+	"compose/daemon.go:Daemon": true,
+	"client/cli/cli.go:main":   true,
+	// Each wait of Close is given closeGrace or cancelGrace (Close has no caller's context).
+	"compose/engine.go:Close": true,
+	// The store's upkeep: haltUpkeep cancels it.
+	"compose/engine.go:startUpkeep": true,
+	// A job's root: cancelJob cancels it.
+	"transport/jobs.go:startJob": true,
+	// The phone engine's root: Close cancels it.
+	"mobile/app/app.go:start": true,
+	// Behind's root: Halt cancels it, and work handed to Go ends with it.
+	"model/behind.go:Go":                   true,
+	"services/accounts/attention.go:start": true,
+	// The reminder plans' root: PauseReminders cancels it.
+	"services/davsync/replan.go:newReplans":      true,
+	"services/davsync/replan.go:ResumeReminders": true,
+	// The coordinator's root: Stop cancels it.
+	"services/mail/coordinator.go:NewCoordinator": true,
+	// A JMAP event source's reader: stopWatch cancels it when the syncer retires.
+	"services/mail/jmapsync.go:watch": true,
+	// The push service's root: Close cancels it.
+	"services/push/controller.go:New": true,
+	// The store's open runs before the engine exists to cancel it, and a migration is never cut
+	// short: a half-migrated database is rolled back and tried again at the next open.
+	"store/store.go:openWith":     true,
+	"store/migrations.go:migrate": true,
+}
+
+// noUnboundedContextOnTheUsersPath keeps every context.Background() in product code bounded
+// by a timeout or ended by the engine's lifecycle: one that nothing ends can hang the user's path.
+func noUnboundedContextOnTheUsersPath(t *testing.T, files []goFile) {
+	found, err := wait.UnboundedRoots(".", rootsAllowed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range found {
+		t.Errorf("%s: a context is bounded by a timeout or rooted in the engine's lifecycle, never context.Background()", f)
+	}
+}
+
+// testSeamsAreCalledOnlyFromTests keeps the store's test-only seams out of product code: a
+// call of one in a file that is not a _test.go file is refused.
+func testSeamsAreCalledOnlyFromTests(t *testing.T, files []goFile) {
+	seams := []string{"HoldReadsForTest"}
+	for _, f := range files {
+		if strings.HasSuffix(f.path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), f.path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok && slices.Contains(seams, sel.Sel.Name) {
+				t.Errorf("%s calls %s: a test seam is called from a _test.go file only", f.path, sel.Sel.Name)
+			}
+			return true
+		})
+	}
+}
+
+// TestTheModuleKeepsItsRules is the engine's rules, checked on one parse of the module: the
+// layers, the iOS check, where CGo lives, the fakes, the clock, unbounded contexts and test seams.
+func TestTheModuleKeepsItsRules(t *testing.T) {
+	files := moduleFiles(t)
+	for _, step := range []struct {
+		name  string
+		check func(*testing.T, []goFile)
+	}{
+		{"imports follow the layers", importsFollowTheLayers},
+		{"every package is checked for iOS", everyPackageIsCheckedForIOS},
+		{"cgo only on Darwin", noCGoOutsideDarwin},
+		{"the product never imports a fake", nothingInTheProductImportsFakes},
+		{"tests leave the clock to the waits", testsLeaveTheClockToTheWaits},
+		{"no unbounded context on the user's path", noUnboundedContextOnTheUsersPath},
+		{"test seams are called only from tests", testSeamsAreCalledOnlyFromTests},
+	} {
+		if !t.Run(step.name, func(t *testing.T) { step.check(t, files) }) {
+			return
 		}
 	}
 }

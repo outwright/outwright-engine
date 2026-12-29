@@ -27,6 +27,8 @@ type PushRegistration struct {
 	Method       string
 	Handle       string
 	Address      string
+	// CoversFolders is whether the server side wakes the phone for the alerting folders too.
+	CoversFolders bool
 }
 
 // PushIssued is an address handed out for an account and not yet checked: its relay subscription
@@ -52,15 +54,15 @@ func (s *Store) SavePushRegistration(ctx context.Context, r PushRegistration) er
 	if err != nil {
 		return wrap("save push registration", err)
 	}
-	_, err = s.exec(ctx, `INSERT INTO push_registration (subscription, account, account_data, push_url, method, handle, address)
-		VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (subscription) DO UPDATE SET account = excluded.account,
+	_, err = s.exec(ctx, `INSERT INTO push_registration (subscription, account, account_data, push_url, method, handle, address,
+		covers_folders) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (subscription) DO UPDATE SET account = excluded.account,
 		account_data = excluded.account_data, push_url = excluded.push_url, method = excluded.method,
-		handle = excluded.handle, address = excluded.address`,
-		r.Subscription, string(r.Account.ID), string(data), r.PushURL, r.Method, r.Handle, r.Address)
+		handle = excluded.handle, address = excluded.address, covers_folders = excluded.covers_folders`,
+		r.Subscription, string(r.Account.ID), string(data), r.PushURL, r.Method, r.Handle, r.Address, r.CoversFolders)
 	return wrap("save push registration", err)
 }
 
-const registrationColumns = `subscription, account_data, push_url, method, handle, address`
+const registrationColumns = `subscription, account_data, push_url, method, handle, address, covers_folders`
 
 // PushRegistrations is every registration, in no particular order. A row that does not read is
 // passed over.
@@ -87,7 +89,7 @@ func (s *Store) PushRegistration(ctx context.Context, subscription string) (Push
 }
 
 func (s *Store) registrations(ctx context.Context, query string, args ...any) ([]PushRegistration, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readDB(ctx).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, wrap("push registrations", err)
 	}
@@ -96,7 +98,7 @@ func (s *Store) registrations(ctx context.Context, query string, args ...any) ([
 	for rows.Next() {
 		var r PushRegistration
 		var data string
-		if err := rows.Scan(&r.Subscription, &data, &r.PushURL, &r.Method, &r.Handle, &r.Address); err != nil {
+		if err := rows.Scan(&r.Subscription, &data, &r.PushURL, &r.Method, &r.Handle, &r.Address, &r.CoversFolders); err != nil {
 			continue
 		}
 		a, ok := decodeAccount(data)
@@ -155,7 +157,7 @@ func (s *Store) SavePushIssued(ctx context.Context, i PushIssued) error {
 func (s *Store) PushIssuedFor(ctx context.Context, account model.AccountID) (PushIssued, bool, error) {
 	var i PushIssued
 	var data string
-	err := s.db.QueryRowContext(ctx, `SELECT account_data, subscription, push_url, method, handle, address
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT account_data, subscription, push_url, method, handle, address
 		FROM push_issued WHERE account = ?`, string(account)).Scan(&data, &i.Subscription, &i.PushURL, &i.Method, &i.Handle, &i.Address)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PushIssued{}, false, nil
@@ -180,7 +182,7 @@ func (s *Store) RemovePushIssued(ctx context.Context, account model.AccountID) e
 // PushDropped is whether the account's address was dropped since it was last handed out.
 func (s *Store) PushDropped(ctx context.Context, account model.AccountID) (bool, error) {
 	var one int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM push_dropped WHERE account = ?`, string(account)).Scan(&one)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT 1 FROM push_dropped WHERE account = ?`, string(account)).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -200,7 +202,7 @@ func (s *Store) SetPushDropped(ctx context.Context, account model.AccountID, dro
 // PushDevice is the relay device; ok is false when there is none.
 func (s *Store) PushDevice(ctx context.Context) (PushDevice, bool, error) {
 	var d PushDevice
-	err := s.db.QueryRowContext(ctx, `SELECT device_id, token FROM push_device WHERE only = 1`).Scan(&d.ID, &d.Token)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT device_id, token FROM push_device WHERE only = 1`).Scan(&d.ID, &d.Token)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PushDevice{}, false, nil
 	}
@@ -237,8 +239,9 @@ func (s *Store) StartPushRenewals(ctx context.Context, subscription string) erro
 	return wrap("start push renewals", err)
 }
 
-// ClaimPushRenewal is whether a renewal of the subscription is due (none in the last every, or
-// the last one dated after now), and if so records now as the latest, in one write: of two
+// ClaimPushRenewal is whether a renewal of the subscription is due (the last one at least every
+// away from now, either way: a reading of the clock older than every is stale, and a clock set back
+// further than every is renewed again), and if so records now as the latest, in one write: of two
 // claims at once, in this process or another, one gets it. False for a subscription not started.
 func (s *Store) ClaimPushRenewal(ctx context.Context, subscription string, now time.Time, every time.Duration) (bool, error) {
 	claimed := false
@@ -253,7 +256,9 @@ func (s *Store) ClaimPushRenewal(ctx context.Context, subscription string, now t
 		}
 		if last.Valid {
 			at := time.Unix(0, last.Int64)
-			if !at.After(now) && now.Sub(at) < every {
+			// A claim ahead of now is a renewal that read the clock earlier and claimed later than
+			// another: it holds, as does one within every behind.
+			if d := now.Sub(at); d < every && d > -every {
 				return nil
 			}
 		}
@@ -264,4 +269,13 @@ func (s *Store) ClaimPushRenewal(ctx context.Context, subscription string, now t
 		return nil
 	})
 	return claimed, err
+}
+
+// ReleasePushRenewal gives back the claim ClaimPushRenewal made at at, as a renewal made at as
+// (earlier), so the next claim gets the renewal once every has passed since as; a later claim,
+// since made, stands.
+func (s *Store) ReleasePushRenewal(ctx context.Context, subscription string, at, as time.Time) error {
+	_, err := s.exec(ctx, `UPDATE push_renewal SET renewed_at = ? WHERE subscription = ? AND renewed_at = ?`,
+		as.UnixNano(), subscription, at.UnixNano())
+	return wrap("release push renewal", err)
 }

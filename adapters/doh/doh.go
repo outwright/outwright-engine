@@ -70,7 +70,14 @@ func Cloudflare(client *http.Client) Resolver { return newResolver(client, cloud
 type resolver struct {
 	client   *http.Client
 	endpoint string
+	// limits are the bounds on an answer; tests narrow them to cross one with little data.
+	limits limits
 }
+
+// limits are an answer's bounds: its size and how many of its records are looked at.
+type limits struct{ bytes, records int }
+
+var usual = limits{bytes: maxBytes, records: maxRecords}
 
 func newResolver(client *http.Client, endpoint string) *resolver {
 	c := httpx.NoRedirects(client)
@@ -78,17 +85,17 @@ func newResolver(client *http.Client, endpoint string) *resolver {
 	if c.Timeout == 0 {
 		c.Timeout = timeout
 	}
-	return &resolver{client: c, endpoint: endpoint}
+	return &resolver{client: c, endpoint: endpoint, limits: usual}
 }
 
 func (r *resolver) SRV(ctx context.Context, name string) ([]SRV, error) {
 	body, err := r.answer(ctx, name, "SRV")
-	return parseSRV(body), err
+	return parseSRVWithin(body, r.limits), err
 }
 
 func (r *resolver) MX(ctx context.Context, domain string) ([]MX, error) {
 	body, err := r.answer(ctx, domain, "MX")
-	return parseMX(body), err
+	return parseMXWithin(body, r.limits), err
 }
 
 // answer is the JSON answer for name and type; nil on any failure, with an error only when ctx
@@ -108,7 +115,7 @@ func (r *resolver) CNAME(ctx context.Context, host string) (string, bool, error)
 	if err != nil {
 		return "", false, err
 	}
-	if failed || len(body) == 0 || len(body) > maxBytes {
+	if failed || len(body) == 0 || len(body) > r.limits.bytes {
 		return "", false, errLookup
 	}
 	var answer reply
@@ -122,7 +129,7 @@ func (r *resolver) CNAME(ctx context.Context, host string) (string, bool, error)
 	default:
 		return "", false, errLookup
 	}
-	for _, f := range records(body, 5) {
+	for _, f := range records(body, 5, r.limits) {
 		if len(f) != 1 {
 			continue
 		}
@@ -163,7 +170,7 @@ func (r *resolver) fetch(ctx context.Context, name, kind string) (body []byte, f
 	if resp.StatusCode != http.StatusOK {
 		return nil, true, nil
 	}
-	body, err = httpx.ReadCapped(resp, maxBytes)
+	body, err = httpx.ReadCapped(resp, int64(r.limits.bytes))
 	if err != nil {
 		return nil, true, ctx.Err()
 	}
@@ -180,8 +187,8 @@ type reply struct {
 }
 
 // records is the data of the answer's records of type kind, bounded, split at spaces.
-func records(answer []byte, kind int) [][]string {
-	if len(answer) == 0 || len(answer) > maxBytes {
+func records(answer []byte, kind int, lim limits) [][]string {
+	if len(answer) == 0 || len(answer) > lim.bytes {
 		return nil
 	}
 	var r reply
@@ -190,7 +197,7 @@ func records(answer []byte, kind int) [][]string {
 	}
 	var out [][]string
 	for i, a := range r.Answer {
-		if i == maxRecords {
+		if i == lim.records {
 			break
 		}
 		if a.Type == nil || *a.Type != kind || a.Data == nil {
@@ -212,9 +219,12 @@ func records(answer []byte, kind int) [][]string {
 }
 
 // parseSRV is an answer's SRV records: `priority weight port target`.
-func parseSRV(answer []byte) []SRV {
+func parseSRV(answer []byte) []SRV { return parseSRVWithin(answer, usual) }
+
+// parseSRVWithin is parseSRV within lim.
+func parseSRVWithin(answer []byte, lim limits) []SRV {
 	var out []SRV
-	for _, f := range records(answer, 33) {
+	for _, f := range records(answer, 33, lim) {
 		if len(f) != 4 {
 			continue
 		}
@@ -230,9 +240,12 @@ func parseSRV(answer []byte) []SRV {
 }
 
 // parseMX is an answer's mail exchangers: `preference exchange`; a null MX's "." is none.
-func parseMX(answer []byte) []MX {
+func parseMX(answer []byte) []MX { return parseMXWithin(answer, usual) }
+
+// parseMXWithin is parseMX within lim.
+func parseMXWithin(answer []byte, lim limits) []MX {
 	var out []MX
-	for _, f := range records(answer, 15) {
+	for _, f := range records(answer, 15, lim) {
 		if len(f) != 2 {
 			continue
 		}

@@ -9,8 +9,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/outwright/outwright-engine/adapters/deflate"
 )
@@ -19,6 +21,8 @@ import (
 type Conn struct {
 	nc net.Conn
 	r  *bufio.Reader
+	// compressed is a connection under COMPRESS: Gone cannot look at it without breaking it.
+	compressed bool
 }
 
 func newConn(nc net.Conn) *Conn { return &Conn{nc: nc, r: bufio.NewReader(nc)} }
@@ -63,8 +67,23 @@ func (c *Conn) Compress(in, out *atomic.Int64) error {
 		return errors.New("fakes: data arrived before compression")
 	}
 	dc := deflate.Wrap(&counted{Conn: c.nc, in: in, out: out})
-	c.nc, c.r = dc, bufio.NewReader(dc)
+	c.nc, c.r, c.compressed = dc, bufio.NewReader(dc), true
 	return nil
+}
+
+// Gone is whether the client has closed its end: a look at what it sent that takes nothing (what
+// it sent stays to be read), for a hold to stop waiting on a client that left. Only while nothing
+// else reads the connection; a compressed one is never gone (a look would break its stream).
+func (c *Conn) Gone() bool {
+	if c.compressed || c.r.Buffered() > 0 {
+		return false
+	}
+	if err := c.nc.SetReadDeadline(time.Now()); err != nil {
+		return false
+	}
+	_, err := c.r.Peek(1)
+	_ = c.nc.SetReadDeadline(time.Time{})
+	return err != nil && !errors.Is(err, os.ErrDeadlineExceeded)
 }
 
 // counted is a connection counting the bytes it carries.

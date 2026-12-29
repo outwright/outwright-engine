@@ -29,6 +29,12 @@ const (
 	ErrConnectionLost
 	// ErrWeakPassphrase is a passphrase of the owner's own that is too easy to guess.
 	ErrWeakPassphrase
+	// ErrOlderCode is a pairing code of an older version than this build pairs with: the other
+	// device updates.
+	ErrOlderCode
+	// ErrWrongCode is the confirmation code typed on the receiving side not the one the sending side
+	// showed: the two sides hold different keys.
+	ErrWrongCode
 )
 
 func (e Error) Error() string {
@@ -53,6 +59,10 @@ func (e Error) Error() string {
 		return "setup: the connection was lost"
 	case ErrWeakPassphrase:
 		return "setup: the passphrase is too easy to guess"
+	case ErrOlderCode:
+		return "setup: the other device has an older version"
+	case ErrWrongCode:
+		return "setup: the code typed on the other device did not match"
 	}
 	return "setup: failed"
 }

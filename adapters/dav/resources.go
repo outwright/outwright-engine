@@ -72,20 +72,20 @@ func check(reply Reply) error {
 	case reply.Status == 404:
 		return fail(KindNotFound)
 	case reply.Status == 412:
-		return fail(KindPreconditionFailed)
+		return &Error{Kind: KindPreconditionFailed, Condition: Condition(reply.Body)}
 	}
-	return statusError(reply.Status)
+	return &Error{Kind: KindStatus, Status: reply.Status, Condition: Condition(reply.Body)}
 }
 
 // multistatusOf is the 207 answer read.
-func multistatusOf(reply Reply) (Multistatus, error) {
+func multistatusOf(reply Reply, limits Limits) (Multistatus, error) {
 	if err := check(reply); err != nil {
 		return Multistatus{}, err
 	}
 	if reply.Status != 207 {
 		return Multistatus{}, statusError(reply.Status)
 	}
-	return ParseMultistatus(bytes.NewReader(reply.Body))
+	return ParseMultistatusWith(bytes.NewReader(reply.Body), limits)
 }
 
 // isReadOnly is whether the server lists the user's privileges and none of them lets it write.
@@ -234,7 +234,7 @@ func (c *Client) syncPage(ctx context.Context, collection *url.URL, token string
 	if refused && bytes.Contains(reply.Body, []byte("valid-sync-token")) {
 		return syncPage{}, fail(KindTokenInvalid)
 	}
-	status, err := multistatusOf(reply)
+	status, err := multistatusOf(reply, c.limits())
 	if err != nil {
 		return syncPage{}, err
 	}
@@ -299,8 +299,8 @@ type multigetKind struct {
 func (c *Client) multiget(ctx context.Context, collection *url.URL, hrefs []*url.URL, kind multigetKind, limit int) (Fetched, error) {
 	wanted := hrefs[:min(len(hrefs), limit)]
 	var out Fetched
-	for start := 0; start < len(wanted); start += multigetBatch {
-		part, err := c.multigetInParts(ctx, collection, wanted[start:min(start+multigetBatch, len(wanted))], kind)
+	for start := 0; start < len(wanted); start += c.limits().MultigetBatch {
+		part, err := c.multigetInParts(ctx, collection, wanted[start:min(start+c.limits().MultigetBatch, len(wanted))], kind)
 		if err != nil {
 			return Fetched{}, err
 		}
@@ -351,7 +351,7 @@ func (c *Client) multigetOnce(ctx context.Context, collection *url.URL, hrefs []
 	if err != nil {
 		return Fetched{}, err
 	}
-	status, err := multistatusOf(reply)
+	status, err := multistatusOf(reply, c.limits())
 	if err != nil {
 		return Fetched{}, err
 	}
@@ -446,7 +446,7 @@ func (c *Client) propfind(ctx context.Context, u *url.URL, depth int, props stri
 	if err != nil {
 		return Multistatus{}, nil, err
 	}
-	status, err := multistatusOf(reply)
+	status, err := multistatusOf(reply, c.limits())
 	return status, reply.URL, err
 }
 

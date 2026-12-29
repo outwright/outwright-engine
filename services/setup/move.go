@@ -13,7 +13,7 @@ import (
 	"github.com/outwright/outwright-engine/platform"
 )
 
-// MoveOptions bounds a direct move; a zero field is SETUP_FILE.md's.
+// MoveOptions bounds a direct move; a zero field is the setup format's.
 type MoveOptions struct {
 	// ListenAddress is where the showing device listens: "" for every interface, "127.0.0.1:0"
 	// for this computer only, as tests do.
@@ -22,6 +22,9 @@ type MoveOptions struct {
 	CodeLife time.Duration
 	// FindWithin is how long the scanning device looks for the other and connects: 30 seconds.
 	FindWithin time.Duration
+	// TypeCode bounds the sending side's wait for hello while the owner types the confirmation
+	// code on the other device: 5 minutes.
+	TypeCode time.Duration
 	// Times bounds the handshake and the records.
 	Times adapter.Times
 	// dial connects to a device found: adapter.Dial; tests stand in for the network.
@@ -29,6 +32,10 @@ type MoveOptions struct {
 	// step fires when StepAfter has passed on the address dialled last: time.After; tests fire it
 	// by hand.
 	step func() <-chan time.Time
+	// after, when set (by tests), makes the move's other timers (the code's life, a silent
+	// connection's, the handshake's, the look for the other device) in place of time.After: the
+	// test runs them out by hand.
+	after func(time.Duration) <-chan time.Time
 }
 
 func (o MoveOptions) withDefaults() MoveOptions {
@@ -38,11 +45,17 @@ func (o MoveOptions) withDefaults() MoveOptions {
 	if o.FindWithin <= 0 {
 		o.FindWithin = 30 * time.Second
 	}
+	if o.TypeCode <= 0 {
+		o.TypeCode = 5 * time.Minute
+	}
 	if o.dial == nil {
 		o.dial = adapter.Dial
 	}
 	if o.step == nil {
 		o.step = func() <-chan time.Time { return time.After(StepAfter) }
+	}
+	if o.after != nil && o.Times.After == nil {
+		o.Times.After = o.after
 	}
 	return o
 }
@@ -69,6 +82,9 @@ func Show(ctx context.Context, nb platform.Neighbours, code adapter.PairingCode,
 		return nil, err
 	}
 	defer listener.Stop()
+	if o.after != nil {
+		listener.TimeWith(o.after)
+	}
 	advertising, stop := context.WithCancel(ctx)
 	defer stop()
 	if err := nb.Advertise(advertising, code.Service, listener.Port()); err != nil {
@@ -101,6 +117,19 @@ func Scan(ctx context.Context, nb platform.Neighbours, code adapter.PairingCode,
 	o = o.withDefaults()
 	finding, stop := context.WithTimeout(ctx, o.FindWithin)
 	defer stop()
+	// The look ends when its timer fires: the deadline above bounds each dial too.
+	after := o.after
+	if after == nil {
+		after = time.After
+	}
+	passed := after(o.FindWithin)
+	go func() {
+		select {
+		case <-passed:
+			stop()
+		case <-finding.Done():
+		}
+	}()
 	found, err := nb.Browse(finding, code.Service)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", platform.ErrNoNeighbours, err)

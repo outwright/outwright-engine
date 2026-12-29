@@ -28,6 +28,9 @@ type AccountRefresh struct {
 	Failed     bool
 	Code       string
 	Incomplete bool
+	// Synced are the folders a push's refresh (RefreshAlerting) brought fully in step, the Inbox
+	// first; a refresh that failed or ran out of time brought in these and no others.
+	Synced []model.FolderID
 }
 
 // Pause ends the run, as iOS suspending the app needs: no turn begins from now on, every server
@@ -142,11 +145,11 @@ func (c *Coordinator) RefreshOnce(ctx context.Context, deadline time.Time) (Refr
 	return c.refreshPass(ctx, deadline, nil, false)
 }
 
-// RefreshInbox is RefreshAccount for a push, as the notification extension refreshes the account
-// a push is for: the account's queue is sent, then only its Inbox is brought in step, no other
-// folder and no calendars or contacts (the app's sync brings those), so a push keeps to the
-// extension's time and memory.
-func (c *Coordinator) RefreshInbox(ctx context.Context, id model.AccountID, deadline time.Time) (AccountRefresh, error) {
+// RefreshAlerting is RefreshAccount for a push, as the notification extension refreshes the account
+// a push is for: the account's queue is sent, then only its Inbox and the folders whose new mail
+// alerts are brought in step, the Inbox first, no other folder and no calendars or contacts (the
+// app's sync brings those), so a push keeps to the extension's time and memory.
+func (c *Coordinator) RefreshAlerting(ctx context.Context, id model.AccountID, deadline time.Time) (AccountRefresh, error) {
 	r, err := c.refreshPass(ctx, deadline, &id, true)
 	if err != nil {
 		return AccountRefresh{}, err
@@ -179,7 +182,7 @@ func (c *Coordinator) StartPaused(ctx context.Context) error {
 	return nil
 }
 
-func (c *Coordinator) refreshPass(ctx context.Context, deadline time.Time, only *model.AccountID, inboxOnly bool) (Refresh, error) {
+func (c *Coordinator) refreshPass(ctx context.Context, deadline time.Time, only *model.AccountID, alertingOnly bool) (Refresh, error) {
 	c.mu.Lock()
 	if !c.paused || c.resuming {
 		c.mu.Unlock()
@@ -209,11 +212,12 @@ func (c *Coordinator) refreshPass(ctx context.Context, deadline time.Time, only 
 		}
 	}
 	failures := map[model.AccountID]error{}
+	synced := map[model.AccountID][]model.FolderID{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for id, s := range syncers {
-		if _, held := c.heldForSignIn(id); held {
-			// Refused: a background pass does not sign in again with it (signInHeld).
+		if _, held := c.heldFor(id); held {
+			// Held for the owner: a background pass does not ask its server again (holds).
 			c.mu.Lock()
 			failures[id] = ErrNeedsSignIn
 			if e := c.lastErrors[id]; e != nil {
@@ -225,16 +229,20 @@ func (c *Coordinator) refreshPass(ctx context.Context, deadline time.Time, only 
 		wg.Go(func() {
 			err := c.runQueue(pass, id, s)
 			if err == nil && pass.Err() == nil {
-				c.begin(pass, id)
-				if inboxOnly {
-					err = c.refreshInbox(pass, id, s)
+				t := c.begin(pass, id)
+				if alertingOnly {
+					var in []model.FolderID
+					in, err = c.refreshAlerting(pass, id, s)
+					mu.Lock()
+					synced[id] = in
+					mu.Unlock()
 				} else {
 					err = c.refreshInboxFirst(pass, id, s)
 				}
-				if comp := c.cfg.Companion; comp != nil && !inboxOnly && err == nil && pass.Err() == nil {
+				if comp := c.cfg.Companion; comp != nil && !alertingOnly && err == nil && pass.Err() == nil {
 					err = comp.Refresh(pass, s.Account())
 				}
-				c.record(pass, id, err)
+				c.end(pass, t, err)
 			}
 			mu.Lock()
 			failures[id] = err
@@ -248,7 +256,7 @@ func (c *Coordinator) refreshPass(ctx context.Context, deadline time.Time, only 
 	out := Refresh{Accounts: map[model.AccountID]AccountRefresh{}}
 	c.mu.Lock()
 	for id := range syncers {
-		r := AccountRefresh{NewMail: c.counting[id]}
+		r := AccountRefresh{NewMail: c.counting[id], Synced: synced[id]}
 		switch err := failures[id]; {
 		case err != nil && (errors.Is(err, ErrCancelled) || asSync(err).Kind == KindCancelled):
 			r.Incomplete = true
@@ -271,7 +279,9 @@ func (c *Coordinator) countNew(id model.AccountID, ch Change) {
 	if !counting || len(ch.Added) == 0 {
 		return
 	}
-	f, err := c.cfg.Store.Folder(context.Background(), ch.Folder)
+	ctx, cancel := context.WithTimeout(context.Background(), storeTime)
+	defer cancel()
+	f, err := c.cfg.Store.Folder(ctx, ch.Folder)
 	if err != nil || f.Kind != model.FolderInbox {
 		return
 	}

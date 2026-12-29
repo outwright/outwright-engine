@@ -28,6 +28,8 @@ type Draft struct {
 	// Leaving, when set, is the draft it replaces in another account, deleted there through the
 	// queue.
 	Leaving model.MessageID
+	// HoldUntil holds a send until then, in Unix seconds (model.Action.HoldUntil); 0 for none.
+	HoldUntil int64
 }
 
 // KeepDraft keeps a draft, its body and protection, and queues its change (and the delete of the
@@ -35,10 +37,18 @@ type Draft struct {
 // draft written again is one no address has had yet. A draft whose send is queued is not written
 // again (ErrSendPending).
 func (s *Store) KeepDraft(ctx context.Context, d Draft) (model.MessageID, error) {
+	id, _, err := s.KeepDraftQueued(ctx, d)
+	return id, err
+}
+
+// KeepDraftQueued is KeepDraft that also answers the id of the change queued for the draft (0
+// when none was).
+func (s *Store) KeepDraftQueued(ctx context.Context, d Draft) (model.MessageID, int64, error) {
 	if d.Then != model.ActionSend && d.Then != model.ActionSaveDraft {
-		return 0, &storeError{op: "keep draft", err: model.ErrInvalidAction}
+		return 0, 0, &storeError{op: "keep draft", err: model.ErrInvalidAction}
 	}
 	var id model.MessageID
+	var queued int64
 	err := s.write(ctx, "keep draft", func(tx execer) error {
 		var account string
 		if err := tx.QueryRowContext(ctx, `SELECT account FROM folder WHERE id = ?`, int64(d.Row.Folder)).Scan(&account); err != nil {
@@ -80,7 +90,11 @@ func (s *Store) KeepDraft(ctx context.Context, d Draft) (model.MessageID, error)
 		if _, err := tx.ExecContext(ctx, `UPDATE message SET submitted_to = NULL WHERE id = ?`, kept); err != nil {
 			return err
 		}
-		if _, err := enqueue(ctx, tx, model.Action{Kind: d.Then, Message: id}); err != nil {
+		action := model.Action{Kind: d.Then, Message: id}
+		if d.Then == model.ActionSend && d.HoldUntil > 0 {
+			action.HoldUntil = d.HoldUntil
+		}
+		if queued, err = enqueue(ctx, tx, action); err != nil {
 			return err
 		}
 		if d.Leaving != 0 {
@@ -89,9 +103,9 @@ func (s *Store) KeepDraft(ctx context.Context, d Draft) (model.MessageID, error)
 		return err
 	})
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return id, nil
+	return id, queued, nil
 }
 
 // queuedSends is the queue's sends of the draft, found by the changes' message

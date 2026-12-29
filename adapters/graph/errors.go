@@ -47,6 +47,12 @@ const (
 	// KindTooLargeForMIME: a MIME message or draft past Graph's request body limit; nothing was
 	// sent, and it goes another way (a draft made as JSON) or not at all.
 	KindTooLargeForMIME
+	// KindCertificate: the server's certificate does not verify (lineconn.ErrCertificate):
+	// nothing was sent over it, and trying again sends nothing safer.
+	KindCertificate
+	// KindUnknownHost: the server's name does not exist (lineconn.ErrUnknownHost): the setup,
+	// never the network.
+	KindUnknownHost
 )
 
 var kindNames = map[Kind]string{
@@ -55,6 +61,7 @@ var kindNames = map[Kind]string{
 	KindThrottled: "throttled", KindStatus: "status", KindMalformed: "malformed answer", KindTooLarge: "too large",
 	KindOffHost: "link off the Graph host", KindPlainRefused: "plain http refused", KindLoop: "listing loops",
 	KindDeltaExpired: "delta link expired", KindTooLargeForMIME: "too large for one MIME request",
+	KindCertificate: "certificate does not verify", KindUnknownHost: "unknown host",
 }
 
 // Error is a failed Graph call. It never carries server text, a token or a URL.
@@ -84,22 +91,10 @@ func (e *Error) Error() string {
 // Unwrap is the cause.
 func (e *Error) Unwrap() error { return e.Err }
 
-// Is matches an *Error of the same kind (and status, when the target names one).
+// Is matches an *Error of the same kind (and status and code, when the target names them).
 func (e *Error) Is(target error) bool {
 	t, ok := target.(*Error)
-	return ok && t.Kind == e.Kind && (t.Status == 0 || t.Status == e.Status)
-}
-
-// Retryable is whether the same call may succeed later unchanged: a lost connection, a throttle,
-// a server's own failure (5xx).
-func (e *Error) Retryable() bool {
-	switch e.Kind {
-	case KindNet, KindThrottled:
-		return true
-	case KindStatus:
-		return e.Status >= 500
-	}
-	return false
+	return ok && t.Kind == e.Kind && (t.Status == 0 || t.Status == e.Status) && (t.Code == "" || t.Code == e.Code)
 }
 
 // The errors to match with errors.Is.
@@ -119,6 +114,8 @@ var (
 	ErrLoop               = &Error{Kind: KindLoop}
 	ErrDeltaExpired       = &Error{Kind: KindDeltaExpired}
 	ErrTooLargeForMIME    = &Error{Kind: KindTooLargeForMIME}
+	ErrCertificate        = &Error{Kind: KindCertificate}
+	ErrUnknownHost        = &Error{Kind: KindUnknownHost}
 )
 
 func fail(k Kind) error { return &Error{Kind: k} }

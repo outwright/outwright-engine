@@ -47,11 +47,32 @@ func (s *Syncer) meetingMails(ctx context.Context, change queued, now *ical.Comp
 		told = guests(*before)
 	}
 	stamp := s.now()
-	var sent []ical.ITIPMail
+	// A forward of the owner's own meeting carries its note to the guests it adds, alone; a later
+	// change without a note keeps it.
+	note := ""
+	for _, e := range change.Edits {
+		if e.Kind == model.EditUpdate && e.Comment != "" {
+			note = e.Comment
+		}
+	}
+	var sent, noted []ical.ITIPMail
 	if now != nil {
 		invited = guests(*now)
-		sent = append(sent, ical.Requests(*now, invited, stamp)...)
-		sent = append(sent, ical.OccurrenceCancels(*now, invited, stamp)...)
+		if note == "" {
+			sent = append(sent, ical.Requests(*now, invited, stamp)...)
+		} else {
+			var added, kept []string
+			for _, g := range invited {
+				if slices.Contains(told, g) {
+					kept = append(kept, g)
+				} else {
+					added = append(added, g)
+				}
+			}
+			sent = append(sent, ical.Requests(*now, kept, stamp)...)
+			noted = ical.Requests(*now, added, stamp)
+		}
+		sent = append(sent, ical.OccurrenceCancels(*now, before, invited, stamp)...)
 	}
 	var off []string
 	for _, g := range told {
@@ -65,15 +86,20 @@ func (s *Syncer) meetingMails(ctx context.Context, change queued, now *ical.Comp
 		}
 	}
 	var mails []store.MeetingMail
-	for _, m := range sent {
-		message, ok := meetingMessage(m.Calendar, m.Guests, s.account, s.wording, stamp)
-		if !ok {
-			continue
-		}
-		if d, ok := draft(message, s.account); ok {
-			mails = append(mails, d)
+	add := func(all []ical.ITIPMail, note string) {
+		for _, m := range all {
+			message, ok := meetingMessage(m.Calendar, m.Guests, s.account, s.wording, stamp)
+			if !ok {
+				continue
+			}
+			message.TextBody = withNote(message.TextBody, note)
+			if d, ok := draft(message, s.account); ok {
+				mails = append(mails, d)
+			}
 		}
 	}
+	add(sent, "")
+	add(noted, note)
 	return mails, nil
 }
 

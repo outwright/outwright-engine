@@ -41,6 +41,14 @@ func invitee(edit model.EventEdit, c ical.Component, uid string, own []string) i
 	case model.EditOwnReminder:
 		return reminded(c, edit.Reminder, edit.Scope, uid)
 	case model.EditGuestAnswer:
+		if edit.Joins {
+			var line *ical.Property
+			if edit.Scope.Occurrence != nil {
+				p := TimeProperty("RECURRENCE-ID", *edit.Scope.Occurrence)
+				line = &p
+			}
+			c = ical.Joining(c, edit.Email, line)
+		}
 		return guestAnswered(c, edit.Response, edit.Scope, edit.Email)
 	}
 	return c

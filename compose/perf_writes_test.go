@@ -226,8 +226,8 @@ func writesOn(t *testing.T, path string, syncing bool, arrived *int) map[string]
 // mail, and fails a change more than three times slower on the large store, or more than three
 // times slower while the sync writes than idle, each counted as at least writeFloor. make test-perf runs it; it is not in make test.
 func TestWritesDoNotGrowWithTheMailbox(t *testing.T) {
-	small := upkept(t, generatedStore(t, smallStore))
-	large := cachedStore(t, largeStore)
+	small := readyStore(t, readySmall)
+	large := readyStore(t, readyLarge)
 	smallIdle, smallBusy, smallArrived := timeWrites(t, small)
 	largeIdle, largeBusy, largeArrived := timeWrites(t, large)
 

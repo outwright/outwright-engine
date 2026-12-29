@@ -50,8 +50,12 @@ type options struct {
 	protections []mailservice.Protection
 	// events is told what changes, as the daemon's broadcasts are.
 	events mailservice.Events
+	// push is told when a folder's alerts change.
+	push mailcmd.AlertsTeller
 	// searchLimit bounds each account's part of a search on the servers, run out by the test.
 	searchLimit *searchLimit
+	// limits are the page sizes; zero is today's.
+	limits mailcmd.Limits
 }
 
 // searchLimit stands for a search's time limit: each account's part is bounded by a context that
@@ -133,9 +137,10 @@ func newFixture(t *testing.T, o ...options) *fixture {
 	f.env = mailtest.NewWith(t, mo)
 	f.registry = commands.NewRegistry()
 	f.transfers = transfer.New()
-	deps := mailcmd.Deps{Mail: f.env.Coordinator, AttachmentLimit: opts.attachmentLimit, Locale: locale(opts.locale), Transfers: f.transfers}
+	deps := mailcmd.Deps{Mail: f.env.Coordinator, AttachmentLimit: opts.attachmentLimit, Locale: locale(opts.locale), Transfers: f.transfers, Limits: opts.limits}
 	deps.Notices = f.env.Accounts.Store
-	for _, s := range slices.Concat(mailcmd.Read(deps), mailcmd.Lists(deps), mailcmd.Change(deps), mailcmd.Write(deps), mailcmd.Outbox(deps), mailcmd.Notifications(deps), mailcmd.Pictures(deps), transfer.Commands(f.transfers)) {
+	deps.Push = opts.push
+	for _, s := range slices.Concat(mailcmd.Read(deps), mailcmd.Lists(deps), mailcmd.Change(deps), mailcmd.Write(deps), mailcmd.Outbox(deps), mailcmd.Notifications(deps), mailcmd.Pictures(deps), mailcmd.Blocks(deps), transfer.Commands(f.transfers)) {
 		f.registry.Add(s)
 	}
 	return f
@@ -282,6 +287,15 @@ func code(err error) string {
 	var fail *commands.Failure
 	if errors.As(err, &fail) {
 		return fail.Code
+	}
+	return ""
+}
+
+// failedParam is the param err's failure names; "" when it names none.
+func failedParam(err error) string {
+	var fail *commands.Failure
+	if errors.As(err, &fail) {
+		return fail.Param
 	}
 	return ""
 }

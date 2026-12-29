@@ -7,6 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/outwright/outwright-engine/model"
@@ -23,14 +26,59 @@ var ErrLocked = errors.New("app: the keychain is locked")
 // Exists is the error text a Secrets' Add answers when a value is kept under the key already.
 const Exists = "exists"
 
+// KeychainError is a keychain call on the phone that failed, with the OSStatus it answered (0
+// when the phone's answer named none); it never carries a value or the phone's own text.
+type KeychainError struct {
+	Op     string
+	Status int32
+}
+
+func (e *KeychainError) Error() string {
+	if e.Status == 0 {
+		return "app: the keychain could not " + e.Op
+	}
+	return "app: the keychain could not " + e.Op + ": OSStatus " + strconv.FormatInt(int64(e.Status), 10)
+}
+
+// keychainError is the phone's failure as the engine keeps it: the OSStatus its text ends with
+// ("the keychain answered -25308"), and nothing else of that text.
+func keychainError(op string, err error) *KeychainError {
+	text := err.Error()
+	if i := strings.LastIndexByte(text, ' '); i >= 0 {
+		text = text[i+1:]
+	}
+	status, perr := strconv.ParseInt(text, 10, 32)
+	if perr != nil {
+		status = 0
+	}
+	return &KeychainError{Op: op, Status: int32(status)}
+}
+
 // Secrets is the phone's keychain, with the app's access group so the extension shares it. Get
 // answers nil with no error when there is no value; Add keeps a value only where there is none
-// (Exists when there is), so the app and the extension making one secret at once keep one.
+// (Exists when there is), so the app and the extension making one secret at once keep one. Keys is
+// every key it holds, each on a line of its own.
 type Secrets interface {
 	Get(key string) ([]byte, error)
 	Set(key string, value []byte) error
 	Add(key string, value []byte) error
 	Remove(key string) error
+	Keys() (string, error)
+}
+
+// Enclave is the phone's security chip (the Secure Enclave): it seals and unseals a small value
+// with a key that never leaves it, and answers Locked before the first unlock.
+type Enclave interface {
+	Seal(plain []byte) ([]byte, error)
+	Unseal(sealed []byte) ([]byte, error)
+}
+
+// DeviceKey is the phone's own P-256 key in its security chip, as platform.DeviceKey has it; it
+// answers Locked before the first unlock.
+type DeviceKey interface {
+	PublicKey() ([]byte, error)
+	Sign(message []byte) ([]byte, error)
+	Replace() error
 }
 
 // Notifier is the phone's notifications: info is a JSON object of strings a tap needs.
@@ -54,12 +102,9 @@ type Browser interface {
 	Open(url string) error
 }
 
-// Attester is App Attest: a key's id, an attestation of a challenge, an assertion of one.
-type Attester interface {
-	KeyID() (string, error)
-	Attest(keyID, challenge string) ([]byte, error)
-	Assert(keyID, challenge string) ([]byte, error)
-	ForgetKey()
+// Backups keeps a folder out of the phone's backups (iCloud's and a computer's).
+type Backups interface {
+	Exclude(dir string) error
 }
 
 // Services is what the phone gives the engine; each may be left out.
@@ -68,9 +113,11 @@ type Services struct {
 	Notifier   Notifier
 	Locale     Locale
 	Browser    Browser
-	Attester   Attester
 	Neighbours Neighbours
 	Device     Device
+	Enclave    Enclave
+	DeviceKey  DeviceKey
+	Backups    Backups
 }
 
 // EmptyServices is an empty set, filled from Swift through its fields. Not named NewServices:
@@ -98,11 +145,17 @@ func (s *Services) platform() platform.Services {
 	if s.Browser != nil {
 		p.Browser = browser{s.Browser}
 	}
-	if s.Attester != nil {
-		p.Attest = attester{s.Attester}
-	}
 	if s.Neighbours != nil {
 		p.Neighbours = neighbours{s.Neighbours}
+	}
+	if s.Enclave != nil {
+		p.Enclave = enclave{s.Enclave}
+	}
+	if s.DeviceKey != nil {
+		p.DeviceKey = deviceKey{s.DeviceKey}
+	}
+	if s.Backups != nil {
+		p.Backups = s.Backups
 	}
 	return p
 }
@@ -115,7 +168,7 @@ func (a secrets) Get(key string) (model.Secret, bool, error) {
 		if err.Error() == Locked {
 			return model.Secret{}, false, ErrLocked
 		}
-		return model.Secret{}, false, errors.New("app: the keychain could not be read")
+		return model.Secret{}, false, keychainError("be read", err)
 	}
 	if len(v) == 0 {
 		// None there (an empty value is never kept: nil may come across the bridge as empty).
@@ -125,31 +178,131 @@ func (a secrets) Get(key string) (model.Secret, bool, error) {
 }
 
 func (a secrets) Set(key string, v model.Secret) error {
-	if key == "" {
+	if !keyable(key) {
 		return platform.ErrSecretKey
 	}
 	if err := a.s.Set(key, []byte(v.Reveal())); err != nil {
-		return errors.New("app: the keychain could not keep it")
+		return keychainError("keep it", err)
 	}
 	return nil
 }
 
 func (a secrets) Add(key string, v model.Secret) error {
-	if key == "" {
+	if !keyable(key) {
 		return platform.ErrSecretKey
 	}
 	if err := a.s.Add(key, []byte(v.Reveal())); err != nil {
 		if err.Error() == Exists {
 			return platform.ErrSecretExists
 		}
-		return errors.New("app: the keychain could not keep it")
+		return keychainError("keep it", err)
+	}
+	return nil
+}
+
+// List is every key the keychain holds.
+func (a secrets) List() ([]string, error) {
+	lines, err := a.s.Keys()
+	if err != nil {
+		if err.Error() == Locked {
+			return nil, ErrLocked
+		}
+		return nil, keychainError("list its keys", err)
+	}
+	return keyList(lines), nil
+}
+
+// RemoveAll removes every key the keychain holds, each tried whatever became of the others.
+func (a secrets) RemoveAll() error {
+	keys, err := a.List()
+	if err != nil {
+		return err
+	}
+	var failed []error
+	for _, key := range keys {
+		failed = append(failed, a.Remove(key))
+	}
+	return errors.Join(failed...)
+}
+
+// keyList is the keys of Keys' answer, one a line, without the empty lines.
+func keyList(lines string) []string {
+	var keys []string
+	for key := range strings.SplitSeq(lines, "\n") {
+		if key != "" {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// keyable is whether the keychain can hold key and list it back: not empty, no line break or NUL.
+func keyable(key string) bool { return key != "" && !strings.ContainsAny(key, "\n\x00") }
+
+type enclave struct{ e Enclave }
+
+// errChipLocked is the phone's chip before the first unlock: locked as the keychain is, and the
+// platform's lock of the chip, which a sealing store tells from a key that never opens.
+var errChipLocked = fmt.Errorf("%w: %w", ErrLocked, platform.ErrEnclaveLocked)
+
+func (a enclave) Seal(plain []byte) ([]byte, error) {
+	sealed, err := a.e.Seal(plain)
+	if err != nil {
+		if err.Error() == Locked {
+			return nil, errChipLocked
+		}
+		return nil, keychainError("seal it", err)
+	}
+	return sealed, nil
+}
+
+func (a enclave) Unseal(sealed []byte) ([]byte, error) {
+	plain, err := a.e.Unseal(sealed)
+	if err != nil {
+		if err.Error() == Locked {
+			return nil, errChipLocked
+		}
+		return nil, keychainError("unseal it", err)
+	}
+	return plain, nil
+}
+
+type deviceKey struct{ k DeviceKey }
+
+// failed is the phone's failure of its key as the engine keeps it: locked, or the keychain's.
+func (deviceKey) failed(op string, err error) error {
+	if err.Error() == Locked {
+		return errChipLocked
+	}
+	return keychainError(op, err)
+}
+
+func (a deviceKey) PublicKey() ([]byte, error) {
+	public, err := a.k.PublicKey()
+	if err != nil {
+		return nil, a.failed("give the device's key", err)
+	}
+	return public, nil
+}
+
+func (a deviceKey) Sign(message []byte) ([]byte, error) {
+	signature, err := a.k.Sign(message)
+	if err != nil {
+		return nil, a.failed("sign it", err)
+	}
+	return signature, nil
+}
+
+func (a deviceKey) Replace() error {
+	if err := a.k.Replace(); err != nil {
+		return a.failed("replace the device's key", err)
 	}
 	return nil
 }
 
 func (a secrets) Remove(key string) error {
 	if err := a.s.Remove(key); err != nil {
-		return errors.New("app: the keychain could not remove it")
+		return keychainError("remove it", err)
 	}
 	return nil
 }
@@ -178,14 +331,3 @@ func (a browser) Open(_ context.Context, url string) error {
 	}
 	return a.b.Open(url)
 }
-
-type attester struct{ a Attester }
-
-func (a attester) KeyID(context.Context) (string, error) { return a.a.KeyID() }
-func (a attester) Attest(_ context.Context, keyID, challenge string) ([]byte, error) {
-	return a.a.Attest(keyID, challenge)
-}
-func (a attester) Assert(_ context.Context, keyID, challenge string) ([]byte, error) {
-	return a.a.Assert(keyID, challenge)
-}
-func (a attester) ForgetKey(context.Context) { a.a.ForgetKey() }

@@ -17,6 +17,7 @@ import (
 	"github.com/outwright/outwright-engine/adapters/graph"
 	"github.com/outwright/outwright-engine/adapters/imap"
 	"github.com/outwright/outwright-engine/adapters/mime"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/accounts"
 	"github.com/outwright/outwright-engine/store"
@@ -52,7 +53,17 @@ func graphClosed() error { return &SyncError{Kind: KindGraph, Err: &graph.Error{
 
 // exclusive runs body in the account's turn, unless the syncer is retired.
 func (s *GraphSyncer) exclusive(ctx context.Context, body func(context.Context) error) error {
-	ctx = model.TurnOf(ctx)
+	ctx = model.WithMailbox(model.TurnOf(ctx), s.Account())
+	if retry.IsPaced(ctx) {
+		// The place on Graph is waited for before the account's turn, whose requests are unpaced
+		// (as Syncer.pace).
+		if c, err := s.client(ctx); err == nil {
+			if err := c.Pace(ctx); err != nil {
+				return &SyncError{Kind: KindCancelled, Err: err}
+			}
+		}
+		ctx = retry.Unpaced(ctx)
+	}
 	started := time.Now()
 	if err := takeTurn(ctx, s.lock); err != nil {
 		return &SyncError{Kind: KindCancelled, Err: err}
@@ -74,6 +85,7 @@ func (s *GraphSyncer) client(ctx context.Context) (*graph.Client, error) {
 	if err != nil {
 		return nil, s.mailErr(ctx, err)
 	}
+	c.MaxPages = s.pageLimit
 	return c, nil
 }
 
@@ -173,8 +185,9 @@ type listedFolder struct {
 }
 
 // listedFolders is the folders to show: each with its path (its parents' names joined), the
-// Outbox and folders without a name or a path left out, each path once.
-func listedFolders(listed []graph.MailFolder) []listedFolder {
+// Outbox, folders without a name or a path, and a reserved one at the top and those under it left
+// out, each path once.
+func listedFolders(listed []graph.MailFolder, reserved []string) []listedFolder {
 	byID := map[string]graph.MailFolder{}
 	for _, f := range listed {
 		byID[f.ID] = f
@@ -190,8 +203,13 @@ func listedFolders(listed []graph.MailFolder) []listedFolder {
 			return "", false
 		}
 		paths[id] = "" // a cycle comes back here and finds no path
+		_, held := byID[f.ParentID]
+		top := !held || f.ParentID == ""
+		if top && isReserved(reserved, f.DisplayName) {
+			return "", false
+		}
 		path := graphSegment(f.DisplayName)
-		if _, held := byID[f.ParentID]; held && f.ParentID != "" {
+		if !top {
 			parent, ok := pathOf(f.ParentID, depth+1)
 			if !ok {
 				return "", false
@@ -236,7 +254,7 @@ func (s *GraphSyncer) SyncFolders(ctx context.Context) error {
 		if err != nil {
 			return s.mailErr(ctx, err)
 		}
-		return s.refreshFolders(ctx, listedFolders(listed))
+		return s.refreshFolders(ctx, listedFolders(listed, s.reserved))
 	})
 }
 
@@ -481,7 +499,7 @@ func (s *GraphSyncer) match(listed []listedFolder, known []model.Folder, byGraph
 // dropFolder drops everything held from the folder but what the server never numbered, and
 // tells it.
 func (s *GraphSyncer) dropFolder(ctx context.Context, folder model.FolderID, uidValidity uint32) error {
-	gone, err := heldIDs(ctx, s.store, folder)
+	gone, err := heldIDs(ctx, s.store, folder, defaultIndexPage)
 	if err != nil {
 		return err
 	}
@@ -534,7 +552,7 @@ func (s *GraphSyncer) MessagesUnder(ctx context.Context, path, delimiter string)
 // page a turn of its own and its link kept as it is reached, so a sync cut short goes on where it
 // stopped. A delta link Graph refuses starts the folder over. Once the delta is through, the
 // folder's held mail from before the window (brought in by older mail or a search) is refreshed
-// by id. A change refused is returned once the folder is synced.
+// by id. What the queue's run reports (RunActions) is returned once the folder is synced.
 func (s *GraphSyncer) SyncFolder(ctx context.Context, folder model.FolderID) error {
 	var refusal error
 	if err := s.exclusive(ctx, func(ctx context.Context) error {
@@ -591,7 +609,7 @@ func (s *GraphSyncer) deltaStep(ctx context.Context, id model.FolderID, restarte
 	// A delta covers the window it began with. A wider one begins a delta again from its start,
 	// once the delta on the old link has taken its round (what was removed meanwhile goes first),
 	// nothing held dropped: what is held is matched by its Graph id. A narrower one keeps it.
-	window, fresh := syncWindowDays(ctx, s.store), link == ""
+	window, fresh := syncWindowDays(ctx, s.store, folder.Account), link == ""
 	began, err := s.store.GraphDeltaDays(ctx, id)
 	if err != nil {
 		return false, storeErr(err)
@@ -853,7 +871,18 @@ func (s *GraphSyncer) storeNew(ctx context.Context, c *graph.Client, folder mode
 		}
 		s.mu.Unlock()
 	}
-	s.tell(Change{Folder: folder.ID, Added: stored, Synced: synced})
+	told := stored
+	if synced {
+		// A blocked sender's mail is moved before the rows are told: nothing announces it.
+		plain := make([]model.MessageRow, 0, len(rows))
+		received := make([]time.Time, 0, len(rows))
+		for i, r := range rows {
+			plain = append(plain, r.Row)
+			received = append(received, fresh[i].Received)
+		}
+		told = s.blocks.sortStored(ctx, folder, stored, plain, received)
+	}
+	s.tell(Change{Folder: folder.ID, Added: told, Synced: synced})
 	return stored, nil
 }
 
@@ -888,11 +917,39 @@ func (s *GraphSyncer) removeIDs(ctx context.Context, folder model.FolderID, gone
 
 // followOutside refreshes the folder's held mail from before the window, which no delta covers:
 // read and flag state applied, a message now in another folder moved there, one Graph has not
-// removed.
+// removed. Each run follows the next maxOutsideWindow of it, from where the last run ended, and
+// starts again from the newest once it has passed the oldest; a run that fails leaves its place.
 func (s *GraphSyncer) followOutside(ctx context.Context, c *graph.Client, folder model.Folder, gid string) error {
-	held, err := s.store.HeldOutsideWindow(ctx, folder.ID, s.now().Add(-syncWindow(ctx, s.store)), maxOutsideWindow)
-	if err != nil || len(held) == 0 {
+	s.mu.Lock()
+	after := s.outside[folder.ID]
+	s.mu.Unlock()
+	size := maxOutsideWindow
+	if s.outsideSize > 0 {
+		size = s.outsideSize
+	}
+	held, last, err := s.store.HeldOutsideWindow(ctx, folder.ID, s.now().Add(-syncWindow(ctx, s.store, folder.Account)), after, size)
+	if err != nil {
 		return storeErr(err)
+	}
+	if len(held) < size {
+		last = store.HeldPlace{}
+	}
+	if err := s.followHeld(ctx, c, folder, gid, held); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.outside == nil {
+		s.outside = map[model.FolderID]store.HeldPlace{}
+	}
+	s.outside[folder.ID] = last
+	s.mu.Unlock()
+	return nil
+}
+
+// followHeld refreshes held, the folder's held mail from before the window (followOutside).
+func (s *GraphSyncer) followHeld(ctx context.Context, c *graph.Client, folder model.Folder, gid string, held []model.MessageID) error {
+	if len(held) == 0 {
+		return nil
 	}
 	of, err := s.store.GraphIDsOf(ctx, held)
 	if err != nil {
@@ -1103,7 +1160,8 @@ func (s *GraphSyncer) prefetchBody(ctx context.Context, message model.MessageID,
 	if err != nil {
 		return kept{}, err
 	}
-	data, err := c.MailMIME(ctx, gid, limit)
+	// Nobody waits for a body fetched ahead: spaced on a server that asked to wait.
+	data, err := c.MailMIME(retry.Paced(ctx), gid, limit)
 	if errors.Is(err, graph.ErrTooLarge) {
 		return kept{}, errBodyTooLarge
 	}
@@ -1173,9 +1231,10 @@ func (s *GraphSyncer) fetchBody(ctx context.Context, message model.MessageID, li
 // the bodies of; the rest wait for the next.
 const maxOpenSigned = 10
 
-// openSigned fetches the bodies of new signed messages Graph says carry attachments, each in a
-// turn of its own (FetchBody), so the list's paperclip is their own files: Graph counts the
-// signature. At best: a body that cannot be had leaves the row as its headers say until it is read.
+// openSigned fetches the bodies of new signed messages Graph says carry attachments, as fetch
+// ahead does (prefetchBody: read outside the account's turn, so an open, Older or a search never
+// waits for one), so the list's paperclip is their own files: Graph counts the signature. At best:
+// a body that cannot be had leaves the row as its headers say until it is read.
 func (s *GraphSyncer) openSigned(ctx context.Context) {
 	s.mu.Lock()
 	ids := s.toOpen[:min(len(s.toOpen), maxOpenSigned)]
@@ -1185,8 +1244,8 @@ func (s *GraphSyncer) openSigned(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		// Kept, a body that changed what the list shows tells it (keepWhole).
-		_ = s.FetchBody(ctx, id)
+		// Kept, a body that changed what the list shows tells it (keepWholeAhead).
+		_, _ = s.prefetchBody(ctx, id, maxGraphBody)
 	}
 }
 
@@ -1291,7 +1350,7 @@ func (s *GraphSyncer) Older(ctx context.Context, id model.FolderID, atLeast int)
 			return nil
 		}
 		if end.IsZero() {
-			end = s.now().Add(-syncWindow(ctx, s.store))
+			end = s.now().Add(-syncWindow(ctx, s.store, folder.Account))
 		}
 		c, err := s.client(ctx)
 		if err != nil {

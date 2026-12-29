@@ -34,7 +34,7 @@ func setProtection(ctx context.Context, tx execer, message model.MessageID, r *m
 // not read is an error, never nothing: it would go plain.
 func (s *Store) Protection(ctx context.Context, message model.MessageID) (*model.ProtectionRequirement, error) {
 	var data sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT protection FROM message WHERE id = ?`, int64(message)).Scan(&data)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT protection FROM message WHERE id = ?`, int64(message)).Scan(&data)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return nil, ErrNoSuchMessage

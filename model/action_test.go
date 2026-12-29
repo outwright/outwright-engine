@@ -5,8 +5,10 @@ package model
 
 import (
 	"encoding/json"
+	"math"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // TestAnActionRoundTripsThroughJSON: the queue stores actions as JSON, every kind of them.
@@ -132,5 +134,31 @@ func TestAMoveCarriesAReport(t *testing.T) {
 	old, err := DecodeAction([]byte(`{"kind":"move","message":1,"toKind":"junk"}`))
 	if err != nil || old.Report != "" {
 		t.Fatalf("%+v %v", old, err)
+	}
+}
+
+// A send is held until its time, and never by a time further ahead than MaxHold.
+func TestHeldAt(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	cases := []struct {
+		name string
+		a    Action
+		want bool
+	}{
+		{"not a send", Action{Kind: ActionSetRead, Message: 1, HoldUntil: now.Unix() + 10}, false},
+		{"held", Action{Kind: ActionSend, Message: 1, HoldUntil: now.Unix() + 10}, true},
+		{"due", Action{Kind: ActionSend, Message: 1, HoldUntil: now.Unix()}, false},
+		{"no hold", Action{Kind: ActionSend, Message: 1}, false},
+		{"too far ahead", Action{Kind: ActionSend, Message: 1, HoldUntil: now.Unix() + 61}, false},
+		{"at the limit", Action{Kind: ActionSend, Message: 1, HoldUntil: now.Unix() + 60}, true},
+		{"overflowing", Action{Kind: ActionSend, Message: 1, HoldUntil: math.MaxInt64}, false},
+	}
+	for _, c := range cases {
+		if got := c.a.HeldAt(now); got != c.want {
+			t.Errorf("%s: held %v, want %v", c.name, got, c.want)
+		}
+	}
+	if (Action{Kind: ActionSend, Message: 1, HoldUntil: math.MinInt64}).HeldAt(time.Unix(math.MaxInt64/2, 0)) {
+		t.Error("a time far behind holds")
 	}
 }

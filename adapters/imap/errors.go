@@ -6,6 +6,8 @@ package imap
 import (
 	"errors"
 	"fmt"
+
+	"github.com/outwright/outwright-engine/adapters/lineconn"
 )
 
 // Kind is why an IMAP operation failed.
@@ -29,6 +31,14 @@ const (
 	KindFolderMissing
 	// KindCancelled is a call whose context ended while it waited for its turn; nothing was sent.
 	KindCancelled
+	// KindCertificate is a server whose certificate does not verify (lineconn.ErrCertificate);
+	// nothing was sent over it.
+	KindCertificate
+	// KindUnknownHost is a server name that does not exist (lineconn.ErrUnknownHost).
+	KindUnknownHost
+	// KindDataBeforeTLS is a server that sent more after its STARTTLS answer, before the handshake
+	// (lineconn.ErrDataBeforeTLS): what someone in the middle does to inject an answer.
+	KindDataBeforeTLS
 )
 
 // Error is why an IMAP operation failed. It never carries a credential or message text: Text is
@@ -40,6 +50,9 @@ type Error struct {
 	// Code is the response code the server marked its NO with (UNAVAILABLE or SERVERBUG for
 	// KindUnavailable; OVERQUOTA, NOPERM and the like for KindNo), upper case; empty for none.
 	Code string
+	// Command is the verb of the command the server refused ("APPEND", "UID MOVE"); empty when
+	// the error is no answer to one.
+	Command string
 }
 
 const textLimit = 200
@@ -47,7 +60,8 @@ const textLimit = 200
 func (e *Error) Error() string {
 	names := map[Kind]string{KindNet: "network", KindStartTLSNotOffered: "STARTTLS not offered", KindAuthenticationFailed: "authentication failed",
 		KindNo: "refused", KindUnavailable: "unavailable", KindBad: "bad command", KindProtocolViolation: "protocol violation",
-		KindExtensionMissing: "extension missing", KindFolderMissing: "folder missing", KindCancelled: "cancelled"}
+		KindExtensionMissing: "extension missing", KindFolderMissing: "folder missing", KindCancelled: "cancelled",
+		KindCertificate: "certificate does not verify", KindUnknownHost: "unknown host", KindDataBeforeTLS: "data before TLS"}
 	switch {
 	case e.Net != nil:
 		return fmt.Sprintf("imap: %s: %v", names[e.Kind], e.Net)
@@ -109,7 +123,20 @@ func IsTemporary(err error) bool {
 	return false
 }
 
-func netError(err error) error { return &Error{Kind: KindNet, Net: err} }
+// netError is a connection's failure: a certificate that does not verify, an unknown host and
+// data sent before TLS have kinds of their own, never the network's.
+func netError(err error) error {
+	kind := KindNet
+	switch {
+	case errors.Is(err, lineconn.ErrCertificate):
+		kind = KindCertificate
+	case errors.Is(err, lineconn.ErrUnknownHost):
+		kind = KindUnknownHost
+	case errors.Is(err, lineconn.ErrDataBeforeTLS):
+		kind = KindDataBeforeTLS
+	}
+	return &Error{Kind: kind, Net: err}
+}
 
 // AsksToWait is whether err is a NO that asks to wait (RFC 5530 UNAVAILABLE, LIMIT, INUSE: the
 // codes the client waits out itself), still so after the client's tries.

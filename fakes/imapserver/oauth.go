@@ -9,10 +9,11 @@ import (
 	"github.com/outwright/outwright-engine/fakes"
 )
 
-// `AUTHENTICATE XOAUTH2`, with or without SASL-IR, as Microsoft's servers answer it.
+// `AUTHENTICATE XOAUTH2`, with or without SASL-IR, as Microsoft's servers answer it, and
+// `AUTHENTICATE OAUTHBEARER` (RFC 7628).
 
-// AcceptToken accepts this access token for the address (User when "") over XOAUTH2, replacing
-// any earlier one, and offers AUTH=XOAUTH2 from now on.
+// AcceptToken accepts this access token for the address (User when "") over XOAUTH2, and over
+// OAUTHBEARER once offered, replacing any earlier one, and offers AUTH=XOAUTH2 from now on.
 func (s *Server) AcceptToken(token, user string) {
 	if user == "" {
 		user = User
@@ -29,18 +30,41 @@ func (s *Server) OfferSASLIR(offered bool) {
 	s.offersSASLIR = offered
 }
 
+// OfferOAuthBearer offers AUTH=OAUTHBEARER from now on; a refused token's error challenge names
+// openIDConfiguration (none when "").
+func (s *Server) OfferOAuthBearer(openIDConfiguration string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.offersBearer = true
+	s.bearerOpenID = openIDConfiguration
+}
+
+// AuthenticateAttempts is how many AUTHENTICATE commands came, whatever their mechanism.
+func (s *Server) AuthenticateAttempts() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.authenticates
+}
+
 func (s *Server) authenticate(id int, tag string, arguments []token) outcome {
 	sess := s.sessions[id]
 	if s.offersStartTLS(sess) {
 		s.reply(id, tag+" NO [PRIVACYREQUIRED] STARTTLS first")
 		return keepOpen
 	}
-	if len(arguments) == 0 || !strings.EqualFold(arguments[0].textOr(), "XOAUTH2") || arguments[0].kind == listToken ||
-		len(s.oauthTokens) == 0 {
+	s.authenticates++
+	mechanism := ""
+	if len(arguments) > 0 && arguments[0].kind != listToken {
+		mechanism = strings.ToUpper(arguments[0].textOr())
+	}
+	xoauth2 := mechanism == "XOAUTH2" && len(s.oauthTokens) > 0
+	bearer := mechanism == "OAUTHBEARER" && s.offersBearer
+	if !xoauth2 && !bearer {
 		s.reply(id, tag+" NO [CANNOT] Unsupported mechanism")
 		return keepOpen
 	}
 	sess.saslTag = tag
+	sess.saslBearer = bearer
 	sess.saslAwaitingAck = false
 	if len(arguments) > 1 {
 		if initial, ok := arguments[1].text(); ok {
@@ -71,16 +95,24 @@ func (s *Server) continueAuthentication(id int, text string) outcome {
 func (s *Server) check(id int, response string, initialResponse bool) outcome {
 	sess := s.sessions[id]
 	tag := sess.saslTag
-	user, tok, ok := fakes.DecodeXOAuth2(response)
-	accepted := false
-	if ok {
-		want, known := s.oauthTokens[user]
-		accepted = known && want == tok
+	attempt := fakes.TokenAttempt{InitialResponse: initialResponse}
+	var tok string
+	ok := false
+	challenge := fakes.XOAuth2ErrorChallenge
+	if sess.saslBearer {
+		attempt.User, attempt.Host, attempt.Port, tok, ok = fakes.DecodeOAuthBearer(response)
+		challenge = fakes.OAuthBearerChallenge(s.bearerOpenID)
+	} else {
+		attempt.User, tok, ok = fakes.DecodeXOAuth2(response)
 	}
-	s.tokenAttempts = append(s.tokenAttempts, fakes.TokenAttempt{User: user, Accepted: accepted, InitialResponse: initialResponse})
-	if !accepted {
+	if ok {
+		want, known := s.oauthTokens[attempt.User]
+		attempt.Accepted = known && want == tok
+	}
+	s.tokenAttempts = append(s.tokenAttempts, attempt)
+	if !attempt.Accepted {
 		sess.saslAwaitingAck = true
-		s.reply(id, "+ "+fakes.XOAuth2ErrorChallenge)
+		s.reply(id, "+ "+challenge)
 		return keepOpen
 	}
 	sess.saslTag = ""

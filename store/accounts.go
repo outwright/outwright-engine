@@ -94,7 +94,7 @@ func (s *Store) dropOldMailbox(ctx context.Context, id model.AccountID, change f
 	if err != nil || model.SameMailbox(current, next) {
 		return nil
 	}
-	folders, err := messageIDs(ctx, s.db, `SELECT id FROM folder WHERE account = ? LIMIT ?`, string(id), maxRows)
+	folders, err := messageIDs(ctx, s.readDB(ctx), `SELECT id FROM folder WHERE account = ? LIMIT ?`, string(id), maxRows)
 	if err != nil {
 		return wrap("change account", err)
 	}
@@ -162,7 +162,7 @@ func putAccount(ctx context.Context, tx execer, a model.Account) error {
 
 // Accounts is every account, in the owner's order. One whose row cannot be read is left out.
 func (s *Store) Accounts(ctx context.Context) ([]model.Account, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT data FROM account WHERE id NOT IN (SELECT account FROM account_leaving) ORDER BY sort_order, email, id LIMIT ?`, maxAccounts)
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT data FROM account WHERE id NOT IN (SELECT account FROM account_leaving) ORDER BY sort_order, email, id LIMIT ?`, maxAccounts)
 	if err != nil {
 		return nil, wrap("accounts", err)
 	}
@@ -183,7 +183,7 @@ func (s *Store) Accounts(ctx context.Context) ([]model.Account, error) {
 // Account is one account; ErrNoSuchAccount when there is none, or its row cannot be read.
 func (s *Store) Account(ctx context.Context, id model.AccountID) (model.Account, error) {
 	var data string
-	err := s.db.QueryRowContext(ctx, `SELECT data FROM account WHERE id = ? AND id NOT IN (SELECT account FROM account_leaving)`, string(id)).Scan(&data)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT data FROM account WHERE id = ? AND id NOT IN (SELECT account FROM account_leaving)`, string(id)).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Account{}, ErrNoSuchAccount
 	}
@@ -246,9 +246,13 @@ type LeavingAccount struct {
 // opRemove is the write gate's name of a group of an account's removal.
 const opRemove = "remove account"
 
-// leavingAccounts is the ids of the accounts being removed, for the reads that span every account
-// to leave out: the account table is small, so it costs them nothing that grows with the mailbox.
-const leavingAccounts = `(SELECT account FROM account_leaving)`
+// hiddenAccounts is the ids of the accounts being removed or turned off on this device, for the
+// reads that span every account to leave out: both tables are small, so it costs them nothing
+// that grows with the mailbox.
+const hiddenAccounts = `(SELECT account FROM account_leaving UNION SELECT account FROM account_off)`
+
+// listedEvent is an event of an account not hidden, or of a subscribed calendar (no account).
+const listedEvent = `(e.account IS NULL OR e.account NOT IN ` + hiddenAccounts + `)`
 
 // LeaveAccount marks the account as leaving, in one short write, before any of it is deleted: from
 // then on Accounts and Account leave it out, so nothing syncs it, and its removal goes on
@@ -288,7 +292,7 @@ func (s *Store) LeaveAccount(ctx context.Context, id model.AccountID) error {
 
 // Leaving is every account being removed, with how far its removal has got.
 func (s *Store) Leaving(ctx context.Context) ([]LeavingAccount, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT a.id, a.email, l.total, l.deleted
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT a.id, a.email, l.total, l.deleted
 		FROM account a JOIN account_leaving l ON l.account = a.id ORDER BY a.sort_order, a.email, a.id LIMIT ?`, maxAccounts)
 	if err != nil {
 		return nil, wrap("leaving accounts", err)
@@ -370,7 +374,7 @@ func (s *Store) FinishRemovingAccount(ctx context.Context, id model.AccountID, t
 // removalProgress is how far a leaving account's removal has got: its messages deleted of all it
 // had. sql.ErrNoRows when it is gone.
 func (s *Store) removalProgress(ctx context.Context, id model.AccountID) (done, total int, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT COALESCE(l.total, 0), COALESCE(l.deleted, 0)
+	err = s.readDB(ctx).QueryRowContext(ctx, `SELECT COALESCE(l.total, 0), COALESCE(l.deleted, 0)
 		FROM account a LEFT JOIN account_leaving l ON l.account = a.id WHERE a.id = ?`,
 		string(id)).Scan(&total, &done)
 	return done, max(total, done), err
@@ -423,7 +427,7 @@ func (s *Store) removeGroup(ctx context.Context, id model.AccountID) (deleted in
 
 // someIDs is the ids query selects, its last argument the most it gives.
 func (s *Store) someIDs(ctx context.Context, query string, args ...any) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readDB(ctx).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +449,7 @@ func (s *Store) someIDs(ctx context.Context, query string, args ...any) ([]int64
 // owner's holds it (that removal finishes it).
 func (s *Store) leavingStep(ctx context.Context) (bool, error) {
 	var id string
-	err := s.db.QueryRowContext(ctx, `SELECT account FROM account_leaving ORDER BY account LIMIT 1`).Scan(&id)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT account FROM account_leaving ORDER BY account LIMIT 1`).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}

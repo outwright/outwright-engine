@@ -135,6 +135,9 @@ type mail struct {
 	last      time.Time
 	// queryLimit is the most ids one Email/query answers, 0 for maxQuery (SetQueryLimit).
 	queryLimit int
+	// updateRefusal is the SetError every Email/set update is refused with, "" for none
+	// (RefuseEmailUpdates).
+	updateRefusal string
 }
 
 func (m *mail) init() {
@@ -311,12 +314,38 @@ func (s *Server) DeliverAs(id, mailbox string, raw []byte, at time.Time) string 
 	return e.id
 }
 
+// FileAlso puts every Email in the mailbox named too, made at the top level when there is none, as
+// a client filing a copy does.
+func (s *Server) FileAlso(mailbox string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := s.states()
+	b := s.named(mailbox)
+	if b == nil {
+		b = s.addMailbox(mailbox, "", "")
+	}
+	for _, e := range s.sortedEmails() {
+		e.mailboxes[b.id] = true
+		s.emailLog.record(e.id, updated)
+	}
+	s.announce(before)
+}
+
 // SetQueryLimit makes n the most ids one Email/query answers (0 for maxQuery), as a server's own
 // limit: a query asking for more is cut to it, its answer's limit saying so.
 func (s *Server) SetQueryLimit(n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.queryLimit = n
+}
+
+// RefuseEmailUpdates makes every later Email/set update of an Email the server has answer
+// notUpdated with a SetError of kind (such as "forbidden" or "overQuota", RFC 8620 › 5.3), the
+// Email left as it was; "" takes updates again.
+func (s *Server) RefuseEmailUpdates(kind string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.updateRefusal = kind
 }
 
 // MailboxID is the id of the mailbox with the name (else the role), "" for none.
@@ -1048,6 +1077,10 @@ func (s *Server) emailSet(req *request, args map[string]json.RawMessage) (map[st
 			notUpdated[raw] = setError("notFound", "")
 			continue
 		}
+		if s.updateRefusal != "" {
+			notUpdated[raw] = setError(s.updateRefusal, "")
+			continue
+		}
 		mailboxes, keywords, bad := s.patchEmail(e, a.Update[raw])
 		if bad != "" {
 			notUpdated[raw] = setError("invalidProperties", bad)
@@ -1233,8 +1266,9 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request) {
 	if ok {
 		b, ok = s.blobs[parts[1]]
 	}
+	ok = ok && !s.lostBlobs
 	s.mu.Unlock()
-	s.holdBack()
+	s.holdBack(r.Context())
 	if r.Method != "GET" || !ok {
 		w.WriteHeader(http.StatusNotFound)
 		return

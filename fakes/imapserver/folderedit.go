@@ -11,7 +11,8 @@ import (
 
 // The folder commands, as Sources/OutwrightFakes/FakeIMAPServer+FolderEdits.swift: RENAME (the
 // subfolders go along), DELETE (refused while subfolders remain, as Dovecot does), SUBSCRIBE,
-// UNSUBSCRIBE, LSUB and STATUS (MESSAGES); Refuse makes any of them, CREATE and SELECT refuse.
+// UNSUBSCRIBE, LSUB and STATUS (MESSAGES); Refuse makes any of them, CREATE, SELECT, MOVE and
+// COPY refuse.
 
 // refusal is a command refused for a folder: the answer, and how many more times (0: always).
 type refusal struct {
@@ -20,7 +21,7 @@ type refusal struct {
 }
 
 // Refuse makes the next times commands verb on path answer answer (such as "NO" or "NO [CANNOT]");
-// times 0 refuses every one.
+// times 0 refuses every one. A MOVE or COPY is refused by the folder it goes to.
 func (s *Server) Refuse(verb, path, answer string, times int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

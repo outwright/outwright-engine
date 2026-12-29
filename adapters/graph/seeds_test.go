@@ -5,6 +5,8 @@ package graph
 
 import (
 	"bytes"
+	"math"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -217,5 +219,55 @@ func mailWithinCaps(t *testing.T, m MailMessage) {
 		len([]rune(m.Subject)) > maxSubject || len([]rune(m.Preview)) > maxPreview ||
 		len([]rune(m.InternetMessageID)) > maxMessageID {
 		t.Fatalf("message past its caps: %d to, %d cc", len(m.To), len(m.Cc))
+	}
+}
+
+// fileListingSeeds are FuzzFileListing's seeds, run as unit cases by TestFileListingSeeds.
+func fileListingSeeds(_ testing.TB, add func(data []byte)) {
+	for _, seed := range []string{
+		`{"value":[{"id":"a1","name":"data.bin"},{"id":"","name":"data.bin"}]}`, `{"value":[{"id":7,"name":"data.bin"},{"name":7}]}`,
+		`{"value":null}`, `[]`, ``,
+	} {
+		add([]byte(seed))
+	}
+}
+
+func TestFileListingSeeds(t *testing.T) {
+	fileListingSeeds(t, func(data []byte) { checkFileListing(t, data) })
+}
+
+func checkFileListing(t *testing.T, data []byte) {
+	id, ok, err := fileNamed(data, "data.bin")
+	if ok != (id != "") || (err != nil && ok) || len([]rune(id)) > maxID {
+		t.Fatalf("%q %v %v", id, ok, err)
+	}
+}
+
+// folderMessagesSeeds are FuzzFolderMessages's seeds, run as unit cases by
+// TestFolderMessagesSeeds.
+func folderMessagesSeeds(_ testing.TB, add func(data []byte)) {
+	for _, seed := range []string{
+		`{"value":[{"id":"f1","displayName":"ov-start-1","totalItemCount":2,"messages":[{"id":"m1"},{"id":""},7]}],"@odata.nextLink":"https://graph.example.org/v1.0/me/mailFolders?$skip=1"}`,
+		`{"value":[{"id":"f2","totalItemCount":-1e300,"messages":{}}]}`, `{"value":[{"id":"f3","totalItemCount":1e300}]}`,
+		`{"value":[1],"@odata.nextLink":7}`, ``,
+	} {
+		add([]byte(seed))
+	}
+}
+
+func TestFolderMessagesSeeds(t *testing.T) {
+	folderMessagesSeeds(t, func(data []byte) { checkFolderMessages(t, data) })
+}
+
+func checkFolderMessages(t *testing.T, data []byte) {
+	folders, _, err := folderMessagesPage(data)
+	if err != nil && len(folders) != 0 {
+		t.Fatalf("folders with an error: %v", err)
+	}
+	for _, f := range folders {
+		if f.ID == "" || len([]rune(f.ID)) > maxID || len([]rune(f.Name)) > maxFolderName || f.Total < 0 || f.Total > math.MaxInt32 ||
+			slices.ContainsFunc(f.Messages, func(id string) bool { return id == "" || len([]rune(id)) > maxID }) {
+			t.Fatalf("a folder past its caps: %+v", f)
+		}
 	}
 }

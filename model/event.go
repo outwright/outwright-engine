@@ -117,6 +117,30 @@ type EventDetails struct {
 	IsPrivate bool `json:"isPrivate,omitempty"`
 	// Sequence is SEQUENCE, 0 when absent.
 	Sequence int `json:"sequence"`
+	// JoinURL is the link that joins the event's online meeting, from its structured data
+	// (CONFERENCE, a provider's own property, Graph's onlineMeeting); "" for none. Read only:
+	// the owner never writes it.
+	JoinURL string `json:"joinUrl,omitempty"`
+	// NoProposals: the organiser forbids proposals of a new time (Outlook's
+	// X-MICROSOFT-DISALLOW-COUNTER, Graph's allowNewTimeProposals false). Read only.
+	NoProposals bool `json:"noProposals,omitempty"`
+	// Proposals are the guests' proposals of a new time as the server holds them (Graph's
+	// attendees' proposedNewTime); a proposal by mail is kept by the store instead. Read only.
+	Proposals []GuestProposal `json:"proposals,omitempty"`
+}
+
+// EventProposal is a proposed new time for an event or one occurrence, with a note (RFC 5546 ›
+// 3.2.7, a COUNTER; Graph's proposedNewTime).
+type EventProposal struct {
+	Start EventTime `json:"start"`
+	End   EventTime `json:"end"`
+	Note  string    `json:"note,omitempty"`
+}
+
+// GuestProposal is one guest's proposal.
+type GuestProposal struct {
+	Guest string `json:"guest"`
+	EventProposal
 }
 
 // Following is a range's (RANGE=THISANDFUTURE) details after the series event changed from old
@@ -132,6 +156,8 @@ func (d EventDetails) Following(old, next EventDetails) EventDetails {
 	takeField(&out.Attendees, d.Attendees, old.Attendees, next.Attendees, slices.Equal[[]Attendee])
 	takeField(&out.ShowAs, d.ShowAs, old.ShowAs, next.ShowAs, eq)
 	takeField(&out.IsPrivate, d.IsPrivate, old.IsPrivate, next.IsPrivate, eq)
+	takeField(&out.JoinURL, d.JoinURL, old.JoinURL, next.JoinURL, eq)
+	takeField(&out.NoProposals, d.NoProposals, old.NoProposals, next.NoProposals, eq)
 	return out
 }
 

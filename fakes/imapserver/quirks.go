@@ -6,6 +6,8 @@ package imapserver
 import (
 	"strings"
 	"time"
+
+	"github.com/outwright/outwright-engine/fakes"
 )
 
 // Answers a real server may give that RFC 3501 allows but the usual fake does not.
@@ -93,6 +95,14 @@ func (s *Server) StripStartTLS() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stripsStartTLS = true
+}
+
+// SendAfterStartTLS makes the server write line right after its STARTTLS answer, in the same
+// write and before the handshake: someone in the middle injecting an answer.
+func (s *Server) SendAfterStartTLS(line string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.afterStartTLS = line
 }
 
 // HoldSearches makes every SEARCH, in any folder, go unanswered until ReleaseSearches or a Stop
@@ -210,8 +220,8 @@ func (s *Server) Held() int {
 }
 
 // slowAnswer is the wait a slow server makes before it answers command in the session with
-// selected selected, while one of the holds keeps it.
-func (s *Server) slowAnswer(command []byte, selected string) {
+// selected selected, while one of the holds keeps it and the client has not let the connection go.
+func (s *Server) slowAnswer(c *fakes.Conn, command []byte, selected string) {
 	text := strings.ToUpper(string(command))
 	s.mu.Lock()
 	// The SEARCH HoldNextSearch waits for is this one: it alone is held.
@@ -224,6 +234,11 @@ func (s *Server) slowAnswer(command []byte, selected string) {
 	for {
 		s.mu.Lock()
 		held := !s.stopped && (s.isHeld(text, selected) || once && s.searchOnceHeld)
+		s.mu.Unlock()
+		if held && c.Gone() {
+			held = false
+		}
+		s.mu.Lock()
 		switch {
 		case held && !counted:
 			s.heldNow++
@@ -347,4 +362,23 @@ func (s *Server) unselect(id int, tag string) {
 	}
 	sess.selected = ""
 	s.reply(id, tag+" OK UNSELECT completed")
+}
+
+// countWholeFetch counts a FETCH of the whole body of the message uid in the folder of key path.
+func (s *Server) countWholeFetch(path string, uid uint32) {
+	if s.wholeFetches == nil {
+		s.wholeFetches = map[string]map[uint32]int{}
+	}
+	if s.wholeFetches[path] == nil {
+		s.wholeFetches[path] = map[uint32]int{}
+	}
+	s.wholeFetches[path][uid]++
+}
+
+// WholeFetches is how many times the message uid in path was fetched whole (BODY.PEEK[] or
+// BODY[]).
+func (s *Server) WholeFetches(path string, uid uint32) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.wholeFetches[key(path)][uid]
 }

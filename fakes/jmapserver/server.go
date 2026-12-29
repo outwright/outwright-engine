@@ -15,12 +15,13 @@
 // textBody, htmlBody, attachments, bodyValues and headers), Email/query, Email/changes, Email/set
 // (keywords, mailboxIds and destroy; it makes an Email only by import) and Email/import from an
 // uploaded blob; blob upload and download; the event source (RFC 8620 §7.3, text/event-stream with
-// state events); and PushSubscription/get and /set (§7.2), sending each new subscription's
+// state events); with Options.Sieve, SieveScript/get, /set and /validate (RFC 9661); and
+// PushSubscription/get and /set (§7.2), sending each new subscription's
 // PushVerification and, once verified, each StateChange to its URL, encrypted to its keys
 // (RFC 8291). A request over a limit is refused as RFC 8620 says.
 //
 // Seeding and inspection: AddMailbox, Deliver, DeliverAt, MailboxID, Mailboxes, Emails,
-// PushSubscriptions, DropPushSubscription.
+// PushSubscriptions, DropPushSubscription, SieveScripts.
 //
 // Counters: Requests (each method call by name, and "session", "upload", "download" and
 // "eventsource" for the other requests), ForgetRequests, PeakConcurrent (API requests and
@@ -28,11 +29,13 @@
 //
 // Controls: SetLimits, AcceptPassword, AcceptToken, ForgetStates (every state before now answers
 // cannotCalculateChanges), Refuse (every request answers a status), Hold (every answer held back,
-// after its work is done), WithholdVerification.
+// after its work is done), WithholdVerification, RefuseSieve, RefuseEmailUpdates (every Email/set
+// update notUpdated with a SetError).
 package jmapserver
 
 import (
 	"cmp"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -86,14 +89,22 @@ type Server struct {
 	tokens   map[string]bool
 	limits   Limits
 	status   int
+	// lostBlobs answers every download 404 (LoseBlobs).
+	lostBlobs bool
+	// throttle is how many downloads are still to be answered 429, with retryAfter (LimitDownloads).
+	throttle   int
+	retryAfter string
 	// holding keeps every answer back once its work is done (Hold); heldNow is how many are kept
 	// back now (Held).
 	holding bool
 	heldNow int
+	// latency is how long each answer is kept back, for a perf run (Delay).
+	latency time.Duration
 	// apiPath is where the API is under /jmap/ ("" for api/; MoveAPI).
 	apiPath string
-	// lose is the methods whose next request is done and its answer lost (LoseAnswer).
-	lose     map[string]bool
+	// lose is the methods whose next request is done and its answer lost, by the status answered
+	// instead (LoseAnswer, AnswerDoneWith).
+	lose     map[string]int
 	requests []string
 	inFlight int
 	uploads  int
@@ -102,13 +113,19 @@ type Server struct {
 
 	mail
 	push
+	sieve    sieve
+	vacation vacation
 }
 
 // New starts a fake JMAP server for the length of the test, with the usual mailboxes (Inbox,
-// Drafts, Sent, Trash, Junk and Archive, each with its role).
-func New(t testing.TB) *Server {
+// Drafts, Sent, Trash, Junk and Archive, each with its role), offering what opts name.
+func New(t testing.TB, opts ...Options) *Server {
 	t.Helper()
 	s := &Server{done: make(chan struct{}), user: User, password: Password, tokens: map[string]bool{}, limits: defaults}
+	for _, o := range opts {
+		s.sieve.offered = s.sieve.offered || o.Sieve
+		s.vacation.offered = s.vacation.offered || o.Vacation
+	}
 	s.mail.init()
 	s.push.init()
 	s.srv = httptest.NewServer(http.HandlerFunc(s.serve))
@@ -170,11 +187,51 @@ func (s *Server) AcceptToken(token string) {
 	s.tokens[token] = true
 }
 
+// RefuseToken stops signing in token (one AcceptToken took): a token its provider has retired.
+func (s *Server) RefuseToken(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.tokens, token)
+}
+
 // Refuse answers every request with status, an empty body; 0 answers them again.
 func (s *Server) Refuse(status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.status = status
+}
+
+// LimitDownloads has the next n downloads answered 429 (RFC 6585 §4), with a Retry-After of retryAfter
+// ("" for none), as a proxy that limits requests does.
+func (s *Server) LimitDownloads(n int, retryAfter string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.throttle, s.retryAfter = n, retryAfter
+}
+
+// throttled takes one of the 429s LimitDownloads asked for, and answers it.
+func (s *Server) throttled(w http.ResponseWriter) bool {
+	s.mu.Lock()
+	refuse, retryAfter := s.throttle > 0, s.retryAfter
+	if refuse {
+		s.throttle--
+	}
+	s.mu.Unlock()
+	if !refuse {
+		return false
+	}
+	if retryAfter != "" {
+		w.Header().Set("Retry-After", retryAfter)
+	}
+	w.WriteHeader(http.StatusTooManyRequests)
+	return true
+}
+
+// LoseBlobs has every download answered 404, the messages still there.
+func (s *Server) LoseBlobs(lose bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lostBlobs = lose
 }
 
 // MoveAPI moves the API to another url, as a server reconfigured does: the session names the new
@@ -188,13 +245,17 @@ func (s *Server) MoveAPI() {
 
 // LoseAnswer has the next request calling method done in full and its answer lost: the client
 // gets a 502, as from a proxy whose connection to the server broke after the work.
-func (s *Server) LoseAnswer(method string) {
+func (s *Server) LoseAnswer(method string) { s.AnswerDoneWith(method, http.StatusBadGateway) }
+
+// AnswerDoneWith has the next request calling method done in full and answered status (an empty
+// problem) instead of its answer: a 503 from a gateway whose server took the request.
+func (s *Server) AnswerDoneWith(method string, status int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.lose == nil {
-		s.lose = map[string]bool{}
+		s.lose = map[string]int{}
 	}
-	s.lose[method] = true
+	s.lose[method] = status
 }
 
 // Hold keeps every answer (the session, API calls, uploads and downloads) back once its work is
@@ -220,14 +281,37 @@ func (s *Server) Held() int {
 	return s.heldNow
 }
 
-// holdBack waits while answers are held (Hold), the server not closed.
-func (s *Server) holdBack() {
+// Delay keeps every answer back this long once its work is done, as a slow server does; 0 answers
+// at once. Only a perf run measures what a slow server costs: a test takes its order from Hold.
+func (s *Server) Delay(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.latency = d
+}
+
+// holdBack waits while answers are held (Hold), the server not closed and ctx (the request's,
+// which ends when the client lets it go) not ended.
+func (s *Server) holdBack(ctx context.Context) {
+	s.mu.Lock()
+	latency := s.latency
+	s.mu.Unlock()
+	if latency > 0 {
+		timer := time.NewTimer(latency)
+		select {
+		case <-timer.C:
+		case <-s.done:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+	}
 	counted := false
 	for {
 		s.mu.Lock()
 		held := s.holding
 		select {
 		case <-s.done:
+			held = false
+		case <-ctx.Done():
 			held = false
 		default:
 		}
@@ -320,14 +404,16 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		body := s.sessionObject()
 		s.mu.Unlock()
-		s.holdBack()
+		s.holdBack(r.Context())
 		writeJSON(w, 200, body)
 	case "api":
-		s.inFlightDo(w, false, func() (int, any) { return s.api(r) })
+		s.inFlightDo(w, r, false, func() (int, any) { return s.api(r) })
 	case "upload":
-		s.inFlightDo(w, true, func() (int, any) { return s.upload(r) })
+		s.inFlightDo(w, r, true, func() (int, any) { return s.upload(r) })
 	case "download":
-		s.download(w, r)
+		if !s.throttled(w) {
+			s.download(w, r)
+		}
 	case "eventsource":
 		s.eventSource(w, r)
 	default:
@@ -373,7 +459,7 @@ func (s *Server) leave(upload bool) {
 
 // inFlightDo answers a request counted in flight: refused over the concurrency limit, else work's
 // answer (held back while Hold holds answers).
-func (s *Server) inFlightDo(w http.ResponseWriter, upload bool, work func() (int, any)) {
+func (s *Server) inFlightDo(w http.ResponseWriter, r *http.Request, upload bool, work func() (int, any)) {
 	defer s.leave(upload)
 	if !s.enter(upload) {
 		limit := "maxConcurrentRequests"
@@ -384,7 +470,7 @@ func (s *Server) inFlightDo(w http.ResponseWriter, upload bool, work func() (int
 		return
 	}
 	status, body := work()
-	s.holdBack()
+	s.holdBack(r.Context())
 	writeJSON(w, status, body)
 }
 
@@ -392,7 +478,7 @@ func (s *Server) inFlightDo(w http.ResponseWriter, upload bool, work func() (int
 func (s *Server) sessionObject() map[string]any {
 	base := s.srv.URL + "/jmap/"
 	l := s.limits
-	return map[string]any{
+	session := map[string]any{
 		"capabilities": map[string]any{
 			coreCapability: map[string]any{"maxSizeUpload": l.MaxSizeUpload, "maxConcurrentUpload": l.MaxConcurrentUpload,
 				"maxSizeRequest": l.MaxSizeRequest, "maxConcurrentRequests": l.MaxConcurrentRequests,
@@ -412,6 +498,9 @@ func (s *Server) sessionObject() map[string]any {
 		"eventSourceUrl":  base + "eventsource/?types={types}&closeafter={closeafter}&ping={ping}",
 		"state":           "s" + strconv.Itoa(s.session),
 	}
+	s.sieveSession(session)
+	s.vacationSession(session)
+	return session
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {
@@ -509,7 +598,8 @@ func (s *Server) api(r *http.Request) (int, any) {
 	}
 	req := &request{using: map[string]bool{}, created: map[string]string{}}
 	for _, c := range envelope.Using {
-		if c != coreCapability && c != mailCapability {
+		if c != coreCapability && c != mailCapability && (c != sieveCapability || !s.sieveOffered()) &&
+			(c != vacationCapability || !s.vacation.offered) {
 			return http.StatusBadRequest, problem{Type: "urn:ietf:params:jmap:error:unknownCapability", Status: 400, Detail: c}
 		}
 		req.using[c] = true
@@ -566,9 +656,9 @@ func (s *Server) api(r *http.Request) (int, any) {
 	}
 	s.announce(before)
 	for _, c := range calls {
-		if s.lose[c.name] {
+		if status, ok := s.lose[c.name]; ok {
 			delete(s.lose, c.name)
-			return http.StatusBadGateway, problem{Type: "about:blank", Status: 502}
+			return status, problem{Type: "about:blank", Status: status}
 		}
 	}
 	body := map[string]any{"methodResponses": out, "sessionState": "s" + strconv.Itoa(s.session)}
@@ -594,6 +684,14 @@ func rawArgs(result map[string]any) map[string]json.RawMessage {
 func (s *Server) method(req *request, name string, args map[string]json.RawMessage) (string, map[string]any, *methodError) {
 	if strings.HasPrefix(name, "PushSubscription/") {
 		return s.pushMethod(req, name, args)
+	}
+	if strings.HasPrefix(name, "SieveScript/") {
+		result, err := s.sieveMethod(req, name, args)
+		return "", result, err
+	}
+	if strings.HasPrefix(name, "VacationResponse/") {
+		result, err := s.vacationMethod(req, name, args)
+		return "", result, err
 	}
 	if !req.using[mailCapability] {
 		return "", nil, errorOf("unknownMethod")

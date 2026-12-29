@@ -84,7 +84,7 @@ func App(d Deps) []commands.Spec {
 				Class:   protocol.ClassRead, Read: true,
 				Params: []protocol.Param{{Name: "books", Kind: protocol.KindIDs, Of: protocol.OfBook}, {Name: "query", Kind: protocol.KindString},
 					{Name: "email", Kind: protocol.KindString},
-					{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(defaultListed)}},
+					{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(d.limits().ListDefault)}},
 				Trusted: contactTrusted,
 			},
 			Run: d.list,
@@ -197,8 +197,8 @@ func (d Deps) list(ctx context.Context, req commands.Request, _ commands.Sink) (
 				}
 				cur.Books = append(cur.Books, int64(id))
 			}
-			if len(cur.Books) > maxListedPage {
-				return commands.Result{}, &commands.Failure{Code: protocol.CodeResolveFailed, Msg: fmt.Sprintf("Give at most %d address books.", maxListedPage),
+			if len(cur.Books) > d.limits().ListMax {
+				return commands.Result{}, &commands.Failure{Code: protocol.CodeResolveFailed, Msg: fmt.Sprintf("Give at most %d address books.", d.limits().ListMax),
 					Param: "books"}
 			}
 			// Books named, none of them real, list nothing rather than everything.
@@ -207,7 +207,7 @@ func (d Deps) list(ctx context.Context, req commands.Request, _ commands.Sink) (
 			}
 		}
 	}
-	cur.Limit = max(1, min(cur.Limit, maxListedPage))
+	cur.Limit = max(1, min(cur.Limit, d.limits().ListMax))
 	var page []model.Contact
 	res := commands.Result{}
 	if cur.Email != "" {

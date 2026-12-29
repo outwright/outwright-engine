@@ -183,6 +183,16 @@ func (c *Coordinator) JMAPOffered(ctx context.Context, id model.AccountID) bool 
 	return err == nil && offered
 }
 
+// ServerSignIn is whether the account may sign in on its own server's page
+// (accounts.Service.ServerSignIn); false when that cannot be read.
+func (c *Coordinator) ServerSignIn(ctx context.Context, a model.Account) bool {
+	if c.cfg.Accounts == nil {
+		return false
+	}
+	on, err := c.cfg.Accounts.ServerSignIn(ctx, a)
+	return err == nil && on
+}
+
 // carried is whether the account is one the coordinator syncs (its provider in the build).
 func (c *Coordinator) carried(a model.Account) bool {
 	return c.cfg.Accounts == nil || c.cfg.Accounts.Providers == nil || c.cfg.Accounts.Providers.Carries(a)
@@ -326,13 +336,28 @@ func (c *Coordinator) moveProtocol(ctx context.Context, a model.Account, to mode
 	return errors.Join(errs...)
 }
 
-// maxRenumberPages bounds the pages of a folder's messages read for its renumbering: a folder of
-// more (renumberPage a page) is not renumbered, and keeps what it holds. Vars, so a test can make
-// a folder too large with a few messages.
-var (
-	maxRenumberPages = 100
-	renumberPage     = store.MaxCandidates
+// The pages of a folder's messages read for its renumbering: a folder of more than
+// defaultRenumberPages pages of defaultRenumberPage is not renumbered, and keeps what it holds.
+const (
+	defaultRenumberPages = 100
+	defaultRenumberPage  = store.MaxCandidates
 )
+
+// renumberPageRows is how many messages a page of a folder's renumbering holds.
+func (s *Syncer) renumberPageRows() int {
+	if s.renumberSize > 0 {
+		return s.renumberSize
+	}
+	return defaultRenumberPage
+}
+
+// renumberPageCount is how many pages a folder may take to be renumbered.
+func (s *Syncer) renumberPageCount() int {
+	if s.renumberPages > 0 {
+		return s.renumberPages
+	}
+	return defaultRenumberPages
+}
 
 // errFolderTooLarge is a folder too large to renumber whole: nothing of it is dropped.
 var errFolderTooLarge = &SyncError{Kind: KindIMAP, Err: errors.New("mail: a folder too large to renumber")}
@@ -344,16 +369,17 @@ var errSelectRefused = &SyncError{Kind: KindIMAP, Err: errors.New("mail: a folde
 // allHeld is every message of the folder's match (HeldCandidates), page by page; a folder of more
 // than maxRenumberPages pages is errFolderTooLarge, so nothing it holds is taken for gone.
 func (s *Syncer) allHeld(ctx context.Context, id model.FolderID) ([]store.MoveCandidate, error) {
-	page, err := s.store.HeldCandidates(ctx, id, renumberPage)
+	size := s.renumberPageRows()
+	page, err := s.store.HeldCandidates(ctx, id, size)
 	if err != nil {
 		return nil, storeErr(err)
 	}
 	all := page
-	for range maxRenumberPages {
-		if len(page) < renumberPage {
+	for range s.renumberPageCount() {
+		if len(page) < size {
 			return all, nil
 		}
-		if page, err = s.store.HeldCandidatesAfter(ctx, id, renumberPage, page[len(page)-1]); err != nil {
+		if page, err = s.store.HeldCandidatesAfter(ctx, id, size, page[len(page)-1]); err != nil {
 			return nil, storeErr(err)
 		}
 		all = append(all, page...)
@@ -532,7 +558,7 @@ func (s *Syncer) renumber(ctx context.Context, c *imap.Client, id model.FolderID
 	}
 	uids := map[model.MessageID]store.Renumbered{}
 	if status.UIDValidity != 0 && len(held) > 0 {
-		after := s.now().Add(-syncWindow(ctx, s.store))
+		after := s.now().Add(-syncWindow(ctx, s.store, folder.Account))
 		for _, h := range held {
 			if !h.Date.IsZero() && h.Date.Before(after) {
 				after = h.Date
@@ -571,7 +597,7 @@ func (s *Syncer) renumber(ctx context.Context, c *imap.Client, id model.FolderID
 		}
 	}
 	var gone []model.MessageID
-	err = eachHeldPage(ctx, s.store, id, 1, math.MaxUint32, func(page map[uint32]model.MessageID) error {
+	err = eachHeldPage(ctx, s.store, id, 1, math.MaxUint32, s.indexPageRows(), func(page map[uint32]model.MessageID) error {
 		for _, m := range page {
 			if _, ok := uids[m]; !ok {
 				gone = append(gone, m)

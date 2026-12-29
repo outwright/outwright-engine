@@ -41,7 +41,7 @@ func GraphClient(ctx context.Context, s *Service, a model.Account, base string, 
 	if err != nil {
 		return nil, err
 	}
-	c.HTTP = hc
+	c.HTTP, c.Account = hc, string(a.ID)
 	return c, nil
 }
 

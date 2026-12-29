@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -87,8 +88,9 @@ func (s *Service) SignIn(ctx context.Context, provider model.ProviderID, email s
 	}
 	tokens, err := s.signInInBrowser(ctx, op, email, resource)
 	if err != nil {
-		return model.Account{}, err
+		return model.Account{}, s.registrationFault(provider, err)
 	}
+	ctx = Answered(ctx)
 	if tokens.Identity == nil || !isAddress(tokens.Identity.Address) {
 		return model.Account{}, ErrNoAddress
 	}
@@ -124,6 +126,9 @@ func (s *Service) SignIn(ctx context.Context, provider model.ProviderID, email s
 			s.log().Warn("sign-in", "push_retry", "not forgotten", "err", err.Error())
 		}
 		hold(op, same.ID, resource, tokens)
+		// A sign-in again may grant what an earlier one did not (Graph's MailboxSettings.ReadWrite):
+		// the blocked senders' path is looked for again on the next flush.
+		_ = s.Store.ResetBlockPath(ctx, string(same.ID))
 		return same, nil
 	}
 	a := model.NewAccount(model.NewAccountID(), who.Address, sv.IMAP, sv.SMTP)
@@ -161,7 +166,12 @@ func (s *Service) SignIn(ctx context.Context, provider model.ProviderID, email s
 // signInInBrowser is the browser's part: the listener, the page, the redirect, the exchange of the
 // code for a token for the resource, with the id token that names who signed in.
 func (s *Service) signInInBrowser(ctx context.Context, op OAuthProvider, email string, resource Resource) (oauth.Tokens, error) {
-	client := op.OAuth()
+	return s.signInWith(ctx, op.OAuth(), oauth.IssuerCheck{}, email, exchangeScopes(op, resource))
+}
+
+// signInWith is the browser's part for client: the redirect's issuer checked as check says, the
+// code redeemed for scopes.
+func (s *Service) signInWith(ctx context.Context, client oauth.Client, check oauth.IssuerCheck, email string, scopes []string) (oauth.Tokens, error) {
 	host, err := loopbackHost(client.Redirect)
 	if err != nil {
 		return oauth.Tokens{}, err
@@ -169,7 +179,7 @@ func (s *Service) signInInBrowser(ctx context.Context, op OAuthProvider, email s
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r := oauth.NewRequest()
-	redirect, wait, err := oauth.Loopback(ctx, r.State, oauth.LoopbackOptions{Host: host, Timeout: s.SignInTimeout})
+	redirect, wait, err := oauth.Loopback(ctx, r.State, oauth.LoopbackOptions{Host: host, Timeout: s.SignInTimeout, Issuer: check})
 	if err != nil {
 		return oauth.Tokens{}, err
 	}
@@ -196,8 +206,15 @@ func (s *Service) signInInBrowser(ctx context.Context, op OAuthProvider, email s
 	if err != nil {
 		return oauth.Tokens{}, err
 	}
-	return client.Exchange(ctx, code, r.Verifier, exchangeScopes(op, resource))
+	// The server has answered: from here the sign-in is finished whatever is cancelled (Answered).
+	return client.Exchange(Answered(ctx), code, r.Verifier, scopes)
 }
+
+// Answered is ctx once the server's page has answered a sign-in: no longer ended by a cancel, as
+// the owner may close the page then (it says the sign-in is done), and what follows (the code's
+// exchange, the checks, keeping the account) is finished rather than cut off halfway. Each step
+// keeps its own network time limits.
+func Answered(ctx context.Context) context.Context { return context.WithoutCancel(ctx) }
 
 // exchangeScopes is what the sign-in's code is redeemed for: the resource's scopes, and for any
 // but mail (whose scopes carry them) the id token's, openid and email.
@@ -246,15 +263,81 @@ func SignInProblem(err error) (text string, declined bool) {
 	return "", false
 }
 
+// ErrRegistration is a sign-in a provider of ours (Microsoft, Gmail) refused because of our
+// registration with it: a fault of ours, not the owner's nor their organisation's. The refusal
+// stays in the chain.
+var ErrRegistration = errors.New("accounts: the provider refused Outwright's registration")
+
+// registrationProviders are the providers whose sign-in runs on a registration of ours.
+var registrationProviders = map[model.ProviderID]bool{"microsoft": true, "gmail": true}
+
+// registrationReasons are the numbers of Microsoft's AADSTS reference (the authentication and
+// authorization error codes) that name our registration under unauthorized_client: 700016 and
+// 70001 (the application was not found in the directory), 50194 (a single-tenant registration used
+// at the common endpoint) and 9002331 (a registration for Microsoft accounts alone used at the
+// organisations' endpoint). The ones that ask an organisation to approve (65001, 90094, 90095)
+// are not here: that stays needs_approval.
+var registrationReasons = map[string]bool{"AADSTS700016": true, "AADSTS70001": true, "AADSTS50194": true, "AADSTS9002331": true}
+
+// registrationRefusal is whether err is an OAuth refusal that points at our registration:
+// invalid_client, invalid_request (a redirect that does not match, AADSTS50011), invalid_scope
+// and unsupported_response_type, and unauthorized_client with one of registrationReasons.
+func registrationRefusal(err error) (code, sub string, ok bool) {
+	var oe *oauth.Error
+	if !errors.As(err, &oe) || oe.Kind != oauth.KindRefused {
+		return "", "", false
+	}
+	switch oe.Code {
+	case "invalid_client", "invalid_request", "invalid_scope", "unsupported_response_type":
+		return oe.Code, oe.Sub, true
+	case "unauthorized_client":
+		return oe.Code, oe.Sub, registrationReasons[oe.Sub]
+	}
+	return "", "", false
+}
+
+// registrationFault is err, marked ErrRegistration and reported as signin.<provider>.registration
+// when it is a refusal of our registration at a provider of ours.
+func (s *Service) registrationFault(provider model.ProviderID, err error) error {
+	code, sub, ok := registrationRefusal(err)
+	if !ok || !registrationProviders[provider] {
+		return err
+	}
+	s.Fault.Report("signin."+string(provider)+".registration", strings.TrimSpace("oauth refusal "+code+" "+sub))
+	return fmt.Errorf("%w: %w", ErrRegistration, err)
+}
+
 // NeedsApproval is a sign-in the provider refused until the owner's organisation approves the
 // app (consent_required, unauthorized_client).
 func NeedsApproval(err error) bool {
+	if errors.Is(err, ErrRegistration) {
+		return false
+	}
 	return errors.Is(err, &oauth.Error{Kind: oauth.KindRefused, Code: "consent_required"}) ||
 		errors.Is(err, &oauth.Error{Kind: oauth.KindRefused, Code: "unauthorized_client"})
 }
 
-// Unreachable is a sign-in whose provider could not be reached.
-func Unreachable(err error) bool { return errors.Is(err, oauth.ErrTransport) }
+// ErrServerSignIn is a sign-in to the owner's own server that its server stopped: an endpoint its
+// metadata names answered with an HTTP error, or registration with an answer that is not the
+// protocol's (an endpoint a gateway does not route, say). Whoever runs the server can put it
+// right. A provider's sign-in never is one.
+var ErrServerSignIn = errors.New("accounts: the server's sign-in answered with an error")
+
+// serverSignInErr is err marked ErrServerSignIn where the own server's answer is at fault: an HTTP
+// error status (but the 429 of a pause waited out), and with malformed also a malformed answer.
+func serverSignInErr(err error, malformed bool) error {
+	waited := errors.Is(err, &oauth.Error{Kind: oauth.KindHTTP, Status: http.StatusTooManyRequests})
+	if errors.Is(err, oauth.ErrHTTP) && !waited || malformed && errors.Is(err, oauth.ErrMalformed) {
+		return fmt.Errorf("%w: %w", ErrServerSignIn, err)
+	}
+	return err
+}
+
+// Unreachable is a sign-in whose provider could not be reached: the network, a certificate that
+// does not verify, or a name that does not exist.
+func Unreachable(err error) bool {
+	return errors.Is(err, oauth.ErrTransport) || errors.Is(err, oauth.ErrCertificate) || errors.Is(err, oauth.ErrUnknownHost)
+}
 
 // loopbackHost is the host a registration's loopback redirect names.
 func loopbackHost(redirect string) (string, error) {

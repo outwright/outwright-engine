@@ -76,6 +76,14 @@ func askSetup(in *bufio.Reader, out io.Writer, q protocol.Ask, swedish bool) (pr
 	if swedish {
 		yes = "j"
 	}
+	if sq.Kind == "code" {
+		fmt.Fprint(out, "> ")
+		line, err := in.ReadString('\n')
+		if typed := strings.TrimSpace(line); typed != "" && (err == nil || line != "") {
+			return protocol.Answer{Text: typed}, nil
+		}
+		return stop, nil
+	}
 	if sq.Kind == "send" {
 		for _, item := range sq.Items {
 			fmt.Fprintf(out, "  %s\n", oneLine(item.Label))

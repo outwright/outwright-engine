@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // migrations are the schema's changes, applied once each, in order. A migration is never edited
@@ -552,6 +553,213 @@ var migrations = []string{
 	bodyTotalMigration(),
 	// Whether each message is in the search index, and Junk out of it (searchable.go).
 	searchedMigration(),
+	// How far each alerting folder besides the Inbox has been announced, per kind of mark, as
+	// notice_mark keeps the Inbox's; a folder's rows go with it.
+	`CREATE TABLE notice_folder_mark (
+		account      TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+		kind         TEXT NOT NULL,
+		folder       INTEGER NOT NULL REFERENCES folder(id) ON DELETE CASCADE,
+		uid_validity INTEGER NOT NULL,
+		last_uid     INTEGER NOT NULL,
+		marked_at    INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (kind, folder)
+	)`,
+	// Whether a push registration's server side wakes the phone for the alerting folders too.
+	`ALTER TABLE push_registration ADD COLUMN covers_folders INTEGER NOT NULL DEFAULT 0`,
+	// Each account's blocked senders, the changes to them not yet on its server, the way they reach
+	// Junk, and the messages the engine moved itself (blocks.go); an account's rows go with it.
+	`CREATE TABLE blocked_sender (
+		account    TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+		address    TEXT NOT NULL,
+		blocked_at INTEGER NOT NULL,
+		PRIMARY KEY (account, address)
+	) WITHOUT ROWID;
+	CREATE TABLE blocked_change (
+		account TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+		address TEXT NOT NULL,
+		remove  INTEGER NOT NULL,
+		PRIMARY KEY (account, address)
+	) WITHOUT ROWID;
+	CREATE TABLE block_path (
+		account     TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+		path        TEXT NOT NULL,
+		made_script INTEGER NOT NULL DEFAULT 0
+	) WITHOUT ROWID;
+	CREATE TABLE blocked_move (
+		account    TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+		message_id TEXT NOT NULL,
+		moved_at   INTEGER NOT NULL,
+		PRIMARY KEY (account, message_id)
+	) WITHOUT ROWID;
+	CREATE INDEX blocked_move_age ON blocked_move(account, moved_at)`,
+	// How many looks in a row for an account's block path found a server that never answered.
+	`ALTER TABLE block_path ADD COLUMN probe_timeouts INTEGER NOT NULL DEFAULT 0`,
+	// Each event and contact carries the stamp of its last change a client is told of (born: the
+	// stamp it was made with), from one count kept for both; a removed one leaves its last stamp in
+	// stamp_gone. What changed since a mark is read by these, never by reading every row.
+	`CREATE TABLE stamp_count (value INTEGER NOT NULL);
+	INSERT INTO stamp_count (value) VALUES (0);
+	CREATE TABLE stamp_gone (
+		kind     TEXT NOT NULL,
+		id       INTEGER NOT NULL,
+		account  TEXT,
+		calendar INTEGER NOT NULL DEFAULT 0,
+		born     INTEGER NOT NULL,
+		stamp    INTEGER NOT NULL
+	);
+	CREATE INDEX stamp_gone_stamp ON stamp_gone(stamp);
+	ALTER TABLE event ADD COLUMN stamp INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE event ADD COLUMN born INTEGER NOT NULL DEFAULT 0;
+	CREATE INDEX event_stamp ON event(account, stamp);
+	ALTER TABLE contact ADD COLUMN stamp INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE contact ADD COLUMN born INTEGER NOT NULL DEFAULT 0;
+	CREATE INDEX contact_stamp ON contact(account, stamp);
+	CREATE TRIGGER event_stamp_born AFTER INSERT ON event BEGIN
+		UPDATE stamp_count SET value = value + 1;
+		UPDATE event SET stamp = (SELECT value FROM stamp_count), born = (SELECT value FROM stamp_count) WHERE id = NEW.id;
+	END;
+	CREATE TRIGGER event_stamp_changed AFTER UPDATE ON event
+	WHEN OLD.etag IS NOT NEW.etag OR OLD.series_json IS NOT NEW.series_json OR OLD.pending_json IS NOT NEW.pending_json
+		OR OLD.conflict_json IS NOT NEW.conflict_json OR OLD.change_failed IS NOT NEW.change_failed
+		OR OLD.hidden IS NOT NEW.hidden OR OLD.failed_reply_json IS NOT NEW.failed_reply_json
+		OR OLD.server_replied_json IS NOT NEW.server_replied_json OR OLD.revision IS NOT NEW.revision
+	BEGIN
+		UPDATE stamp_count SET value = value + 1;
+		UPDATE event SET stamp = (SELECT value FROM stamp_count) WHERE id = NEW.id;
+	END;
+	CREATE TRIGGER event_stamp_gone AFTER DELETE ON event BEGIN
+		UPDATE stamp_count SET value = value + 1;
+		INSERT INTO stamp_gone (kind, id, account, calendar, born, stamp)
+			VALUES ('event', OLD.id, OLD.account, OLD.calendar, OLD.born, (SELECT value FROM stamp_count));
+		DELETE FROM stamp_gone WHERE stamp < (SELECT value FROM stamp_count) - 1000000;
+	END;
+	CREATE TRIGGER contact_stamp_born AFTER INSERT ON contact BEGIN
+		UPDATE stamp_count SET value = value + 1;
+		UPDATE contact SET stamp = (SELECT value FROM stamp_count), born = (SELECT value FROM stamp_count) WHERE id = NEW.id;
+	END;
+	CREATE TRIGGER contact_stamp_changed AFTER UPDATE ON contact
+	WHEN OLD.etag IS NOT NEW.etag OR OLD.details_json IS NOT NEW.details_json OR OLD.pending_change IS NOT NEW.pending_change
+		OR OLD.conflict_json IS NOT NEW.conflict_json OR OLD.change_failed IS NOT NEW.change_failed
+		OR OLD.photo_failed IS NOT NEW.photo_failed OR OLD.photo IS NOT NEW.photo OR OLD.revision IS NOT NEW.revision
+	BEGIN
+		UPDATE stamp_count SET value = value + 1;
+		UPDATE contact SET stamp = (SELECT value FROM stamp_count) WHERE id = NEW.id;
+	END;
+	CREATE TRIGGER contact_stamp_gone AFTER DELETE ON contact BEGIN
+		UPDATE stamp_count SET value = value + 1;
+		INSERT INTO stamp_gone (kind, id, account, born, stamp)
+			VALUES ('contact', OLD.id, OLD.account, OLD.born, (SELECT value FROM stamp_count));
+		DELETE FROM stamp_gone WHERE stamp < (SELECT value FROM stamp_count) - 1000000;
+	END`,
+	// A contact whose details were written since they were last read back is marked, so the
+	// details that cannot be read are found among those alone (UnreadableContacts).
+	`ALTER TABLE contact ADD COLUMN details_check INTEGER NOT NULL DEFAULT 1;
+	CREATE INDEX contact_details_check ON contact(account) WHERE details_check = 1;
+	CREATE TRIGGER contact_details_written AFTER UPDATE OF details_json ON contact WHEN NEW.details_check = 0 BEGIN
+		UPDATE contact SET details_check = 1 WHERE id = NEW.id;
+	END`,
+	// Whether an account's server offers push, as a method last answered it for the server named.
+	`CREATE TABLE push_offer (
+		account  TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+		server   TEXT NOT NULL,
+		offered  INTEGER NOT NULL,
+		until    INTEGER NOT NULL
+	)`,
+	// Each account's automatic replies as last read from its server (with the way they reach it),
+	// and the owner's change not yet written (autoreplies.go); an account's rows go with it.
+	`CREATE TABLE auto_replies (
+		account TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+		path    TEXT NOT NULL DEFAULT '',
+		state   TEXT NOT NULL DEFAULT '{}',
+		refused TEXT NOT NULL DEFAULT ''
+	) WITHOUT ROWID;
+	CREATE TABLE auto_reply_change (
+		account   TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+		setting   TEXT NOT NULL,
+		queued_at INTEGER NOT NULL
+	) WITHOUT ROWID`,
+	// The lists the owner unsubscribed from, per account, by the list's key (model.Unsubscribe's
+	// List) and when; an account's rows go with it (unsubscribed.go).
+	`CREATE TABLE unsubscribed (
+		account TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+		list    TEXT NOT NULL,
+		at      INTEGER NOT NULL,
+		PRIMARY KEY (account, list)
+	) WITHOUT ROWID`,
+	joinsMigration,
+	graphRefetchMigration,
+	// Proposals of a new time (proposals.go): each guest's for the owner's meeting, and the
+	// owner's own on an invitation; counter_sent is the revision up to which an answer's COUNTER
+	// mail was queued, as reply_sent is its REPLY's; an invitation's forwarded_by is the guest who
+	// passed it on.
+	`CREATE TABLE proposal (
+		event      INTEGER NOT NULL REFERENCES event(id) ON DELETE CASCADE,
+		guest      TEXT NOT NULL,
+		scope      TEXT NOT NULL,
+		start_json TEXT NOT NULL,
+		end_json   TEXT NOT NULL,
+		note       TEXT NOT NULL DEFAULT '',
+		sequence   INTEGER NOT NULL,
+		stamp      INTEGER,
+		by_mail    INTEGER NOT NULL DEFAULT 0,
+		declined   INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (event, guest, scope)
+	);
+	CREATE TABLE own_proposal (
+		event      INTEGER NOT NULL REFERENCES event(id) ON DELETE CASCADE,
+		scope      TEXT NOT NULL,
+		start_json TEXT NOT NULL,
+		end_json   TEXT NOT NULL,
+		note       TEXT NOT NULL DEFAULT '',
+		sequence   INTEGER NOT NULL,
+		declined   INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (event, scope)
+	);
+	ALTER TABLE event ADD COLUMN counter_sent INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE invitation_message ADD COLUMN forwarded_by TEXT;`,
+	// Graph's events fetched before allowNewTimeProposals was asked for are fetched once more, and
+	// the others' objects read once more for X-MICROSOFT-DISALLOW-COUNTER.
+	graphRefetchMigration,
+	proposalsFillMigration,
+	// Whether a server offers push is asked only when push is switched on, so no answer is kept.
+	`DROP TABLE push_offer`,
+	// The journal keeps each failure's class (model.FailureClass) in place of whether it was
+	// retryable. An entry kept before reads its class from what it said then: a sign-in's codes are
+	// sign_in, a retryable failure passing, any other failure refused.
+	`ALTER TABLE diagnostics_journal ADD COLUMN class TEXT NOT NULL DEFAULT '';
+	UPDATE diagnostics_journal SET class = CASE
+		WHEN code = '' OR area = 'push' THEN ''
+		WHEN code IN ('no_password', 'needs_sign_in', 'imap.authentication_failed', 'dav.unauthorized',
+			'graph.unauthorized', 'jmap.auth') OR code LIKE 'smtp.authentication_failed%' THEN 'sign_in'
+		WHEN retryable != 0 THEN 'passing'
+		ELSE 'refused' END;
+	ALTER TABLE diagnostics_journal DROP COLUMN retryable`,
+	// A journal entry counts the same failures after it that were not kept as entries of their own
+	// (diagnostics.Repeat): the summary counts every one.
+	`ALTER TABLE diagnostics_journal ADD COLUMN repeats INTEGER NOT NULL DEFAULT 0`,
+	// When each queued change was queued, in Unix nanoseconds; 0 for one queued before it was kept.
+	`ALTER TABLE pending_action ADD COLUMN queued_at INTEGER NOT NULL DEFAULT 0`,
+	// An owner's queued event or contact change keeps since when it waits, in Unix nanoseconds (to
+	// the millisecond), set as the change is queued (an edit to one waiting keeps it); 0 for one
+	// queued before it was kept. code is the last try's the server could not take (davqueue.go).
+	`ALTER TABLE event ADD COLUMN queued_at INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE event ADD COLUMN code TEXT NOT NULL DEFAULT '';
+	ALTER TABLE contact ADD COLUMN queued_at INTEGER NOT NULL DEFAULT 0;
+	ALTER TABLE contact ADD COLUMN code TEXT NOT NULL DEFAULT '';
+	CREATE TRIGGER event_queued AFTER INSERT ON event WHEN NEW.pending_json IS NOT NULL BEGIN
+		UPDATE event SET queued_at = CAST(unixepoch('subsec') * 1000 AS INTEGER) * 1000000, code = '' WHERE id = NEW.id;
+	END;
+	CREATE TRIGGER event_queued_again AFTER UPDATE OF pending_json ON event
+		WHEN OLD.pending_json IS NULL AND NEW.pending_json IS NOT NULL BEGIN
+		UPDATE event SET queued_at = CAST(unixepoch('subsec') * 1000 AS INTEGER) * 1000000, code = '' WHERE id = NEW.id;
+	END;
+	CREATE TRIGGER contact_queued AFTER INSERT ON contact WHEN NEW.pending_change IS NOT NULL BEGIN
+		UPDATE contact SET queued_at = CAST(unixepoch('subsec') * 1000 AS INTEGER) * 1000000, code = '' WHERE id = NEW.id;
+	END;
+	CREATE TRIGGER contact_queued_again AFTER UPDATE OF pending_change ON contact
+		WHEN OLD.pending_change IS NULL AND NEW.pending_change IS NOT NULL BEGIN
+		UPDATE contact SET queued_at = CAST(unixepoch('subsec') * 1000 AS INTEGER) * 1000000, code = '' WHERE id = NEW.id;
+	END;`,
 }
 
 // ensured are tables made at every open where missing, outside the numbered migrations: a fix on
@@ -576,6 +784,13 @@ var ensured = []string{
 		contact    INTEGER PRIMARY KEY REFERENCES contact(id) ON DELETE CASCADE,
 		counted_at INTEGER NOT NULL
 	)`,
+	// A queued send its SMTP server deferred (a 4xx): how many of its tries counted, at most one per
+	// gap, and when the last did (unix seconds); it goes with the send (queue.go NoteDeferredSend).
+	`CREATE TABLE IF NOT EXISTS send_deferral (
+		action     INTEGER PRIMARY KEY REFERENCES pending_action(id) ON DELETE CASCADE,
+		deferrals  INTEGER NOT NULL,
+		counted_at INTEGER NOT NULL
+	)`,
 	// Each account being removed: how many messages it had when its removal began, and how many of
 	// them are deleted (RemoveAccountTelling), kept as the groups go so a list of the accounts reads
 	// them rather than counting; the row goes with the account.
@@ -584,6 +799,31 @@ var ensured = []string{
 		total   INTEGER NOT NULL,
 		deleted INTEGER NOT NULL DEFAULT 0
 	)`,
+	// Each account the owner turned off on this device (accountoff.go): kept, but neither synced
+	// nor shown here. It is this device's alone, and goes with the account.
+	`CREATE TABLE IF NOT EXISTS account_off (
+		account TEXT PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE
+	)`,
+	// Nothing is queued for an account turned off on this device: it would wait unseen (ErrAccountOff).
+	`CREATE TRIGGER IF NOT EXISTS account_off_action BEFORE INSERT ON pending_action
+		WHEN NEW.account IN (SELECT account FROM account_off)
+		BEGIN SELECT RAISE(ABORT, '` + accountOffRaise + `'); END`,
+	`CREATE TRIGGER IF NOT EXISTS account_off_event_new BEFORE INSERT ON event
+		WHEN NEW.pending_json IS NOT NULL AND NEW.account IN (SELECT account FROM account_off)
+		BEGIN SELECT RAISE(ABORT, '` + accountOffRaise + `'); END`,
+	`CREATE TRIGGER IF NOT EXISTS account_off_event BEFORE UPDATE OF pending_json ON event
+		WHEN NEW.pending_json IS NOT NULL AND NEW.account IN (SELECT account FROM account_off)
+		BEGIN SELECT RAISE(ABORT, '` + accountOffRaise + `'); END`,
+	`CREATE TRIGGER IF NOT EXISTS account_off_contact_new BEFORE INSERT ON contact
+		WHEN NEW.pending_change IS NOT NULL AND NEW.account IN (SELECT account FROM account_off)
+		BEGIN SELECT RAISE(ABORT, '` + accountOffRaise + `'); END`,
+	`CREATE TRIGGER IF NOT EXISTS account_off_contact BEFORE UPDATE OF pending_change ON contact
+		WHEN NEW.pending_change IS NOT NULL AND NEW.account IN (SELECT account FROM account_off)
+		BEGIN SELECT RAISE(ABORT, '` + accountOffRaise + `'); END`,
+	// An account's invitations by an index of their own: their intake looks for those not taken
+	// on every calendar refresh (InvitationsAwaitingIntake), which read every message of the
+	// account without it.
+	`CREATE INDEX IF NOT EXISTS message_invitation ON message(account, date, id) WHERE is_invitation = 1`,
 }
 
 // ErrNewerSchema is a database a newer Outwright has migrated: this one does not know its schema
@@ -632,7 +872,18 @@ func applyMigrations(ctx context.Context, conn *sql.Conn) error {
 			return fmt.Errorf("store: migration %d: %w", v, err)
 		}
 	}
-	for _, table := range ensured {
+	all := ensured
+	// The accounts' people rest on the people's fill, there from its migration on: a store opened
+	// at an older schema (a test of an old migration) has neither.
+	var filled int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'store_fill'`).
+		Scan(&filled); err != nil {
+		return fmt.Errorf("store: migrations: %w", err)
+	}
+	if filled > 0 {
+		all = append(slices.Clone(ensured), peopleAccountEnsured...)
+	}
+	for _, table := range all {
 		if _, err := conn.ExecContext(ctx, table); err != nil {
 			return fmt.Errorf("store: ensured table: %w", err)
 		}

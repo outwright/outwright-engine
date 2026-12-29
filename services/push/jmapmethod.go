@@ -37,7 +37,7 @@ func (m *JMAPMethod) SetupGuide(context.Context, model.Account) *url.URL { retur
 
 // Offers is whether the account's JMAP host answers a session for its password.
 func (m *JMAPMethod) Offers(ctx context.Context, a model.Account) bool {
-	_, err := m.client(ctx, a)
+	_, err := m.discover(ctx, a)
 	return err == nil
 }
 
@@ -88,18 +88,19 @@ func (m *JMAPMethod) Subscribe(ctx context.Context, s Setup) (string, error) {
 
 // Renew moves the subscription's expiry on: Gone when the server no longer has it, Unknown when
 // it could not be asked.
-func (m *JMAPMethod) Renew(ctx context.Context, handle string, a model.Account, until time.Time, _ *RelayAccess) Renewal {
+func (m *JMAPMethod) Renew(ctx context.Context, handle string, a model.Account, until time.Time, _ *RelayAccess) (Renewal, error) {
 	c, err := m.client(ctx, a)
 	if err != nil {
-		return Unknown
+		return Unknown, err
 	}
 	switch err := c.Renew(ctx, handle, until); {
 	case err == nil:
-		return Kept
+		return Kept, nil
 	case errors.Is(err, jmap.ErrNotFound):
-		return Gone
+		return Gone, nil
+	default:
+		return Unknown, viaJMAP(err)
 	}
-	return Unknown
 }
 
 // Remove destroys the subscription.
@@ -113,6 +114,23 @@ func (m *JMAPMethod) Remove(ctx context.Context, handle string, a model.Account,
 
 // client is a session on the account's JMAP host, signed in with its password.
 func (m *JMAPMethod) client(ctx context.Context, a model.Account) (*jmap.Client, error) {
+	c, err := m.discover(ctx, a)
+	switch {
+	case errors.Is(err, ErrStorage):
+		return nil, ErrStorage
+	case errors.Is(err, errNoPassword):
+		return nil, ErrJMAP
+	case err != nil:
+		return nil, viaJMAP(err)
+	}
+	return c, nil
+}
+
+// errNoPassword is an account with no password kept.
+var errNoPassword = errors.New("push: no password kept")
+
+// discover is a client of the account's JMAP host; the adapter's error as it is.
+func (m *JMAPMethod) discover(ctx context.Context, a model.Account) (*jmap.Client, error) {
 	if m.Secrets == nil {
 		return nil, ErrStorage
 	}
@@ -121,13 +139,10 @@ func (m *JMAPMethod) client(ctx context.Context, a model.Account) (*jmap.Client,
 		return nil, ErrStorage
 	}
 	if !ok || password.IsZero() {
-		return nil, ErrJMAP
+		return nil, errNoPassword
 	}
 	c, _, err := jmap.Discover(ctx, m.HTTP, m.host(a), a.User, password)
-	if err != nil {
-		return nil, viaJMAP(err)
-	}
-	return c, nil
+	return c, err
 }
 
 func (m *JMAPMethod) host(a model.Account) string {
@@ -138,13 +153,16 @@ func (m *JMAPMethod) host(a model.Account) string {
 }
 
 // viaJMAP is a JMAP failure as push's: the mail server not answering (unreachable, timed out,
-// busy, a server error) is ErrMailServer, which trying again may mend; anything else is it
-// refusing, ErrJMAP.
+// busy, a server error) is ErrMailServer, which trying again may mend; the password refused (401)
+// is ErrSignIn, which the owner mends; anything else is it refusing, ErrJMAP.
 func viaJMAP(err error) error {
 	if err == nil {
 		return nil
 	}
 	var h *jmap.HTTPError
+	if errors.Is(err, jmap.ErrAuth) || errors.As(err, &h) && h.Status == http.StatusUnauthorized {
+		return fmt.Errorf("%w: %v", ErrSignIn, err)
+	}
 	switch {
 	case errors.Is(err, jmap.ErrTimeout), errors.Is(err, jmap.ErrTransport):
 	case errors.As(err, &h) && (h.Status >= 500 || h.Status == 429 || h.Status == 408):

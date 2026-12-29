@@ -107,6 +107,7 @@ static OSStatus ow_secret_get(const char *service, const char *key, const char *
 static OSStatus ow_secret_set(const char *service, const char *key, const char *group, const void *value, size_t len) {
 	CFDataRef data = CFDataCreate(NULL, (const UInt8 *)value, (CFIndex)len);
 	if (data == NULL) return errSecAllocate;
+	CFTypeRef accessible = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
 	CFMutableDictionaryRef q = ow_secret_query(service, key, group);
 	CFMutableDictionaryRef v = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	if (q == NULL || v == NULL) {
@@ -116,16 +117,34 @@ static OSStatus ow_secret_set(const char *service, const char *key, const char *
 		return errSecAllocate;
 	}
 	CFDictionarySetValue(v, kSecValueData, data);
-	CFDictionarySetValue(v, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+	CFDictionarySetValue(v, kSecAttrAccessible, accessible);
 	OSStatus st = SecItemUpdate(q, v);
 	if (st == errSecItemNotFound) {
 		CFDictionarySetValue(q, kSecValueData, data);
-		CFDictionarySetValue(q, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+		CFDictionarySetValue(q, kSecAttrAccessible, accessible);
 		st = SecItemAdd(q, NULL);
 	}
 	CFRelease(data);
 	CFRelease(q);
 	CFRelease(v);
+	return st;
+}
+
+// ow_secret_add adds the item only when there is none (errSecDuplicateItem when there is):
+// readable after the first unlock, on this device only.
+static OSStatus ow_secret_add(const char *service, const char *key, const char *group, const void *value, size_t len) {
+	CFDataRef data = CFDataCreate(NULL, (const UInt8 *)value, (CFIndex)len);
+	if (data == NULL) return errSecAllocate;
+	CFMutableDictionaryRef q = ow_secret_query(service, key, group);
+	if (q == NULL) {
+		CFRelease(data);
+		return errSecAllocate;
+	}
+	CFDictionarySetValue(q, kSecValueData, data);
+	CFDictionarySetValue(q, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+	OSStatus st = SecItemAdd(q, NULL);
+	CFRelease(data);
+	CFRelease(q);
 	return st;
 }
 
@@ -170,6 +189,71 @@ static OSStatus ow_secret_remove_all(const char *service, const char *group) {
 	return st == errSecItemNotFound ? errSecSuccess : st;
 }
 
+// ow_secret_list copies the accounts of every generic password of the service (under the group,
+// when one is given), each followed by a NUL, into a buffer of malloc's the caller frees; none
+// there is an empty list.
+static OSStatus ow_secret_list(const char *service, const char *group, char **out, size_t *outlen) {
+	*out = NULL;
+	*outlen = 0;
+	CFStringRef s = CFStringCreateWithCString(NULL, service, kCFStringEncodingUTF8);
+	CFMutableDictionaryRef q = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (s == NULL || q == NULL) {
+		if (s) CFRelease(s);
+		if (q) CFRelease(q);
+		return errSecAllocate;
+	}
+	CFDictionarySetValue(q, kSecClass, kSecClassGenericPassword);
+	CFDictionarySetValue(q, kSecAttrService, s);
+	CFRelease(s);
+	if (group != NULL) {
+		CFStringRef g = CFStringCreateWithCString(NULL, group, kCFStringEncodingUTF8);
+		if (g == NULL) {
+			CFRelease(q);
+			return errSecAllocate;
+		}
+		CFDictionarySetValue(q, kSecUseDataProtectionKeychain, kCFBooleanTrue);
+		CFDictionarySetValue(q, kSecAttrAccessGroup, g);
+		CFRelease(g);
+	}
+	CFDictionarySetValue(q, kSecReturnAttributes, kCFBooleanTrue);
+	CFDictionarySetValue(q, kSecMatchLimit, kSecMatchLimitAll);
+	CFTypeRef result = NULL;
+	OSStatus st = SecItemCopyMatching(q, &result);
+	CFRelease(q);
+	if (st == errSecItemNotFound) return errSecSuccess;
+	if (st != errSecSuccess) return st;
+	if (result == NULL || CFGetTypeID(result) != CFArrayGetTypeID()) {
+		if (result) CFRelease(result);
+		return errSecDecode;
+	}
+	CFArrayRef items = (CFArrayRef)result;
+	size_t cap = 0;
+	for (CFIndex i = 0; i < CFArrayGetCount(items); i++) {
+		CFTypeRef d = CFArrayGetValueAtIndex(items, i);
+		if (d == NULL || CFGetTypeID(d) != CFDictionaryGetTypeID()) continue;
+		CFTypeRef a = CFDictionaryGetValue((CFDictionaryRef)d, kSecAttrAccount);
+		if (a == NULL || CFGetTypeID(a) != CFStringGetTypeID()) continue;
+		cap += (size_t)CFStringGetMaximumSizeForEncoding(CFStringGetLength((CFStringRef)a), kCFStringEncodingUTF8) + 1;
+	}
+	*out = malloc(cap > 0 ? cap : 1);
+	if (*out == NULL) {
+		CFRelease(result);
+		return errSecAllocate;
+	}
+	size_t n = 0;
+	for (CFIndex i = 0; i < CFArrayGetCount(items); i++) {
+		CFTypeRef d = CFArrayGetValueAtIndex(items, i);
+		if (d == NULL || CFGetTypeID(d) != CFDictionaryGetTypeID()) continue;
+		CFTypeRef a = CFDictionaryGetValue((CFDictionaryRef)d, kSecAttrAccount);
+		if (a == NULL || CFGetTypeID(a) != CFStringGetTypeID()) continue;
+		if (!CFStringGetCString((CFStringRef)a, *out + n, (CFIndex)(cap - n), kCFStringEncodingUTF8)) continue;
+		n += strlen(*out + n) + 1;
+	}
+	*outlen = n;
+	CFRelease(result);
+	return errSecSuccess;
+}
+
 static void ow_wipe(void *p, size_t n) { memset_s(p, n, 0, n); }
 */
 import "C"
@@ -187,6 +271,7 @@ import (
 const (
 	errSecSuccess               = 0
 	errSecItemNotFound          = -25300
+	errSecDuplicateItem         = -25299
 	errSecInteractionNotAllowed = -25308
 	errSecNoSuchKeychain        = -25294
 	errSecAuthFailed            = -25293
@@ -342,6 +427,67 @@ func (k keychain) Remove(key string) error {
 		return &KeychainError{Op: "remove", Status: int32(st)}
 	}
 	return nil
+}
+
+// KeychainGroup is the access group the secrets are kept under, false when the process is
+// entitled to none and keeps them in the login keychain.
+func KeychainGroup() (string, bool) {
+	group := keychainGroup(entitledKeychainGroups())
+	return group, group != ""
+}
+
+// Add keeps v under key only when there is none: platform.ErrSecretExists when there is.
+func (k keychain) Add(key string, v model.Secret) error {
+	s, a, g, err := k.names(key)
+	if err != nil {
+		return err
+	}
+	defer free(s, a, g)
+	value := v.Reveal()
+	buf := C.CBytes([]byte(value))
+	n := C.size_t(len(value))
+	defer C.free(buf)
+	defer C.ow_wipe(buf, n)
+	switch st := C.ow_secret_add(s, a, g, buf, n); st {
+	case errSecSuccess:
+		return nil
+	case errSecDuplicateItem:
+		return platform.ErrSecretExists
+	default:
+		return &KeychainError{Op: "add", Status: int32(st)}
+	}
+}
+
+// List is every key the service holds.
+func (k keychain) List() ([]string, error) {
+	if k.service == "" || strings.ContainsRune(k.service, 0) || strings.ContainsRune(k.group, 0) {
+		return nil, platform.ErrSecretKey
+	}
+	s := C.CString(k.service)
+	defer C.free(unsafe.Pointer(s))
+	var g *C.char
+	if k.group != "" {
+		g = C.CString(k.group)
+		defer C.free(unsafe.Pointer(g))
+	}
+	var out *C.char
+	var n C.size_t
+	if st := C.ow_secret_list(s, g, &out, &n); st != errSecSuccess {
+		return nil, &KeychainError{Op: "list", Status: int32(st)}
+	}
+	defer C.free(unsafe.Pointer(out))
+	return accountList(C.GoStringN(out, C.int(n))), nil
+}
+
+// accountList is the accounts of ow_secret_list's answer, each ended by a NUL, without empty ones.
+func accountList(raw string) []string {
+	var keys []string
+	for key := range strings.SplitSeq(raw, "\x00") {
+		if key != "" {
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }
 
 // RemoveAll takes every secret of the service away.

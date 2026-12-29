@@ -24,7 +24,8 @@ func NewHTTPClient(o lineconn.Options) *http.Client {
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-	return httpx.New(httpx.Config{Protocol: "graph", Dial: timeout, Header: timeout, Total: 5 * timeout, RootCAs: o.RootCAs})
+	return httpx.New(httpx.Config{Protocol: "graph", Dial: timeout, Header: timeout, Total: 5 * timeout, RootCAs: o.RootCAs,
+		DialContext: o.Dial})
 }
 
 // fetched is one answer: its status and its body.
@@ -42,6 +43,9 @@ func cappedFetch(ctx context.Context, c *http.Client, req *http.Request, limit i
 		return fetched{}, &Error{Kind: KindThrottled, Err: ctx.Err()}
 	}
 	if err != nil {
+		if fault := setupErr(err); fault != nil {
+			return fetched{}, fault
+		}
 		return fetched{}, netErr(ctx)
 	}
 	defer resp.Body.Close()
@@ -53,6 +57,19 @@ func cappedFetch(ctx context.Context, c *http.Client, req *http.Request, limit i
 		return fetched{}, netErr(ctx)
 	}
 	return fetched{status: resp.StatusCode, body: body}, nil
+}
+
+// setupErr is KindCertificate or KindUnknownHost when a request failed on a server that cannot be
+// reached safely or does not exist; nil for anything else. The transport's error, which names the
+// URL, is not kept.
+func setupErr(err error) error {
+	switch lineconn.SetupFault(err) {
+	case lineconn.ErrCertificate:
+		return fail(KindCertificate)
+	case lineconn.ErrUnknownHost:
+		return fail(KindUnknownHost)
+	}
+	return nil
 }
 
 // netErr is KindNet, carrying the context's error when it ended (never the transport's, which

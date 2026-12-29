@@ -13,18 +13,23 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/outwright/outwright-engine/adapters/dav"
+	"github.com/outwright/outwright-engine/adapters/graph"
+	"github.com/outwright/outwright-engine/adapters/oauth"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/platform"
 	"github.com/outwright/outwright-engine/services/accounts"
 	"github.com/outwright/outwright-engine/services/activity"
 	"github.com/outwright/outwright-engine/services/calendar"
 	"github.com/outwright/outwright-engine/services/contacts"
+	"github.com/outwright/outwright-engine/services/failure"
 	"github.com/outwright/outwright-engine/services/mail"
 	"github.com/outwright/outwright-engine/store"
 )
@@ -88,6 +93,11 @@ type Service struct {
 	looked map[model.AccountID]lookup
 	// parts is each account's contacts and calendar failing now, area → the failure's code.
 	parts map[model.AccountID]map[string]string
+	// held is each account's contacts and calendar whose server refused the sign-in, or cannot be
+	// reached safely (unsafeConnection), which only the owner can settle: the automatic syncs
+	// (Refresh, RefreshCalendars, Changes) ask it nothing until the owner acts (Release, or the
+	// owner's own RefreshParts), while the mail goes on.
+	held map[model.AccountID]map[string]bool
 }
 
 // syncers is one account's calendar and contact syncers, each made for the account as it was:
@@ -147,7 +157,7 @@ func New(c Config) *Service {
 		secrets = c.Accounts.Secrets
 	}
 	s := &Service{log: log, syncers: map[model.AccountID]*syncers{}, looked: map[model.AccountID]lookup{},
-		parts: map[model.AccountID]map[string]string{}, replans: newReplans()}
+		parts: map[model.AccountID]map[string]string{}, held: map[model.AccountID]map[string]bool{}, replans: newReplans()}
 	system := c.Zone
 	c.Zone = func() *time.Location {
 		if z := s.zone.Load(); z != nil {
@@ -167,20 +177,34 @@ var _ mail.Companion = (*Service)(nil)
 func (s *Service) Subscriptions() *calendar.Subscriptions { return s.subs }
 
 // Refresh looks for the account's CalDAV and CardDAV addresses when it has none (once per
-// process), then syncs its contacts and its calendars, and takes the invitations that waited for
-// the calendars. The first failure is returned.
+// process), has the daily check for an offer of OAuth made behind it (accounts.LookForOAuth), then
+// syncs its contacts and its calendars, and takes the invitations that waited for
+// the calendars. A part held for the owner (held) is left alone. The first failure is returned.
 func (s *Service) Refresh(ctx context.Context, given model.Account) error {
 	ctx = model.BackgroundOf(ctx)
-	return s.RefreshParts(ctx, given, true, true)
+	return s.refreshParts(ctx, given, !s.isHeld(given.ID, mail.AreaCalendar), !s.isHeld(given.ID, mail.AreaContacts))
 }
 
 // RefreshParts is Refresh of the account's calendars, its contacts or both, as the owner asks for
 // one alone (an address changed, a pull on the calendar): the addresses are looked for first as
-// Refresh does, and the invitations that waited for the calendars go in with them. The first
-// failure is returned.
+// Refresh does, and the invitations that waited for the calendars go in with them. The owner asked:
+// a part held for them is tried again. The first failure is returned.
 func (s *Service) RefreshParts(ctx context.Context, given model.Account, calendars, contacts bool) error {
 	ctx = model.BackgroundOf(ctx)
-	if ctx.Err() != nil {
+	s.mu.Lock()
+	if calendars {
+		delete(s.held[given.ID], mail.AreaCalendar)
+	}
+	if contacts {
+		delete(s.held[given.ID], mail.AreaContacts)
+	}
+	s.mu.Unlock()
+	return s.refreshParts(ctx, given, calendars, contacts)
+}
+
+// refreshParts is RefreshParts, holds left as they are.
+func (s *Service) refreshParts(ctx context.Context, given model.Account, calendars, contacts bool) error {
+	if ctx.Err() != nil || !calendars && !contacts {
 		return nil
 	}
 	stored, ok := s.present(ctx, given)
@@ -188,18 +212,25 @@ func (s *Service) RefreshParts(ctx context.Context, given model.Account, calenda
 		return nil
 	}
 	a, discovery := s.discover(ctx, stored)
+	if s.cfg.Accounts != nil {
+		// Whether the account's servers now offer a sign-in by OAuth, asked once a day behind.
+		s.cfg.Accounts.LookForOAuth(ctx, a)
+	}
 	// What a side left without an address still holds goes now: a drop that failed, or never came
 	// (a stop between the address's change and its drop), is made good here.
 	for _, side := range []bool{true, false} {
 		if side && calendars || !side && contacts {
-			if err := s.dropIfOff(ctx, a, side); err != nil {
+			if !leftOff(a, side) {
+				continue
+			}
+			if err := s.clear(ctx, a.ID, side); err != nil {
 				s.log.Warn("drop", "account", string(a.ID), "calendars", side, "err", err.Error())
 			}
 		}
 	}
 	e := s.syncersFor(a)
 	cal := e.cal
-	before := s.snapshot(ctx, a.ID)
+	before := s.snapshot(ctx)
 	var conErr, calErr error
 	if contacts {
 		piece := s.cfg.Board.StartIn(a.ID, activity.KindSync, activity.AreaContacts)
@@ -209,7 +240,7 @@ func (s *Service) RefreshParts(ctx context.Context, given model.Account, calenda
 			s.note(ctx, a.ID, mail.AreaContacts, conErr)
 		} else {
 			// Contacts off, or none: a failure of theirs is past.
-			s.notePart(a.ID, mail.AreaContacts, nil)
+			s.notePast(a.ID, mail.AreaContacts, a.CardDAV != "" && a.CardDAVOff)
 		}
 	}
 	if calendars {
@@ -218,11 +249,11 @@ func (s *Service) RefreshParts(ctx context.Context, given model.Account, calenda
 		if s.hasCalendars(a) || discovery != nil {
 			s.note(ctx, a.ID, mail.AreaCalendar, calErr)
 		} else {
-			s.notePart(a.ID, mail.AreaCalendar, nil)
+			s.notePast(a.ID, mail.AreaCalendar, a.CalDAV != "" && a.CalDAVOff)
 		}
 		// Invitations that came in before the calendars were listed go in now, and their copies
 		// to the server with them.
-		taken := s.stamps(ctx, a.ID)
+		taken := s.mark(ctx)
 		if err := cal.RetakeInvitations(ctx, 0, true); err != nil {
 			s.log.Info("invitations", "account", string(a.ID), "code", code(asMail(err)))
 		}
@@ -252,9 +283,21 @@ func (s *Service) Changes(ctx context.Context, given model.Account) error {
 		return nil
 	}
 	e := s.syncersFor(a)
-	before := s.snapshot(ctx, a.ID)
-	conErr := asMail(e.contactsSync().RunChanges(ctx))
-	calErr := asMail(e.calendarSync().RunChanges(ctx))
+	before := s.snapshot(ctx)
+	var conErr, calErr error
+	// A part held for the owner waits: its changes stay queued.
+	if !s.isHeld(a.ID, mail.AreaContacts) {
+		conErr = withArea(asMail(e.contactsSync().RunChanges(ctx)), mail.AreaContacts)
+		if ctx.Err() == nil {
+			s.noteChange(a.ID, mail.AreaContacts, conErr)
+		}
+	}
+	if !s.isHeld(a.ID, mail.AreaCalendar) {
+		calErr = withArea(asMail(e.calendarSync().RunChanges(ctx)), mail.AreaCalendar)
+		if ctx.Err() == nil {
+			s.noteChange(a.ID, mail.AreaCalendar, calErr)
+		}
+	}
 	s.tell(ctx, a.ID, before)
 	return cmpErr(conErr, calErr)
 }
@@ -266,8 +309,8 @@ func (s *Service) Queued(ctx context.Context, given model.Account) {
 	ctx = model.BackgroundOf(ctx)
 	a := s.stored(ctx, given)
 	e := s.syncersFor(a)
-	before := s.snapshot(ctx, a.ID)
-	taken := s.stamps(ctx, a.ID)
+	before := s.snapshot(ctx)
+	taken := s.mark(ctx)
 	if err := e.cal.RetakeInvitations(ctx, 0, false); err != nil {
 		s.log.Info("invitations", "account", string(a.ID), "code", code(asMail(err)))
 	}
@@ -282,8 +325,8 @@ func (s *Service) Queued(ctx context.Context, given model.Account) {
 func (s *Service) Fetched(ctx context.Context, given model.Account, ids []model.MessageID) bool {
 	a := s.stored(ctx, given)
 	e := s.syncersFor(a)
-	before := s.snapshot(ctx, a.ID)
-	taken := s.stamps(ctx, a.ID)
+	before := s.snapshot(ctx)
+	taken := s.mark(ctx)
 	behind, err := e.cal.TakeInvitations(ctx, ids)
 	if err != nil {
 		s.log.Info("invitations", "account", string(a.ID), "code", code(asMail(err)))
@@ -294,10 +337,25 @@ func (s *Service) Fetched(ctx context.Context, given model.Account, ids []model.
 	return behind
 }
 
-// RefreshCalendars is RefreshParts of the account's calendars alone.
+// RefreshCalendars is Refresh of the account's calendars alone, left alone while held.
 func (s *Service) RefreshCalendars(ctx context.Context, given model.Account) error {
 	ctx = model.BackgroundOf(ctx)
-	return s.RefreshParts(ctx, given, true, false)
+	return s.refreshParts(ctx, given, !s.isHeld(given.ID, mail.AreaCalendar), false)
+}
+
+// Release lifts every hold of the account's calendars and contacts: the owner acted on the
+// accounts (an edit, a password, a sign-in), so the next sync asks their servers again.
+func (s *Service) Release(id model.AccountID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.held, id)
+}
+
+// isHeld is whether the account's part (AreaCalendar or AreaContacts) waits for the owner.
+func (s *Service) isHeld(id model.AccountID, area string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.held[id][area]
 }
 
 // RefreshShared fetches the subscribed calendars not fetched within calendar.SubscriptionInterval.
@@ -307,7 +365,7 @@ func (s *Service) RefreshShared(ctx context.Context) { s.RefreshSubscriptions(ct
 // else those not fetched within calendar.SubscriptionInterval.
 func (s *Service) RefreshSubscriptions(ctx context.Context, force bool) {
 	ctx = model.BackgroundOf(ctx)
-	before := s.eventStamps(ctx, "")
+	before := s.snapshot(ctx)
 	s.subs.RefreshAll(ctx, force)
 	s.tellEvents(ctx, "", before)
 }
@@ -373,6 +431,7 @@ func (s *Service) Gone(id model.AccountID) {
 	delete(s.syncers, id)
 	delete(s.looked, id)
 	delete(s.parts, id)
+	delete(s.held, id)
 }
 
 // Failing is the account's contacts, else its calendar, when their last sync failed, and the
@@ -386,6 +445,19 @@ func (s *Service) Failing(id model.AccountID) (area, code string) {
 		}
 	}
 	return "", ""
+}
+
+// notePast notes the account's part (AreaContacts or AreaCalendar) synced no more (turned off, or
+// its address gone): a failure of its is past, and the journal says so (ok) when the part was
+// failing or is turned off by the owner, so the old failure is not shown for days after.
+func (s *Service) notePast(id model.AccountID, area string, turnedOff bool) {
+	s.mu.Lock()
+	failing := s.parts[id][area] != ""
+	s.mu.Unlock()
+	s.notePart(id, area, nil)
+	if s.cfg.Journal != nil && (failing || turnedOff) {
+		s.cfg.Journal.NoteSync(id, area, "", model.FailureNone)
+	}
 }
 
 // notePart keeps how the account's part (AreaContacts or AreaCalendar) last synced: a failure's
@@ -523,7 +595,8 @@ func (s *Service) syncersFor(a model.Account) syncers {
 		e.retire(true, false)
 		e.calAccount = a
 		e.cal = calendar.NewSyncer(calendar.Config{Account: a, Store: s.cfg.Store, Accounts: s.cfg.Accounts,
-			Lock: lock, HTTP: s.cfg.HTTP, Now: s.cfg.Now, Zone: s.cfg.Zone, Wording: s.cfg.Wording, Log: s.log})
+			Lock: lock, HTTP: s.cfg.HTTP, Now: s.cfg.Now, Zone: s.cfg.Zone, Wording: s.cfg.Wording, Log: s.log,
+			Refused: func(err error) { s.noteChange(a.ID, mail.AreaCalendar, asMail(err)) }})
 		if a.CalendarVia == model.CalendarViaGraph && base != "" {
 			e.graphCal = calendar.NewGraphSyncer(calendar.GraphConfig{Account: a, Store: s.cfg.Store, Accounts: s.cfg.Accounts,
 				Base: base, Lock: lock, HTTP: s.cfg.HTTP, Now: s.cfg.Now, Zone: s.cfg.Zone})
@@ -533,7 +606,8 @@ func (s *Service) syncersFor(a model.Account) syncers {
 		e.retire(false, true)
 		e.conAccount = a
 		e.con = contacts.NewSyncer(contacts.Config{Account: a, Store: s.cfg.Store, Accounts: s.cfg.Accounts,
-			Lock: lock, HTTP: s.cfg.HTTP, Now: s.cfg.Now})
+			Lock: lock, HTTP: s.cfg.HTTP, Now: s.cfg.Now,
+			Refused: func(err error) { s.noteChange(a.ID, mail.AreaContacts, asMail(err)) }})
 		if a.ContactsVia == model.ContactsViaGraph && base != "" {
 			e.graphCon = contacts.NewGraphSyncer(contacts.GraphConfig{Account: a, Store: s.cfg.Store, Accounts: s.cfg.Accounts,
 				Base: base, Lock: lock, HTTP: s.cfg.HTTP})
@@ -618,9 +692,48 @@ func (s *Service) note(ctx context.Context, id model.AccountID, kind string, err
 		return
 	}
 	s.notePart(id, kind, err)
-	if s.cfg.Journal != nil {
-		s.cfg.Journal.NoteSync(id, kind, code(err))
+	class := failure.Of(err)
+	if class == model.FailureSignIn || class == model.FailureOwner && unsafeConnection(err) {
+		// Asked again on a timer it would only refuse again (and a password tried again and again
+		// can get the account blocked): held until the owner acts. A failure of one collection (a
+		// shared calendar answering 403, one redirected off the trusted hosts) is that
+		// collection's: noted, and the others go on syncing.
+		s.mu.Lock()
+		if s.held[id] == nil {
+			s.held[id] = map[string]bool{}
+		}
+		s.held[id][kind] = true
+		s.mu.Unlock()
 	}
+	if s.cfg.Journal != nil {
+		s.cfg.Journal.NoteSync(id, kind, code(err), class)
+	}
+}
+
+// unsafeConnection is a DAV server or Graph, or the sign-in server behind them, that cannot be
+// reached safely (a certificate that does not verify, plain http): every collection of the part
+// would meet it, and trying again sends nothing safer.
+func unsafeConnection(err error) bool {
+	var de *dav.Error
+	if errors.As(err, &de) {
+		return de.Kind == dav.KindCertificate || de.Kind == dav.KindPlainRefused
+	}
+	var ge *graph.Error
+	if errors.As(err, &ge) {
+		return ge.Kind == graph.KindCertificate || ge.Kind == graph.KindPlainRefused
+	}
+	return errors.Is(err, oauth.ErrCertificate)
+}
+
+// noteChange notes in the journal a failure sending the account's part's queued changes (a change
+// the server refused and that is given up, or the queue stopped), by its code; a success or a send
+// cut short notes nothing, the part's next sync noting how it stands.
+func (s *Service) noteChange(id model.AccountID, area string, err error) {
+	c := code(err)
+	if s.cfg.Journal == nil || c == "" || c == "cancelled" {
+		return
+	}
+	s.cfg.Journal.NoteSync(id, area, c, failure.Of(err))
 }
 
 // withArea is err, a failure of the account's area, with that area named.
@@ -689,56 +802,35 @@ func cmpErr(errs ...error) error {
 	return nil
 }
 
-// snapshot is the account's events and contacts as they stand, to tell what a step changed.
-type snapshot struct {
-	events   eventSnap
-	contacts map[model.ContactID]string
-}
+// snapshot is where the events and contacts stood, to tell what a step changed since; nil when
+// that could not be read (then nothing is told).
+type snapshot *int64
 
-// eventSnap is the account's events as they stood: a stamp of each, and its calendar.
-type eventSnap struct {
-	stamps    map[model.EventID]string
-	calendars map[model.EventID]model.CalendarID
-}
-
-func (s *Service) snapshot(ctx context.Context, id model.AccountID) snapshot {
-	if s.cfg.Events == nil {
-		return snapshot{}
-	}
-	contacts, _ := s.cfg.Store.ContactStamps(ctx, id)
-	return snapshot{events: s.eventStamps(ctx, id), contacts: contacts}
-}
-
-func (s *Service) eventStamps(ctx context.Context, id model.AccountID) eventSnap {
-	if s.cfg.Events == nil {
-		return eventSnap{}
-	}
-	stamps, _ := s.cfg.Store.EventStamps(ctx, id)
-	calendars, _ := s.cfg.Store.EventCalendars(ctx, id)
-	return eventSnap{stamps: stamps, calendars: calendars}
-}
-
-// stamps is the account's events as they stand, for sendTaken; nil when they could not be read.
-func (s *Service) stamps(ctx context.Context, id model.AccountID) map[model.EventID]string {
-	stamps, err := s.cfg.Store.EventStamps(ctx, id)
+// mark is where the events and contacts stand now.
+func (s *Service) mark(ctx context.Context) snapshot {
+	mark, err := s.cfg.Store.StampMark(ctx)
 	if err != nil {
 		return nil
 	}
-	return stamps
+	return &mark
+}
+
+func (s *Service) snapshot(ctx context.Context) snapshot {
+	if s.cfg.Events == nil {
+		return nil
+	}
+	return s.mark(ctx)
 }
 
 // sendTaken sends the calendar's queued changes when the intake changed the account's events
 // since before: what an invitation put in the calendar (the account's copy of the meeting, an
 // organiser's update) reaches the server now, not with the next sync.
-func (s *Service) sendTaken(ctx context.Context, id model.AccountID, e syncers, before map[model.EventID]string) {
+func (s *Service) sendTaken(ctx context.Context, id model.AccountID, e syncers, before snapshot) {
 	if before == nil {
 		return
 	}
-	after, err := s.cfg.Store.EventStamps(ctx, id)
-	if err != nil {
-		return
-	}
-	if added, changed, removed := diff(before, after); len(added)+len(changed)+len(removed) == 0 {
+	changed, err := s.cfg.Store.EventsChangedSince(ctx, id, *before)
+	if err != nil || !changed.Any() {
 		return
 	}
 	if err := e.calendarSync().RunChanges(ctx); err != nil {
@@ -748,67 +840,24 @@ func (s *Service) sendTaken(ctx context.Context, id model.AccountID, e syncers, 
 
 // tell tells what changed in the account's events and contacts since before.
 func (s *Service) tell(ctx context.Context, id model.AccountID, before snapshot) {
-	if s.cfg.Events == nil {
+	if s.cfg.Events == nil || before == nil {
 		return
 	}
-	s.tellEvents(ctx, id, before.events)
-	if after, err := s.cfg.Store.ContactStamps(context.WithoutCancel(ctx), id); err == nil && before.contacts != nil {
-		if added, changed, removed := diff(before.contacts, after); len(added)+len(changed)+len(removed) > 0 {
-			s.cfg.Events.Contacts(id, added, changed, removed)
-		}
+	s.tellEvents(ctx, id, before)
+	if c, err := s.cfg.Store.ContactsChangedSince(context.WithoutCancel(ctx), id, *before); err == nil && c.Any() {
+		s.cfg.Events.Contacts(id, c.Added, c.Changed, c.Removed)
 	}
 }
 
-func (s *Service) tellEvents(ctx context.Context, id model.AccountID, before eventSnap) {
-	if s.cfg.Events == nil || before.stamps == nil {
+func (s *Service) tellEvents(ctx context.Context, id model.AccountID, before snapshot) {
+	if s.cfg.Events == nil || before == nil {
 		return
 	}
-	ctx = context.WithoutCancel(ctx)
-	after, err := s.cfg.Store.EventStamps(ctx, id)
-	if err != nil {
+	c, err := s.cfg.Store.EventsChangedSince(context.WithoutCancel(ctx), id, *before)
+	if err != nil || !c.Any() {
 		return
 	}
-	added, changed, removed := diff(before.stamps, after)
-	if len(added)+len(changed)+len(removed) == 0 {
-		return
-	}
-	now, err := s.cfg.Store.EventCalendars(ctx, id)
-	if err != nil {
-		return
-	}
-	var calendars []model.CalendarID
-	for _, e := range slices.Concat(added, changed) {
-		if k, ok := now[e]; ok {
-			calendars = append(calendars, k)
-		}
-	}
-	for _, e := range removed {
-		if k, ok := before.calendars[e]; ok {
-			calendars = append(calendars, k)
-		}
-	}
+	calendars := slices.Collect(maps.Values(c.Calendars))
 	slices.Sort(calendars)
-	s.cfg.Events.Calendar(id, added, changed, removed, slices.Compact(calendars))
-}
-
-// diff is the ids added, changed and removed between two sets of stamps, each in id order.
-func diff[ID ~int64](before, after map[ID]string) (added, changed, removed []ID) {
-	for id, stamp := range after {
-		was, ok := before[id]
-		switch {
-		case !ok:
-			added = append(added, id)
-		case was != stamp:
-			changed = append(changed, id)
-		}
-	}
-	for id := range before {
-		if _, ok := after[id]; !ok {
-			removed = append(removed, id)
-		}
-	}
-	slices.Sort(added)
-	slices.Sort(changed)
-	slices.Sort(removed)
-	return added, changed, removed
+	s.cfg.Events.Calendar(id, c.Added, c.Changed, c.Removed, slices.Compact(calendars))
 }

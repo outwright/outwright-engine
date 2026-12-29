@@ -4,6 +4,7 @@
 package mime
 
 import (
+	"bytes"
 	"encoding/base64"
 	stdmime "mime"
 	"strings"
@@ -323,8 +324,7 @@ func encodeQuotedPrintable(text string) []byte {
 			continue
 		}
 		atLineEnd := !hasNext || next == '\r' || next == '\n'
-		fromLine := c == 'F' && lineLen == 0 && strings.HasPrefix(string(in[i:]), "rom ")
-		printable := c >= 0x21 && c <= 0x7e && c != '=' && !fromLine
+		printable := c >= 0x21 && c <= 0x7e && c != '='
 		literal := printable || ((c == ' ' || c == '\t') && !atLineEnd)
 		piece := []byte{c}
 		if !literal {
@@ -333,6 +333,10 @@ func encodeQuotedPrintable(text string) []byte {
 		if lineLen+len(piece) > 75 {
 			out = append(out, '=', '\r', '\n')
 			lineLen = 0
+		}
+		// Decided after the soft break, which may have put this F at a line's start.
+		if c == 'F' && lineLen == 0 && bytes.HasPrefix(in[i:], []byte("rom ")) {
+			piece = []byte{'=', hex[c>>4], hex[c&15]}
 		}
 		out = append(out, piece...)
 		lineLen += len(piece)

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/graph"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/store"
 )
@@ -48,6 +49,8 @@ func (t graphTarget) heldVersion() *GraphHeld {
 // Graph's own trouble fails a change only after serverAttempts tries. Graph answers organisers
 // itself: no meeting mail is written here.
 func (s *GraphSyncer) runQueue(ctx context.Context, client *graph.Client) error {
+	// The queue is the owner's own: never spaced, whatever sync sends it.
+	ctx = retry.Unpaced(ctx)
 	pending, err := s.cfg.Store.PendingEventChanges(ctx, s.cfg.Account.ID)
 	if err != nil {
 		return storeErr(err)
@@ -67,7 +70,7 @@ func (s *GraphSyncer) runQueue(ctx context.Context, client *graph.Client) error 
 		if !isGraphTrouble(err) || isPassing(err) {
 			return err
 		}
-		attempts, aerr := s.cfg.Store.EventChangeAttempted(ctx, change.Event, change.Revision, s.cfg.Now(), tryGap(err))
+		attempts, aerr := s.cfg.Store.EventChangeAttempted(ctx, change.Event, change.Revision, failureCode(err), s.cfg.Now(), tryGap(err))
 		if aerr != nil {
 			return storeErr(aerr)
 		}
@@ -344,7 +347,7 @@ func newGraphCreateID() string {
 func (s *GraphSyncer) apply(ctx context.Context, edit model.EventEdit, target *graphTarget, local model.EventSeries, client *graph.Client) error {
 	zone := s.cfg.Zone()
 	switch {
-	case edit.Kind == model.EditRespond || edit.Kind == model.EditOwnReminder:
+	case edit.Kind == model.EditRespond || edit.Kind == model.EditOwnReminder || edit.Kind == model.EditForward:
 		return s.applyInvitee(ctx, edit, target, local, client)
 	case edit.Kind == model.EditUpdate && edit.Details != nil && edit.Scope.Occurrence == nil:
 		body := GraphBody(*edit.Details, edit.Rule, target.heldVersion(), zone)

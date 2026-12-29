@@ -65,33 +65,30 @@ func linkedModules(t *testing.T, dir, goos string, packages ...string) []string 
 	return out
 }
 
-// The app shows the licence text of every library linked into the phone's binary
-// (Sources/OutwrightUI/Resources/Licenses, Settings' Licences), as a binary's BSD, MIT and Apache
-// licences ask: a module the engine starts to link fails here until its text is there.
-func TestEveryModuleThePhoneLinksHasItsLicenceInTheApp(t *testing.T) {
+// TestEveryLinkedModuleHasItsLicence: the app shows the licence text of every library linked into
+// the phone's binary and into the Mac's daemon and command (Sources/OutwrightUI/Resources/Licenses,
+// Settings' Licences); a module the engine starts to link fails here until its text is there.
+func TestEveryLinkedModuleHasItsLicence(t *testing.T) {
 	folder := filepath.Join("..", "Sources", "OutwrightUI", "Resources", "Licenses")
 	if _, err := os.Stat(folder); errors.Is(err, fs.ErrNotExist) {
 		t.Skip("the app is not here")
 	}
 	texts := licensed(t, folder)
-	for _, m := range linkedModules(t, ".", "ios", "./mobile/app") {
-		if !texts[m] {
-			t.Errorf("the phone links %s, and the app carries no licence text for it", m)
-		}
-	}
-}
-
-// The Mac app carries the daemon and the outwright command in its bundle and shows the same
-// Licences: every library they link has its text there too.
-func TestEveryModuleTheMacDaemonLinksHasItsLicenceInTheApp(t *testing.T) {
-	folder := filepath.Join("..", "Sources", "OutwrightUI", "Resources", "Licenses")
-	if _, err := os.Stat(folder); errors.Is(err, fs.ErrNotExist) {
-		t.Skip("the app is not here")
-	}
-	texts := licensed(t, folder)
-	for _, m := range linkedModules(t, ".", "darwin", "./cmd/outwrightd", "./cmd/outwright") {
-		if !texts[m] {
-			t.Errorf("the Mac's daemon or command links %s, and the app carries no licence text for it", m)
+	for _, step := range []struct {
+		name, goos string
+		packages   []string
+	}{
+		{"the phone's binary", "ios", []string{"./mobile/app"}},
+		{"the Mac's daemon and command", "darwin", []string{"./cmd/outwrightd", "./cmd/outwright"}},
+	} {
+		if !t.Run(step.name, func(t *testing.T) {
+			for _, m := range linkedModules(t, ".", step.goos, step.packages...) {
+				if !texts[m] {
+					t.Errorf("%s links %s, and the app carries no licence text for it", step.name, m)
+				}
+			}
+		}) {
+			return
 		}
 	}
 }

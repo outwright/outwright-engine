@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/outwright/outwright-engine/commands"
+	"github.com/outwright/outwright-engine/protocol"
 	accountservice "github.com/outwright/outwright-engine/services/accounts"
 )
 
@@ -19,5 +20,23 @@ func TestAChangeFoundChangedMeanwhileHasACodeOfItsOwn(t *testing.T) {
 	var fail *commands.Failure
 	if !errors.As(err, &fail) || fail.Code != CodeChangedMeanwhile {
 		t.Errorf("got %v", err)
+	}
+}
+
+// A switch back to a password that a JMAP, calendars' or contacts' server refused is the sign-in
+// refused, and one that server could not be reached for is a server failure, as for IMAP and SMTP.
+func TestAPasswordRefusedByAnotherServerIsASignInRefused(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		code string
+	}{
+		{&accountservice.PasswordRefusedError{Server: accountservice.SideCalendars, Err: errors.New("401")}, protocol.CodeSignInNeeded},
+		{&accountservice.PasswordRefusedError{Server: accountservice.ServerJMAP,
+			Err: fmt.Errorf("%w: down", accountservice.ErrServerUnreachable)}, protocol.CodeServerFailed},
+	} {
+		var fail *commands.Failure
+		if err := updateErr(c.err); !errors.As(err, &fail) || fail.Code != c.code {
+			t.Errorf("%v: got %v", c.err, err)
+		}
 	}
 }

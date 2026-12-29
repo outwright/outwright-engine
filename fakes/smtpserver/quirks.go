@@ -15,6 +15,15 @@ func (s *Server) AcceptPassword(password string) {
 	s.password = password
 }
 
+// AnswerAuth makes every AUTH from now on answered with reply, whatever it carries (Options'
+// AuthRefusal, set while the server runs): "454 4.7.0 Temporary authentication failure", say. ""
+// signs in as before.
+func (s *Server) AnswerAuth(reply string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.o.AuthRefusal = reply
+}
+
 // AcceptAllRecipients takes every recipient from now on, whatever the server was made to refuse.
 func (s *Server) AcceptAllRecipients() {
 	s.mu.Lock()
@@ -36,6 +45,17 @@ func (s *Server) RefuseRecipient(recipient string, code int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.o.RejectRecipient, s.o.RejectCode = recipient, code
+}
+
+// AnswerRecipientWith answers every RCPT TO for recipient with reply ("552 5.2.2 Mailbox full")
+// from now on, the recipient not taken.
+func (s *Server) AnswerRecipientWith(recipient, reply string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recipientAnswers == nil {
+		s.recipientAnswers = map[string]string{}
+	}
+	s.recipientAnswers[recipient] = reply
 }
 
 // Announce makes EHLO answer with these lines (after the first 250-), instead of the usual ones.
@@ -95,4 +115,35 @@ func (s *Server) OnAccepted(f func(data []byte)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onAccepted = f
+}
+
+// AnswerMail answers every MAIL FROM with code from now on (451, say: a server asking to come
+// back later), whatever the sender; 0 takes them as before.
+func (s *Server) AnswerMail(code int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mailAnswer = code
+}
+
+// Mails is how many MAIL FROM commands the fake has had.
+func (s *Server) Mails() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.mailParameters)
+}
+
+// AnswerTooManyWith answers a recipient past MaxRecipients with code from now on: 552, as servers
+// did before RFC 5321 made it 452.
+func (s *Server) AnswerTooManyWith(code int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tooMany = code
+}
+
+// AnswerData answers the message's data with reply ("554 5.7.1 Refused as spam") from now on, the
+// message not taken; "" takes it as before.
+func (s *Server) AnswerData(reply string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dataAnswer = reply
 }

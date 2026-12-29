@@ -77,8 +77,10 @@ type Method interface {
 	// server-side handle. It undoes whatever it made before failing.
 	Subscribe(ctx context.Context, s Setup) (handle string, err error)
 	// Renew moves the server side on to until. r is the relay as the registration's device; nil
-	// when the device is not registered there (renewal then works on the mail server alone).
-	Renew(ctx context.Context, handle string, a model.Account, until time.Time, r *RelayAccess) Renewal
+	// when the device is not registered there (renewal then works on the mail server alone). The
+	// error is the cause behind Unknown (nil with Kept and Gone), for the log: it never carries a
+	// URL, a token, an address or a server's own words.
+	Renew(ctx context.Context, handle string, a model.Account, until time.Time, r *RelayAccess) (Renewal, error)
 	// Remove removes the server side; called while the relay subscription still exists.
 	Remove(ctx context.Context, handle string, a model.Account, r *RelayAccess) error
 }
@@ -101,4 +103,14 @@ type AddressedMethod interface {
 	Issue(ctx context.Context, r *RelayAccess) (Address, error)
 	// Join joins the subscription to an address a sender already posts to; nil when it is not one.
 	Join(ctx context.Context, u *url.URL, r *RelayAccess) (*Address, error)
+}
+
+// FolderMethod is a method whose server side must be told which folders besides the Inbox wake
+// the phone: the folders whose new mail alerts. A method that is not one wakes it for every
+// folder already (JMAP's EmailDelivery).
+type FolderMethod interface {
+	Method
+	// SetFolders makes the server side wake the phone for exactly folders besides the Inbox, and
+	// answers the handle after it; covered is false where this server cannot.
+	SetFolders(ctx context.Context, handle string, a model.Account, folders []model.Folder, r *RelayAccess) (next string, covered bool, err error)
 }

@@ -5,6 +5,7 @@ package setup
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -45,6 +46,9 @@ func parsePairingCodeSeeds(_ testing.TB, add func(text string)) {
 	add(GeneratePairingCode(RoleSends, "Anna‏ 👨‍👩‍👧").Text())
 	add("OWSETUP:")
 	add("https://example.org")
+	older := GeneratePairingCode(RoleReceives, "x").Binary()
+	older[0] = 1
+	add(codeText(older))
 }
 
 func TestParsePairingCodeSeeds(t *testing.T) {
@@ -82,10 +86,17 @@ func TestParsePassphraseSeeds(t *testing.T) {
 }
 
 func checkParsePassphrase(t *testing.T, typed string) {
+	share := StrengthShare(typed)
+	if share < 0 || share > 100 {
+		t.Fatalf("strength share out of range: %d", share)
+	}
 	pass, err := ParsePassphrase(typed)
 	if err != nil {
 		if !isSetupError(err) {
 			t.Fatalf("not a setup error: %v", err)
+		}
+		if share != 0 {
+			t.Fatalf("no passphrase, yet %d%% of the way", share)
 		}
 		return
 	}
@@ -93,7 +104,10 @@ func checkParsePassphrase(t *testing.T, typed string) {
 	if err != nil || !again.Equal(pass) {
 		t.Fatalf("does not read back: %v", err)
 	}
-	_ = pass.CheckStrength()
+	// All the way exactly when the check passes it.
+	if (pass.CheckStrength() == nil) != (share == 100) {
+		t.Fatalf("share %d against the check", share)
+	}
 }
 
 // decodeBundleSeeds are FuzzDecodeBundle's seeds, run as unit cases by TestDecodeBundleSeeds.
@@ -138,6 +152,18 @@ func recordsSeeds(_ testing.TB, add func(split byte, data []byte, which byte)) {
 	add(byte(5), append(header(1, 14), `{"device":"x"}`...), byte(1))
 	add(byte(5), append(header(2, 3), "abc"...), byte(0))
 	add(byte(5), header(4, 0), byte(2))
+	hello := `{"device":"x","code":{"share":"` + strings.Repeat("A", 43) + `=","tag":"` + strings.Repeat("A", 43) + `="},"parts":{"sync":{"id":"a"}}}`
+	add(byte(5), append(header(1, len(hello)), hello...), byte(1))
+	approve := `{"uri":"https://auth.example.org/device","userCode":"WDJB-MJHT","expiresIn":600}`
+	add(byte(5), append(header(5, len(approve)), approve...), byte(4))
+	done := `{"restored":true,"signedIn":false}`
+	add(byte(5), append(header(3, len(done)), done...), byte(4))
+	share := `{"share":"4qEJfA8kUC2gPbgjyEGB1mNkmcE8+DgVNQfx0iE+Mzo="}`
+	add(byte(5), append(header(6, len(share)), share...), byte(5))
+	offer := `{"share":"4qEJfA8kUC2gPbgjyEGB1mNkmcE8+DgVNQfx0iE+Mzo=","parts":{"sync":{"number":2}}}`
+	add(byte(5), append(header(6, len(offer)), offer...), byte(5))
+	confirm := `{"tag":"` + strings.Repeat("A", 43) + `="}`
+	add(byte(5), append(header(7, len(confirm)), confirm...), byte(6))
 }
 
 func TestRecordsSeeds(t *testing.T) {
@@ -150,13 +176,21 @@ func checkRecords(t *testing.T, split byte, data []byte, which byte) {
 	_ = s.sender.sendMessages(bg, [][]byte{data[:k], data[k:]})
 	s.senderEnd.Close()
 	var err error
-	switch which % 4 {
+	switch which % 7 {
 	case 0:
 		_, err = s.receiver.ReceiveBundle(bg)
 	case 1:
-		_, err = s.receiver.ReceiveHello(bg)
+		_, err = s.receiver.ReceiveHello(bg, 0)
 	case 2:
 		_, err = s.receiver.ReceiveDone(bg)
+	case 5:
+		_, err = s.receiver.ReceiveCodeOffer(bg)
+	case 6:
+		err = s.receiver.ReceiveConfirm(bg)
+	case 4:
+		// As the sender after its bundle went, where an approve may come.
+		s.receiver.bundleSent = true
+		_, _, err = s.receiver.ReceiveAfterBundle(bg)
 	default:
 		err = s.receiver.UntilLeft(bg)
 	}
@@ -183,6 +217,10 @@ func TestSymmetricOpenSeeds(t *testing.T) {
 }
 
 func checkSymmetricOpen(t *testing.T, message []byte) {
+	// A reader with a limit refuses a costly message before any work, cheap or not.
+	if _, err := OpenMessageWith(message, passphrase, Argon2Parameters{Passes: 1, Lanes: 1, MemoryExponent: 3}); err != nil && !isSetupError(err) {
+		t.Fatalf("not a setup error with a limit: %v", err)
+	}
 	if !cheap(message) {
 		return
 	}

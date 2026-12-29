@@ -20,7 +20,7 @@ import (
 )
 
 // Part is one piece of the owner's setup a setup file carries (accounts, subscribed calendars,
-// keys), under a name of its own and as its own versioned JSON (SETUP_FILE.md). A build registers
+// keys), under a name of its own and as its own versioned JSON (the setup file's format). A build registers
 // its parts; the exchange walks them and never names one.
 type Part interface {
 	// Name is the part's name in the file, stable across versions.
@@ -50,13 +50,87 @@ type Part interface {
 }
 
 // Choices is the owner's answers for one part on an import: the differences (by id) to take from
-// the file, and the accounts (by address, lower-cased) to leave off this device.
+// the file, and the items to leave off this device (an account by its address, a calendar by its
+// key, lower-cased).
 type Choices struct {
 	Replacing  map[string]bool
 	LeavingOff map[string]bool
 	// Handover is the phone's move onto its new engine: the file is this device's own, so what
 	// the owner accepted on it (an organisation's root) comes as accepted.
 	Handover bool
+	// Sync is the copy is the owner's own, kept in step across devices: decisions made on the
+	// other device take effect here.
+	Sync bool
+	// File is the copy a setup file (or the phone's move onto its new engine), the only copy that
+	// may carry what a part gives a file alone (ForFile); a direct move from another device is not.
+	File bool
+}
+
+// Pairer is a part that takes part in a direct move beyond its content: it adds data of its own
+// to the receiving side's hello, reads it on the sending side before the setup is made, hears of
+// the receiver's done, and names accounts the receiver keeps.
+type Pairer interface {
+	// Offer is, on the sending side, the part's data for the offer that starts the move, binding
+	// the channel's; nil sends none, an error ends the move.
+	Offer(ctx context.Context, binding []byte) (json.RawMessage, error)
+	// Hello is the part's data for the receiving side's hello, given the sending side's offer for
+	// this part; nil sends none, an error ends the move.
+	Hello(ctx context.Context, offer json.RawMessage, binding []byte) (json.RawMessage, error)
+	// Received is, on the sending side, the receiving side's hello data for this part, nil when it
+	// sent none; called after the owner's yes, before the setup is made. An error ends the move.
+	Received(ctx context.Context, data json.RawMessage) error
+	// Delivered is, on the sending side, the receiving side's done: whether it restored the setup,
+	// and whether a sign-in it asked to be approved went through (nil when it asked none).
+	Delivered(ctx context.Context, restored bool, signedIn *bool)
+	// Fixed is, of the part's content in a setup from another device, the accounts (addresses,
+	// lower case) the owner may not leave off.
+	Fixed(content []byte) []string
+	// Brought is, on the receiving side, the move over with the setup brought here and the other
+	// device told (its done sent).
+	Brought(ctx context.Context)
+	// SignInHere is, of the part's content in a setup from another device, the accounts
+	// (addresses, lower case) the receiving side signs in to during the move when the setup
+	// carries no sign-in for them.
+	SignInHere(content []byte) []string
+}
+
+// Admitter is a Pairer that may refuse the receiving device before the owner is asked.
+type Admitter interface {
+	// Admit is, on the sending side, the receiving side's hello data for this part, nil when it
+	// sent none; called once the code is proven. An error ends the move.
+	Admit(ctx context.Context, data json.RawMessage) error
+}
+
+// pairers is the parts of r that take part in a direct move.
+func pairers(r *Registry) []Pairer {
+	var out []Pairer
+	for _, p := range r.Parts() {
+		if pr, ok := p.(Pairer); ok {
+			out = append(out, pr)
+		}
+	}
+	return out
+}
+
+// Merger is a part whose content from another copy can be laid over this device's.
+type Merger interface {
+	// Merge is local with every item of remote that keepRemote names (by the item's key) and local
+	// lacks.
+	Merge(local, remote []byte, keepRemote func(item string) bool) ([]byte, error)
+}
+
+// forMoveKey marks the context of an export a direct move sends: no sign-in token goes with it.
+type forMoveKey struct{}
+
+// forFileKey marks the context of an export into a setup file (Exchange.Export).
+type forFileKey struct{}
+
+// ForFile is whether ctx is that of an export into a setup file (Exchange.Export): the copy a
+// passphrase guards, which a part may give what no other copy carries (a direct move, a copy kept
+// elsewhere).
+func ForFile(ctx context.Context) bool {
+	on, _ := ctx.Value(forFileKey{}).(bool)
+	return on
 }
 
 // Replaces is whether the owner chose the file's for the difference id.
@@ -84,6 +158,9 @@ const (
 	DifferenceSignature DifferenceKind = "signature"
 	// DifferenceServers is an account's servers and user name.
 	DifferenceServers DifferenceKind = "servers"
+	// DifferenceOwnKey is the owner's own key in use for an address: a copy from elsewhere uses
+	// another. Asked every time, the sync's too: the key in use never changes unasked.
+	DifferenceOwnKey DifferenceKind = "ownKey"
 )
 
 // Difference is something a setup holds that this device already has otherwise: the owner
@@ -280,6 +357,26 @@ func (r *Registry) Parts() []Part {
 	})
 	return out
 }
+
+// MaxPartAddress is the most octets an address in a part holds.
+const MaxPartAddress = 320
+
+// IsPartAddress is the shape of an address in a part: 3 to MaxPartAddress octets with an @, no
+// white space or control character.
+func IsPartAddress(s string) bool {
+	if len(s) < 3 || len(s) > MaxPartAddress || !strings.Contains(s, "@") {
+		return false
+	}
+	for _, r := range s {
+		if unicode.Is(unicode.White_Space, r) || unicode.Is(unicode.Cc, r) {
+			return false
+		}
+	}
+	return true
+}
+
+// Ptr is a pointer to a copy of v, for a part's optional JSON fields.
+func Ptr[T any](v T) *T { return &v }
 
 // maxSkipLabel is the most octets the label of an entry skipped for its content holds.
 const maxSkipLabel = 320

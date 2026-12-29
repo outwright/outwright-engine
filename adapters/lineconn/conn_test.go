@@ -4,12 +4,13 @@
 package lineconn
 
 import (
+	"bytes"
+	"compress/flate"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"io"
-	"net"
-	"os"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -17,423 +18,442 @@ import (
 
 	"github.com/outwright/outwright-engine/fakes"
 	"github.com/outwright/outwright-engine/fakes/wait"
+	"github.com/outwright/outwright-engine/model"
 )
 
-func open(t *testing.T, l *fakes.Listener, sec Security, o Options) *Conn {
-	t.Helper()
-	c, err := Open(context.Background(), Endpoint{Host: l.Host(), Port: l.Port(), Security: sec}, o)
-	if err != nil {
-		t.Fatal(err)
+// TestConnection is a session of the line connection against fake servers on loopback: what an
+// endpoint is, TLS and STARTTLS, lines, deadlines, compression and the SASL framing.
+func TestConnection(t *testing.T) {
+	ca := fakes.NewCA(t)
+	read := func(c *Conn) (string, error) {
+		b, err := c.ReadLine(1<<10, time.Now().Add(wait.Limit))
+		return string(b), err
 	}
-	t.Cleanup(func() { _ = c.Close() })
-	return c
-}
-
-// drain reads and drops what the client sends until the connection closes: a server that keeps
-// the connection open and never answers.
-func drain(c *fakes.Conn) {
-	for {
-		if _, err := c.ReadLine(); err != nil {
-			return
+	if !t.Run("endpoints", func(t *testing.T) {
+		e := Endpoint{Host: "imap.example.org", Port: 993, Security: TLS}
+		b, err := json.Marshal(e)
+		var back Endpoint
+		if err != nil || json.Unmarshal(b, &back) != nil || back != e {
+			t.Fatalf("%s: %+v %v", b, back, err)
 		}
-	}
-}
-
-// gate is what a fake server's handler waits on for the test's step. A test opens it with
-// t.Cleanup(g.open) after its listener, so a handler still waiting is let go before the
-// listener's cleanup waits for it.
-type gate struct {
-	ch   chan struct{}
-	once sync.Once
-}
-
-func newGate() *gate  { return &gate{ch: make(chan struct{})} }
-func (g *gate) wait() { <-g.ch }
-func (g *gate) open() { g.once.Do(func() { close(g.ch) }) }
-
-// socket is a fake connection on a fake clock: it sends data one byte each step (nothing at all
-// when silent), takes a write each wstep, and gives up a read or a write at the deadline set on
-// it, as a socket does, with the clock moved to it. A read past the data is the end of the
-// connection.
-type socket struct {
-	now                   time.Time
-	step, wstep           time.Duration
-	data                  []byte
-	silent                bool
-	readDue, writeDue     time.Time
-	writes, writeDeadline int
-}
-
-func (s *socket) clock() time.Time { return s.now }
-
-func (s *socket) Read(b []byte) (int, error) {
-	if s.silent {
-		if s.readDue.IsZero() {
-			return 0, io.EOF
+		for host, want := range map[string]bool{"127.0.0.1": true, "::1": true, "[::1]": true, "LocalHost": true, "127.0.0.2": true,
+			"LOCALHOST.": true, "127.0.0.1.": false, "127.example.org": false, "example.org": false} {
+			if got := (Endpoint{Host: host}).IsLoopback(); got != want {
+				t.Errorf("%s loopback: %v", host, got)
+			}
 		}
-		s.now = s.readDue
-		return 0, os.ErrDeadlineExceeded
-	}
-	if len(s.data) == 0 || len(b) == 0 {
-		return 0, io.EOF
-	}
-	next := s.now.Add(s.step)
-	if !s.readDue.IsZero() && next.After(s.readDue) {
-		s.now = s.readDue
-		return 0, os.ErrDeadlineExceeded
-	}
-	s.now = next
-	b[0], s.data = s.data[0], s.data[1:]
-	return 1, nil
-}
-
-func (s *socket) Write(b []byte) (int, error) {
-	next := s.now.Add(s.wstep)
-	if !s.writeDue.IsZero() && next.After(s.writeDue) {
-		s.now = s.writeDue
-		return 0, os.ErrDeadlineExceeded
-	}
-	s.now = next
-	if len(b) > chunk {
-		return 0, errors.New("a piece larger than a chunk")
-	}
-	s.writes++
-	return len(b), nil
-}
-
-func (s *socket) SetReadDeadline(t time.Time) error  { s.readDue = t; return nil }
-func (s *socket) SetWriteDeadline(t time.Time) error { s.writeDue = t; s.writeDeadline++; return nil }
-func (s *socket) SetDeadline(t time.Time) error      { s.readDue, s.writeDue = t, t; return nil }
-func (s *socket) Close() error                       { return nil }
-func (s *socket) LocalAddr() net.Addr                { return &net.TCPAddr{} }
-func (s *socket) RemoteAddr() net.Addr               { return &net.TCPAddr{} }
-
-// onSocket is a connection over a fake socket, its deadlines counted on the socket's clock.
-func onSocket(s *socket, o Options) *Conn {
-	c := wrap(s, o)
-	c.now = s.clock
-	return c
-}
-
-func echo(c *fakes.Conn) {
-	for {
-		line, err := c.ReadLine()
-		if err != nil {
-			return
+		// A plain connection never goes to a remote host, nor to an address with a final dot (a name
+		// DNS is asked for); localhost. is dialled as localhost.
+		for _, host := range []string{"mail.example.org", "127.0.0.1.", "[::1]."} {
+			if _, err := Open(wait.Context(t), Endpoint{Host: host, Port: 143, Security: PlainLoopbackOnly}, Options{}); !errors.Is(err, ErrPlainRefused) {
+				t.Errorf("%s: %v", host, err)
+			}
 		}
-		_ = c.WriteLine("> " + line)
-	}
-}
-
-func TestPlainRefusedForRemoteHost(t *testing.T) {
-	_, err := Open(context.Background(), Endpoint{Host: "mail.example.org", Port: 143, Security: PlainLoopbackOnly}, Options{})
-	if !errors.Is(err, ErrPlainRefused) {
-		t.Fatalf("got %v", err)
-	}
-}
-
-// An address with a final dot is a name DNS is asked for, not a literal, so a plain connection
-// never goes to it: a password could go in plain to whatever DNS answers.
-func TestPlainRefusedForALoopbackAddressWithAFinalDot(t *testing.T) {
-	for _, host := range []string{"127.0.0.1.", "[::1]."} {
-		_, err := Open(context.Background(), Endpoint{Host: host, Port: 143, Security: PlainLoopbackOnly}, Options{})
-		if !errors.Is(err, ErrPlainRefused) {
-			t.Errorf("%s: %v", host, err)
+		if got := (Endpoint{Host: "LocalHost."}).dialHost(); got != "LocalHost" {
+			t.Errorf("dialled %q", got)
 		}
+	}) {
+		return
 	}
-}
 
-// localhost with a final dot is dialed as localhost: a plain connection to it reaches this
-// computer.
-func TestLocalhostWithAFinalDotIsDialedAsLocalhost(t *testing.T) {
-	if got := (Endpoint{Host: "LocalHost."}).dialHost(); got != "LocalHost" {
-		t.Errorf("dialed %q", got)
-	}
-}
-
-// A plain connection may go to any of 127.0.0.0/8 and ::1, however the host is written, and to
-// nothing that only looks like it.
-func TestLoopbackNames(t *testing.T) {
-	for host, want := range map[string]bool{"127.0.0.1": true, "::1": true, "[::1]": true, "LocalHost": true, "127.0.0.2": true,
-		"127.0.0.1.": false, "LOCALHOST.": true, "127.example.org": false, "example.org": false} {
-		if got := (Endpoint{Host: host}).IsLoopback(); got != want {
-			t.Errorf("%s: %v", host, got)
+	if !t.Run("TLS refuses what it cannot trust", func(t *testing.T) {
+		c := open(t, fakes.Listen(t, fakes.Options{TLS: ca.ServerConfig(t)}, echo), TLS, Options{RootCAs: ca.Pool()})
+		_ = c.Write([]byte("hi\r\n"))
+		if got, err := read(c); err != nil || got != "> hi" {
+			t.Fatalf("trusted: %q %v", got, err)
 		}
+		for name, c := range map[string]struct {
+			cfg func() *fakes.Listener
+			o   Options
+		}{
+			"untrusted": {func() *fakes.Listener { return fakes.Listen(t, fakes.Options{TLS: ca.ServerConfig(t)}, echo) }, Options{}},
+			"another host": {func() *fakes.Listener {
+				return fakes.Listen(t, fakes.Options{TLS: ca.ServerConfig(t, "example.org")}, echo)
+			}, Options{RootCAs: ca.Pool()}},
+			"expired": {func() *fakes.Listener { return fakes.Listen(t, fakes.Options{TLS: ca.ExpiredConfig(t)}, echo) }, Options{RootCAs: ca.Pool()}},
+		} {
+			l := c.cfg()
+			if conn, err := Open(wait.Context(t), Endpoint{Host: l.Host(), Port: l.Port(), Security: TLS}, c.o); err == nil {
+				_ = conn.Close()
+				t.Errorf("%s: not refused", name)
+			}
+		}
+	}) {
+		return
 	}
-}
 
-func TestEndpointRoundTripsThroughJSON(t *testing.T) {
-	e := Endpoint{Host: "imap.example.org", Port: 993, Security: TLS}
-	b, err := json.Marshal(e)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var back Endpoint
-	if err := json.Unmarshal(b, &back); err != nil || back != e {
-		t.Fatalf("%s → %+v %v", b, back, err)
-	}
-}
+	if !t.Run("STARTTLS", func(t *testing.T) {
+		cfg := ca.ServerConfig(t)
+		l := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
+			if line, _ := c.ReadLine(); line != "STARTTLS" {
+				return
+			}
+			_ = c.WriteLine("OK")
+			if c.StartTLS(cfg) == nil {
+				echo(c)
+			}
+		})
+		c := open(t, l, StartTLS, Options{RootCAs: ca.Pool()})
+		_ = c.Write([]byte("STARTTLS\r\n"))
+		if got, _ := read(c); got != "OK" {
+			t.Fatalf("got %q", got)
+		}
+		if err := c.StartTLS(); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Write([]byte("hi\r\n"))
+		if got, err := read(c); err != nil || got != "> hi" {
+			t.Fatalf("after the upgrade: %q %v", got, err)
+		}
 
-func TestReadsLinesAndExactBytes(t *testing.T) {
-	c := open(t, fakes.Listen(t, fakes.Options{}, echo), PlainLoopbackOnly, Options{})
-	if err := c.Write([]byte("hello\r\nworld\r\n")); err != nil {
-		t.Fatal(err)
-	}
-	if l, err := c.ReadLine(1<<20, time.Time{}); err != nil || string(l) != "> hello" {
-		t.Fatalf("got %q %v", l, err)
-	}
-	b := make([]byte, 3)
-	if err := c.ReadFullWithin(b, wait.Limit, time.Time{}); err != nil || string(b) != "> w" {
-		t.Fatalf("got %q %v", b, err)
-	}
-	if l, err := c.ReadLine(1<<20, time.Time{}); err != nil || string(l) != "orld" {
-		t.Fatalf("got %q %v", l, err)
-	}
-}
+		// Bytes that arrived with the answer are never read as if they came after the handshake.
+		injected := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
+			_, _ = c.ReadLine()
+			_ = c.Write([]byte("OK\r\nINJECTED evil\r\n"))
+			drain(c)
+		})
+		c = open(t, injected, StartTLS, Options{RootCAs: ca.Pool()})
+		_ = c.Write([]byte("STARTTLS\r\n"))
+		if got, _ := read(c); got != "OK" {
+			t.Fatalf("got %q", got)
+		}
+		if err := c.StartTLS(); !errors.Is(err, ErrDataBeforeTLS) {
+			t.Fatalf("with bytes unread: %v", err)
+		}
+		if _, err := read(c); err == nil {
+			t.Fatal("the injected line was read after a refused STARTTLS")
+		}
 
-func TestBareLFEndsALine(t *testing.T) {
-	l := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) { _ = c.Write([]byte("one\ntwo\r\n")) })
-	c := open(t, l, PlainLoopbackOnly, Options{})
-	for _, want := range []string{"one", "two"} {
-		if got, err := c.ReadLine(1<<20, time.Time{}); err != nil || string(got) != want {
+		// A write and a close while the handshake waits for the server are safe.
+		handshake := newGate()
+		l = fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
+			handshake.wait()
+			if c.StartTLS(cfg) == nil {
+				drain(c)
+			}
+		})
+		t.Cleanup(handshake.open)
+		c = open(t, l, StartTLS, Options{RootCAs: ca.Pool(), Timeout: wait.Limit})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = c.StartTLS()
+		}()
+		wait.Until(t, "STARTTLS holds the writes' turn", func() bool {
+			if c.wmu.TryLock() {
+				c.wmu.Unlock()
+				return false
+			}
+			return true
+		})
+		wrote := make(chan struct{})
+		go func() {
+			defer close(wrote)
+			_ = c.Write([]byte("x\r\n"))
+		}()
+		handshake.open()
+		wait.Recv(t, "STARTTLS returns", done)
+		wait.Recv(t, "the write returns", wrote)
+		_ = c.Close()
+
+		// Open ends with its context in the middle of a handshake that never comes.
+		accepted := make(chan struct{}, 1)
+		silent := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
+			accepted <- struct{}{}
+			drain(c)
+		})
+		ctx, cancel := context.WithCancel(wait.Context(t))
+		defer cancel()
+		opened := make(chan error, 1)
+		go func() {
+			c, err := Open(ctx, Endpoint{Host: silent.Host(), Port: silent.Port(), Security: TLS}, Options{Timeout: 2 * wait.Limit})
+			if err == nil {
+				_ = c.Close()
+			}
+			opened <- err
+		}()
+		wait.Recv(t, "the connection is accepted", accepted)
+		cancel()
+		if err := wait.Recv(t, "Open returns once its context ends", opened); err == nil {
+			t.Fatal("a handshake that never happened succeeded")
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("lines", func(t *testing.T) {
+		c := open(t, fakes.Listen(t, fakes.Options{}, echo), PlainLoopbackOnly, Options{})
+		if err := c.Write([]byte("hello\r\nworld\r\n")); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := read(c); err != nil || got != "> hello" {
 			t.Fatalf("got %q %v", got, err)
 		}
-	}
-}
+		b := make([]byte, 3)
+		if err := c.ReadFullWithin(b, wait.Limit, time.Time{}); err != nil || string(b) != "> w" {
+			t.Fatalf("exact bytes: %q %v", b, err)
+		}
+		if got, err := read(c); err != nil || got != "orld" {
+			t.Fatalf("got %q %v", got, err)
+		}
+		// An overlong line is refused, and no more than its limit and one read is held.
+		_ = c.Write([]byte(strings.Repeat("x", 500) + "\r\n"))
+		if _, err := c.ReadLine(64, time.Time{}); !errors.Is(err, ErrLineTooLong) {
+			t.Fatalf("overlong: %v", err)
+		}
+		if len(c.buf) > 65 {
+			t.Fatalf("%d bytes held for a limit of 64", len(c.buf))
+		}
+		_ = c.Close()
+		if err := c.Write([]byte("x")); !errors.Is(err, ErrClosed) {
+			t.Fatalf("write after close: %v", err)
+		}
 
-func TestRefusesOverlongLine(t *testing.T) {
-	c := open(t, fakes.Listen(t, fakes.Options{}, echo), PlainLoopbackOnly, Options{})
-	_ = c.Write([]byte(strings.Repeat("x", 5000) + "\r\n"))
-	if _, err := c.ReadLine(1000, time.Time{}); !errors.Is(err, ErrLineTooLong) {
-		t.Fatalf("got %v", err)
-	}
-}
-
-func TestReadLineStopsAtMaxBytesWithoutALineEnd(t *testing.T) {
-	l := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
-		_ = c.Write([]byte(strings.Repeat("x", 2<<20)))
-		drain(c)
-	})
-	c := open(t, l, PlainLoopbackOnly, Options{})
-	if _, err := c.ReadLine(1<<20, time.Time{}); !errors.Is(err, ErrLineTooLong) {
-		t.Fatalf("got %v", err)
-	}
-}
-
-func TestReportsClosedConnection(t *testing.T) {
-	l := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {})
-	c := open(t, l, PlainLoopbackOnly, Options{})
-	if _, err := c.ReadLine(1<<20, time.Time{}); !errors.Is(err, ErrClosed) {
-		t.Fatalf("got %v", err)
-	}
-}
-
-// A large write goes in pieces, each with a timeout of its own: eight megabytes at a piece each
-// 100 ms take far longer than the 700 ms one piece may.
-func TestLargeWriteIsSentInPiecesEachWithItsOwnTimeout(t *testing.T) {
-	const total = 8 << 20
-	s := &socket{now: time.Unix(1_000_000, 0), wstep: 100 * time.Millisecond}
-	c := onSocket(s, Options{Timeout: 700 * time.Millisecond})
-	if err := c.Write(make([]byte, total)); err != nil {
-		t.Fatalf("after %d pieces: %v", s.writes, err)
-	}
-	if s.writes != total/chunk || s.writeDeadline != s.writes {
-		t.Fatalf("%d pieces, %d deadlines", s.writes, s.writeDeadline)
-	}
-}
-
-// A deadline bounds the whole line: a server that drips a byte each 50 ms, never long enough for a
-// read's own wait, is given up at the line's deadline.
-func TestDeadlineEndsADrippingLine(t *testing.T) {
-	start := time.Unix(1_000_000, 0)
-	s := &socket{now: start, step: 50 * time.Millisecond, data: []byte(strings.Repeat("x", 100))}
-	c := onSocket(s, Options{})
-	if _, err := c.ReadLine(1<<20, start.Add(300*time.Millisecond)); !errors.Is(err, ErrTimeout) {
-		t.Fatalf("got %v", err)
-	}
-	if took := s.now.Sub(start); took > 300*time.Millisecond {
-		t.Fatalf("took %v", took)
-	}
-}
-
-// A read under way is counted from its call until it returns, its turn included.
-func TestAReadUnderWayIsCounted(t *testing.T) {
-	l := fakes.Listen(t, fakes.Options{}, drain)
-	c := open(t, l, PlainLoopbackOnly, Options{})
-	done := make(chan error, 1)
-	go func() {
-		_, err := c.ReadLine(1<<20, time.Time{})
-		done <- err
-	}()
-	wait.Until(t, "the read is counted", func() bool { return c.reading.Load() == 1 })
-	l.Close()
-	wait.Recv(t, "the read ends with its connection", done)
-	if n := c.reading.Load(); n != 0 {
-		t.Fatalf("%d reads counted after the read returned", n)
-	}
-}
-
-// RunOut, closed, runs out a read waiting with its own wait, and every one after; a read bounded
-// by a deadline is left alone.
-func TestRunOutEndsAReadsOwnWaitNotADeadline(t *testing.T) {
-	later := newGate()
-	l := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
-		later.wait()
-		_ = c.WriteLine("one")
-		drain(c)
-	})
-	t.Cleanup(later.open)
-	runOut := make(chan struct{})
-	c := open(t, l, PlainLoopbackOnly, Options{Timeout: 2 * wait.Limit, RunOut: runOut})
-	read := make(chan error, 1)
-	go func() {
-		_, err := c.ReadLine(1<<20, time.Time{})
-		read <- err
-	}()
-	wait.Until(t, "the read waits", func() bool { return c.reading.Load() == 1 })
-	close(runOut)
-	if err := wait.Recv(t, "the read runs out", read); !errors.Is(err, ErrTimeout) {
-		t.Fatalf("a read with its own wait: %v", err)
-	}
-	later.open()
-	if got, err := c.ReadLine(1<<20, time.Now().Add(wait.Limit)); err != nil || string(got) != "one" {
-		t.Fatalf("a read by a deadline: %q %v", got, err)
-	}
-}
-
-func TestTwoReadsAtOnceEachGetAWholeLine(t *testing.T) {
-	more := newGate()
-	l := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
-		_ = c.Write([]byte("abc"))
-		more.wait()
-		_ = c.Write([]byte("def\r\nghi\r\n"))
-		_ = c.Write([]byte("jkl\r\n"))
-		drain(c)
-	})
-	t.Cleanup(more.open)
-	c := open(t, l, PlainLoopbackOnly, Options{})
-	var wg sync.WaitGroup
-	lines := make([]string, 2)
-	for i := range 2 {
-		wg.Go(func() {
-			b, err := c.ReadLine(1<<20, time.Time{})
-			if err != nil {
-				t.Error(err)
-			}
-			lines[i] = string(b)
-		})
-	}
-	// Both reads are in, one holding its turn with the line begun, before the rest of it comes.
-	wait.Until(t, "both reads under way", func() bool { return c.reading.Load() == 2 })
-	more.open()
-	wait.Returns(t, "both reads return", wg.Wait)
-	ok := map[string]bool{"abcdef": true, "ghi": true, "jkl": true}
-	if lines[0] == lines[1] || !ok[lines[0]] || !ok[lines[1]] {
-		t.Fatalf("got %q", lines)
-	}
-}
-
-func TestWriteAfterCloseIsClosed(t *testing.T) {
-	c := open(t, fakes.Listen(t, fakes.Options{}, echo), PlainLoopbackOnly, Options{})
-	_ = c.Close()
-	if err := c.Write([]byte("x")); !errors.Is(err, ErrClosed) {
-		t.Fatalf("got %v", err)
-	}
-}
-
-// A line too long is refused with no more held than maxBytes and one read's worth.
-func TestALongLineHoldsNoMoreThanItsLimit(t *testing.T) {
-	l := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
-		_ = c.Write([]byte(strings.Repeat("x", 1<<20)))
-		drain(c)
-	})
-	c := open(t, l, PlainLoopbackOnly, Options{})
-	if _, err := c.ReadLine(100, time.Time{}); !errors.Is(err, ErrLineTooLong) {
-		t.Fatalf("got %v", err)
-	}
-	if len(c.buf) > 101 {
-		t.Fatalf("%d bytes held for a limit of 100", len(c.buf))
-	}
-}
-
-func TestWriteAndCloseDuringStartTLSAreSafe(t *testing.T) {
-	ca := fakes.NewCA(t)
-	cfg := ca.ServerConfig(t)
-	handshake := newGate()
-	l := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
-		handshake.wait()
-		if c.StartTLS(cfg) == nil {
+		// A bare LF ends a line; a stream with no line end stops at the limit; a closed server is
+		// told.
+		l := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
+			_ = c.Write([]byte("one\ntwo\r\n" + strings.Repeat("y", 300)))
 			drain(c)
+		})
+		c = open(t, l, PlainLoopbackOnly, Options{})
+		for _, want := range []string{"one", "two"} {
+			if got, err := c.ReadLine(64, time.Time{}); err != nil || string(got) != want {
+				t.Fatalf("got %q %v", got, err)
+			}
 		}
-	})
-	t.Cleanup(handshake.open)
-	c := open(t, l, StartTLS, Options{RootCAs: ca.Pool(), Timeout: wait.Limit})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = c.StartTLS()
-	}()
-	// The handshake holds the writes' turn while it waits for the server: a write now is one
-	// during STARTTLS.
-	wait.Until(t, "STARTTLS holds the writes' turn", func() bool {
-		if c.wmu.TryLock() {
-			c.wmu.Unlock()
-			return false
+		if _, err := c.ReadLine(64, time.Time{}); !errors.Is(err, ErrLineTooLong) {
+			t.Fatalf("no line end: %v", err)
 		}
-		return true
-	})
-	wrote := make(chan struct{})
-	go func() {
-		defer close(wrote)
-		_ = c.Write([]byte("x\r\n"))
-	}()
-	handshake.open()
-	wait.Recv(t, "STARTTLS returns", done)
-	wait.Recv(t, "the write returns", wrote)
-	_ = c.Close()
-}
+		c = open(t, fakes.Listen(t, fakes.Options{}, func(*fakes.Conn) {}), PlainLoopbackOnly, Options{})
+		if _, err := c.ReadLine(64, time.Time{}); !errors.Is(err, ErrClosed) {
+			t.Fatalf("closed: %v", err)
+		}
 
-func TestOpenHonoursItsContextDuringTheHandshake(t *testing.T) {
-	accepted := make(chan struct{}, 1)
-	l := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
-		accepted <- struct{}{}
-		drain(c) // never speaks TLS
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	opened := make(chan error, 1)
-	go func() {
-		// The handshake's own timeout outlasts the wait: only the context can end it in time.
-		c, err := Open(ctx, Endpoint{Host: l.Host(), Port: l.Port(), Security: TLS}, Options{Timeout: 2 * wait.Limit})
-		if err == nil {
-			_ = c.Close()
+		// Two reads at once each get a whole line, one holding its turn with the line begun.
+		more := newGate()
+		l = fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
+			_ = c.Write([]byte("abc"))
+			more.wait()
+			_ = c.Write([]byte("def\r\nghi\r\njkl\r\n"))
+			drain(c)
+		})
+		t.Cleanup(more.open)
+		c = open(t, l, PlainLoopbackOnly, Options{})
+		var wg sync.WaitGroup
+		lines := make([]string, 2)
+		for i := range lines {
+			wg.Go(func() {
+				b, err := c.ReadLine(64, time.Time{})
+				if err != nil {
+					t.Error(err)
+				}
+				lines[i] = string(b)
+			})
 		}
-		opened <- err
-	}()
-	wait.Recv(t, "the connection is accepted", accepted)
-	cancel()
-	if err := wait.Recv(t, "Open returns once its context ends", opened); err == nil {
-		t.Fatal("a handshake that never happened succeeded")
+		wait.Until(t, "both reads under way", func() bool { return c.reading.Load() == 2 })
+		more.open()
+		wait.Returns(t, "both reads return", wg.Wait)
+		ok := map[string]bool{"abcdef": true, "ghi": true, "jkl": true}
+		if lines[0] == lines[1] || !ok[lines[0]] || !ok[lines[1]] {
+			t.Fatalf("got %q", lines)
+		}
+		if n := c.reading.Load(); n != 0 {
+			t.Fatalf("%d reads counted after both returned", n)
+		}
+	}) {
+		return
 	}
-}
 
-// A read with both a wait per piece and a deadline gives up at whichever comes first.
-func TestReadLineWithinStopsAtTheShorterOfItsBounds(t *testing.T) {
-	start := time.Unix(1_000_000, 0)
-	s := &socket{now: start, step: 50 * time.Millisecond, data: []byte(strings.Repeat("x", 100))}
-	c := onSocket(s, Options{})
-	if _, err := c.ReadLineWithin(1<<20, time.Second, start.Add(300*time.Millisecond)); !errors.Is(err, ErrTimeout) {
-		t.Fatalf("a drip past its deadline: %v", err)
+	if !t.Run("a write goes in pieces, each with its own timeout", func(t *testing.T) {
+		// 40 KiB in pieces of 8 KiB, each piece taking 100 ms where one may take 450.
+		s := &socket{now: time.Unix(1_000_000, 0), wstep: 100 * time.Millisecond}
+		c := onSocket(s, Options{Timeout: 450 * time.Millisecond, Piece: 8 << 10})
+		if err := c.Write(make([]byte, 40<<10)); err != nil {
+			t.Fatalf("after %d pieces: %v", s.writes, err)
+		}
+		if s.writes != 5 || s.writeDeadline != 5 || s.biggest != 8<<10 {
+			t.Fatalf("%d pieces (largest %d), %d deadlines", s.writes, s.biggest, s.writeDeadline)
+		}
+		// A piece that outlasts its timeout fails the write.
+		s = &socket{now: time.Unix(1_000_000, 0), wstep: time.Second}
+		if err := onSocket(s, Options{Timeout: 450 * time.Millisecond, Piece: 8 << 10}).Write(make([]byte, 40<<10)); !errors.Is(err, ErrTimeout) {
+			t.Fatalf("a slow piece: %v", err)
+		}
+	}) {
+		return
 	}
-	if took := s.now.Sub(start); took > 300*time.Millisecond {
-		t.Fatalf("took %v", took)
+
+	if !t.Run("deadlines", func(t *testing.T) {
+		start := time.Unix(1_000_000, 0)
+		// A deadline bounds the whole line: a server that drips a byte each 50 ms, never long enough
+		// for a read's own wait, is given up at the deadline.
+		s := &socket{now: start, step: 50 * time.Millisecond, data: []byte(strings.Repeat("x", 100))}
+		if _, err := onSocket(s, Options{}).ReadLine(1<<10, start.Add(300*time.Millisecond)); !errors.Is(err, ErrTimeout) {
+			t.Fatalf("a drip: %v", err)
+		}
+		if took := s.now.Sub(start); took != 300*time.Millisecond {
+			t.Fatalf("took %v, want the deadline", took)
+		}
+		// With a wait per piece and a deadline, whichever comes first ends it.
+		s = &socket{now: start, step: 50 * time.Millisecond, data: []byte(strings.Repeat("x", 100))}
+		if _, err := onSocket(s, Options{}).ReadLineWithin(1<<10, time.Second, start.Add(200*time.Millisecond)); !errors.Is(err, ErrTimeout) || s.now.Sub(start) != 200*time.Millisecond {
+			t.Fatalf("the deadline first: %v after %v", err, s.now.Sub(start))
+		}
+		s = &socket{now: start, step: time.Second, data: []byte(strings.Repeat("x", 100))}
+		if err := onSocket(s, Options{}).ReadFullWithin(make([]byte, 5), 200*time.Millisecond, start.Add(time.Minute)); !errors.Is(err, ErrTimeout) || s.now.Sub(start) != 200*time.Millisecond {
+			t.Fatalf("the read's wait first: %v after %v", err, s.now.Sub(start))
+		}
+
+		// A read under way is counted from its call; RunOut ends a read's own wait and not a
+		// deadline.
+		later := newGate()
+		l := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
+			later.wait()
+			_ = c.WriteLine("one")
+			drain(c)
+		})
+		t.Cleanup(later.open)
+		runOut := make(chan struct{})
+		c := open(t, l, PlainLoopbackOnly, Options{Timeout: 2 * wait.Limit, RunOut: runOut})
+		ended := make(chan error, 1)
+		go func() {
+			_, err := c.ReadLine(1<<10, time.Time{})
+			ended <- err
+		}()
+		wait.Until(t, "the read is counted", func() bool { return c.reading.Load() == 1 })
+		close(runOut)
+		if err := wait.Recv(t, "the read runs out", ended); !errors.Is(err, ErrTimeout) {
+			t.Fatalf("a read with its own wait: %v", err)
+		}
+		later.open()
+		if got, err := read(c); err != nil || got != "one" {
+			t.Fatalf("a read by a deadline: %q %v", got, err)
+		}
+	}) {
+		return
 	}
-	s = &socket{now: start, silent: true}
-	c = onSocket(s, Options{})
-	if err := c.ReadFullWithin(make([]byte, 5), 200*time.Millisecond, start.Add(10*time.Second)); !errors.Is(err, ErrTimeout) {
-		t.Fatalf("a silent server: %v", err)
+
+	if !t.Run("compression", func(t *testing.T) {
+		l := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
+			_, _ = c.ReadLine()
+			_ = c.WriteLine("OK")
+			if c.Compress(nil, nil) != nil {
+				return
+			}
+			line, _ := c.ReadLine()
+			_ = c.WriteLine("> " + line)
+			_ = c.WriteLine(strings.Repeat("x", 300))
+		})
+		c := open(t, l, PlainLoopbackOnly, Options{})
+		_ = c.Write([]byte("COMPRESS\r\n"))
+		if got, _ := read(c); got != "OK" {
+			t.Fatalf("got %q", got)
+		}
+		if err := c.Compress(); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Write([]byte("hello\r\n"))
+		if got, err := read(c); err != nil || got != "> hello" {
+			t.Fatalf("both ways: %q %v", got, err)
+		}
+		if _, err := c.ReadLine(64, time.Now().Add(wait.Limit)); !errors.Is(err, ErrLineTooLong) {
+			t.Fatalf("the limit counts inflated bytes: %v", err)
+		}
+
+		// Bytes that arrived before it are refused.
+		injected := fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
+			_, _ = c.ReadLine()
+			_ = c.Write([]byte("OK\r\nINJECTED evil\r\n"))
+			drain(c)
+		})
+		c = open(t, injected, PlainLoopbackOnly, Options{})
+		_ = c.Write([]byte("COMPRESS\r\n"))
+		if got, _ := read(c); got != "OK" {
+			t.Fatalf("got %q", got)
+		}
+		if err := c.Compress(); !errors.Is(err, ErrDataBeforeCompress) {
+			t.Fatalf("with bytes unread: %v", err)
+		}
+		if _, err := c.ReadLine(1<<10, time.Time{}); err == nil {
+			t.Fatal("a line read after a refused COMPRESS")
+		}
+
+		// What came with the OK is the start of the compressed stream, and is inflated.
+		var stream bytes.Buffer
+		w, err := flate.NewWriter(&stream, flate.DefaultCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("* first\r\n"))
+		_ = w.Flush()
+		first := bytes.Clone(stream.Bytes())
+		stream.Reset()
+		_, _ = w.Write([]byte("* second\r\n"))
+		_ = w.Flush()
+		second := bytes.Clone(stream.Bytes())
+		compressed := newGate()
+		l = fakes.Listen(t, fakes.Options{}, func(c *fakes.Conn) {
+			_, _ = c.ReadLine()
+			_ = c.Write(append([]byte("OK\r\n"), first...))
+			compressed.wait()
+			_ = c.Write(second)
+			drain(c)
+		})
+		t.Cleanup(compressed.open)
+		c = open(t, l, PlainLoopbackOnly, Options{})
+		_ = c.Write([]byte("COMPRESS\r\n"))
+		if got, _ := read(c); got != "OK" {
+			t.Fatalf("got %q", got)
+		}
+		if err := c.Compress(); err != nil {
+			t.Fatalf("with the stream begun: %v", err)
+		}
+		compressed.open()
+		for _, want := range []string{"* first", "* second"} {
+			if got, err := read(c); err != nil || got != want {
+				t.Fatalf("got %q %v, want %q", got, err, want)
+			}
+		}
+	}) {
+		return
 	}
-	if took := s.now.Sub(start); took != 200*time.Millisecond {
-		t.Fatalf("waited for the deadline, not the per-read wait: %v", took)
-	}
+
+	t.Run("framing", func(t *testing.T) {
+		got, ok := XOAuth2("a@example.org", model.NewSecret("t"))
+		want := base64.StdEncoding.EncodeToString([]byte("user=a@example.org\x01auth=Bearer t\x01\x01"))
+		if !ok || got.Reveal() != want || fmt.Sprint(got) == want {
+			t.Fatalf("XOAUTH2: %q %v", got, ok)
+		}
+		for _, bad := range []string{"", "t\r", "t\x01x", "t\x7f"} {
+			if _, ok := XOAuth2("a@example.org", model.NewSecret(bad)); ok {
+				t.Errorf("token %q accepted", bad)
+			}
+		}
+		if got, ok := XOAuth2("a@exa\x01mple.org\r", model.NewSecret("t")); !ok || got.Reveal() != want {
+			t.Errorf("controls kept in the user: %q", got)
+		}
+		bearer := func(user, host, token string) (string, bool) {
+			s, ok := OAuthBearer(user, host, 993, model.NewSecret(token))
+			raw, _ := base64.StdEncoding.DecodeString(s.Reveal())
+			return string(raw), ok
+		}
+		for user, want := range map[string]string{
+			"jo":    "n,a=jo,\x01host=mail.example.org\x01port=993\x01auth=Bearer t\x01\x01",
+			"":      "n,,\x01host=mail.example.org\x01port=993\x01auth=Bearer t\x01\x01",
+			"a,b=c": "n,a=a=2Cb=3Dc,\x01host=mail.example.org\x01port=993\x01auth=Bearer t\x01\x01",
+		} {
+			if got, ok := bearer(user, "mail.example.org", "t"); !ok || got != want {
+				t.Errorf("OAUTHBEARER for %q: %q", user, got)
+			}
+		}
+		for _, c := range [][3]string{{"jo", "h", ""}, {"jo", "h", "t\r\nA1 LOGOUT"}, {"jo", "h\x01auth=Bearer x", "t"}, {"jo\x00", "h", "t"}} {
+			if _, ok := bearer(c[0], c[1], c[2]); ok {
+				t.Errorf("%q not refused", c)
+			}
+		}
+		checkOAuthBearer(t, "a,b=c", "h\x01", 0, "t\r\n")
+		if got := Clean("a\r\nb\x00c\nd\re"); got != "abcde" {
+			t.Errorf("Clean: %q", got)
+		}
+	})
 }

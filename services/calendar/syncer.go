@@ -61,6 +61,9 @@ type Config struct {
 	Wording *MeetingWording
 	// Log is where the intake says why an invitation was not taken; nil logs nowhere.
 	Log *slog.Logger
+	// Refused is told each queued change the server refused that is given up, with the server's
+	// refusal (a *SyncError over the DAV adapter's error); nil tells no one.
+	Refused func(err error)
 }
 
 // Syncer keeps one account's calendars in step with its CalDAV server: the owner's queued changes
@@ -68,15 +71,16 @@ type Config struct {
 // when the window has moved, else sync-collection (or the listing again where the server has
 // none, by ctag and ETags). Each step runs under the account's lock, between the mail operations.
 type Syncer struct {
-	account  model.Account
-	store    *store.Store
-	accounts *accounts.Service
-	lock     *accounts.Lock
-	http     *http.Client
-	now      func() time.Time
-	zone     func() *time.Location
-	wording  MeetingWording
-	log      *slog.Logger
+	account   model.Account
+	store     *store.Store
+	accounts  *accounts.Service
+	lock      *accounts.Lock
+	http      *http.Client
+	now       func() time.Time
+	zone      func() *time.Location
+	wording   MeetingWording
+	log       *slog.Logger
+	onRefused func(err error)
 
 	mu      sync.Mutex
 	retired bool
@@ -84,7 +88,8 @@ type Syncer struct {
 
 // NewSyncer is a syncer for c.Account.
 func NewSyncer(c Config) *Syncer {
-	s := &Syncer{account: c.Account, store: c.Store, accounts: c.Accounts, lock: c.Lock, http: c.HTTP, now: c.Now, zone: c.Zone}
+	s := &Syncer{account: c.Account, store: c.Store, accounts: c.Accounts, lock: c.Lock, http: c.HTTP, now: c.Now, zone: c.Zone,
+		onRefused: c.Refused}
 	if s.lock == nil {
 		s.lock = &accounts.Lock{}
 	}
@@ -182,7 +187,8 @@ func (s *Syncer) client(ctx context.Context) (*dav.CalDAV, bool, error) {
 	if err != nil {
 		return nil, false, credentialErr(err)
 	}
-	client := dav.Client{HTTP: s.http, User: a.User, Password: c.Password, Token: c.AccessToken, Hosts: accounts.DAVHosts(at, a)}
+	client := dav.Client{HTTP: s.http, User: a.User, Password: c.Password, Token: c.AccessToken, Hosts: accounts.DAVHosts(at, a),
+		Renew: s.accounts.Renewal(a), Account: string(a.ID)}
 	return dav.NewCalDAV(client, at), true, nil
 }
 
@@ -413,4 +419,5 @@ var (
 	isGraphTrouble  = syncerr.IsGraphTrouble[syncOf]
 	isPassing       = syncerr.IsPassing[syncOf]
 	tryGap          = syncerr.TryGap[syncOf]
+	failureCode     = syncerr.CodeOf[syncOf]
 )

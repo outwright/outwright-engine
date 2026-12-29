@@ -47,6 +47,14 @@ func FuzzFetchBodies(f *testing.F) {
 	f.Fuzz(checkFetchBodies)
 }
 
+// FuzzSections reads answers to a FETCH of parts, whole or by a range, within the answer's bounds.
+func FuzzSections(f *testing.F) {
+	for _, s := range trickySections {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(checkSections)
+}
+
 func FuzzNotifyAnswer(f *testing.F) {
 	for _, s := range trickyNotifications {
 		f.Add([]byte(s))
@@ -59,6 +67,23 @@ func FuzzESearch(f *testing.F) {
 		f.Add([]byte(c[0]), c[1])
 	}
 	f.Fuzz(checkESearch)
+}
+
+// FuzzOAuthBearerChallenge reads an OAUTHBEARER failure answer (RFC 7628 section 3.2.2) from
+// arbitrary text: valid JSON within its bound, or nothing.
+func FuzzOAuthBearerChallenge(f *testing.F) {
+	for _, s := range trickyOAuthBearerChallenges {
+		f.Add(s)
+	}
+	f.Fuzz(checkOAuthBearerChallenge)
+}
+
+// FuzzSignInAnswer reads a LOGIN's or AUTHENTICATE's answer from arbitrary bytes.
+func FuzzSignInAnswer(f *testing.F) {
+	for _, s := range trickySignInAnswers {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(checkSignInAnswer)
 }
 
 // FuzzReadUntilClosed reads whatever a server sends after LOGOUT's answer, until it closes.

@@ -73,7 +73,7 @@ type fixture struct {
 	answer  error
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t testing.TB) *fixture {
 	t.Helper()
 	f := &fixture{dav: newDAV(), env: mailtest.New(t)}
 	f.account = model.NewAccount(model.NewAccountID(), "pat@example.org", model.Endpoint{Host: "imap.example.org", Port: 993},
@@ -98,7 +98,7 @@ func (f *fixture) set(t *testing.T, key, value string) error {
 }
 
 // value is a key's value in the snapshot, as JSON.
-func (f *fixture) value(t *testing.T, key string) string {
+func (f *fixture) value(t testing.TB, key string) string {
 	t.Helper()
 	snap, err := f.reg.Snapshot(context.Background())
 	if err != nil {
@@ -114,6 +114,16 @@ func (f *fixture) value(t *testing.T, key string) string {
 }
 
 func (f *fixture) key(name string) string { return name + "." + string(f.account.ID) }
+
+// has is whether the snapshot has a field under key.
+func (f *fixture) has(t *testing.T, key string) bool {
+	t.Helper()
+	snap, err := f.reg.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.ContainsFunc(snap.Fields, func(field settings.Field) bool { return field.Key == key })
+}
 
 // Every setting the daemon acts on is in the snapshot, each account's under the account, and the
 // gate's rules beside them.
@@ -148,10 +158,10 @@ func TestEachSettingIsSetAndReadBack(t *testing.T) {
 		{"default_signature", `"Pat at home"`},
 		{f.key("notifications"), "true"},
 		{f.key("signature"), `"Pat at work"`},
-		{"sync_window_days", `"180"`},
-		{"fetch_ahead", "false"},
-		{"fetch_ahead_metered", "false"},
-		{"fetch_ahead_message_mb", `"25"`},
+		{f.key("sync_window_days"), `"180"`},
+		{f.key("fetch_ahead"), "false"},
+		{f.key("fetch_ahead_metered"), "false"},
+		{f.key("fetch_ahead_message_mb"), `"25"`},
 		{"fetch_ahead_total_mb", `"5120"`},
 	} {
 		if err := f.set(t, c.key, c.value); err != nil {
@@ -196,9 +206,10 @@ func TestNonsenseIsRefused(t *testing.T) {
 		{"default_account", `"no-such"`},
 		{f.key("calendars_via"), `"carrier pigeon"`},
 		{f.key("signature"), "12"},
-		{"sync_window_days", "90"},
-		{"sync_window_days", `"0"`},
-		{"fetch_ahead_message_mb", `"1000"`},
+		{"sync_window_days", `"90"`},
+		{f.key("sync_window_days"), "90"},
+		{f.key("sync_window_days"), `"0"`},
+		{f.key("fetch_ahead_message_mb"), `"1000"`},
 	} {
 		if err := f.set(t, c.key, c.value); err == nil {
 			t.Errorf("%s = %s was taken", c.key, c.value)
@@ -391,5 +402,41 @@ func TestARulesFieldSaysUntilWhenAGrantRuns(t *testing.T) {
 	now = now.Add(11 * time.Minute)
 	if until(send) != nil {
 		t.Fatal("until after the grant ended")
+	}
+}
+
+// The mail sync settings are each account's own (L184): one key per account, a change to one
+// leaving the others; the space for downloaded mail stays one for the device.
+func TestTheMailSyncSettingsArePerAccount(t *testing.T) {
+	f := newFixture(t)
+	other := model.NewAccount(model.NewAccountID(), "bo@example.org", model.Endpoint{Host: "imap.example.org", Port: 993},
+		model.Endpoint{Host: "smtp.example.org", Port: 465})
+	if err := f.env.Accounts.Store.SaveAccount(context.Background(), other); err != nil {
+		t.Fatal(err)
+	}
+	otherKey := func(name string) string { return name + "." + string(other.ID) }
+	if err := f.set(t, f.key("sync_window_days"), `"7"`); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.value(t, f.key("sync_window_days")); got != `"7"` {
+		t.Errorf("the account's window reads %s", got)
+	}
+	if got := f.value(t, otherKey("sync_window_days")); got != `"90"` {
+		t.Errorf("the other account's window reads %s", got)
+	}
+	for _, name := range []string{"sync_window_days", "fetch_ahead", "fetch_ahead_metered", "fetch_ahead_message_mb"} {
+		if f.has(t, name) {
+			t.Errorf("%s has a value for the device", name)
+		}
+	}
+}
+
+func TestTheSpaceForDownloadedMailIsTheDevices(t *testing.T) {
+	f := newFixture(t)
+	if got := f.value(t, "fetch_ahead_total_mb"); got != `"2048"` {
+		t.Errorf("the device's space reads %s", got)
+	}
+	if f.has(t, f.key("fetch_ahead_total_mb")) {
+		t.Error("an account has a space of its own")
 	}
 }

@@ -8,12 +8,14 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/lineconn"
 	"github.com/outwright/outwright-engine/adapters/mime"
+	"github.com/outwright/outwright-engine/adapters/wiretime"
 	"github.com/outwright/outwright-engine/model"
 )
 
@@ -28,14 +30,20 @@ const (
 
 // dataReplyWait is how long the reply to the message's data may take in all (RFC 5321 section
 // 4.5.3.2.6): a server that checks the message before answering is not given up on early, which
-// would leave a message it took counted as unsure. A var for the tests.
-var dataReplyWait = 10 * time.Minute
+// would leave a message it took counted as unsure.
+const dataReplyWait = 10 * time.Minute
+
+// replyWait is how long any other reply may take in all, however its lines come (IMAP's cap on a
+// response is the same): a server that drips the lines of one is given up on then.
+const replyWait = 2 * time.Minute
 
 // Credential is how a submission signs in: a password (AUTH PLAIN, else LOGIN) or an OAuth
-// access token (AUTH XOAUTH2). Exactly one is set.
+// access token (AUTH XOAUTH2, or OAUTHBEARER with Bearer). Exactly one is set.
 type Credential struct {
 	Password    model.Secret
 	AccessToken model.Secret
+	// Bearer signs in with AccessToken by AUTH OAUTHBEARER (RFC 7628) instead of XOAUTH2.
+	Bearer bool
 }
 
 // valid is whether exactly one of the two is set.
@@ -77,7 +85,7 @@ func Send(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, user str
 		return netFail(err)
 	}
 	defer c.Close()
-	w := wire{c}
+	w := newWire(c, e)
 	features, err := handshakeWithin(ctx, w, e, user, cred)
 	if err != nil {
 		return err
@@ -91,66 +99,137 @@ func Send(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, user str
 	// wait (quitting), the server then maybe having taken the message, so it is never sent twice.
 	gaveUp := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer gaveUp()
-	if err := envelope(w, sender, needsUTF8, paths, message); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	// A server that takes fewer recipients than the message has answers the rest 452 (552 before
+	// RFC 5321): they go in a further transaction, after RSET, each recipient's once.
+	var delivered []string
+	rest := make([]int, len(paths))
+	for i := range rest {
+		rest[i] = i
+	}
+	for len(rest) > 0 {
+		if len(delivered) > 0 {
+			if err := w.send("RSET"); err != nil {
+				return withDelivered(ctx, err, delivered)
+			}
+			if err := expect(w, 250); err != nil {
+				return withDelivered(ctx, err, delivered)
+			}
 		}
-		return err
-	}
-	rep, err := readReplyBy(c, time.Now().Add(dataReplyWait))
-	if err != nil && ctx.Err() != nil {
-		// The whole message went out before the connection was cut: the server may have taken it.
-		return &Error{Kind: KindNet, Net: ctx.Err(), afterData: true}
-	}
-	if err == nil && rep.code != 250 {
-		err = &Error{Kind: KindRejected, Code: rep.code, Text: rep.text()}
-	}
-	if err != nil {
-		var e *Error
-		if errors.As(err, &e) && e.Kind == KindNet {
-			e.afterData = true
+		taken, left, err := envelope(w, sender, needsUTF8, paths, rest, message)
+		if err != nil {
+			return withDelivered(ctx, err, delivered)
 		}
-		return err
+		rep, err := w.replyBy(c.Now().Add(dataReplyWait))
+		if err != nil && ctx.Err() != nil {
+			// The whole message went out before the connection was cut: the server may have taken it.
+			return &Error{Kind: KindNet, Net: ctx.Err(), afterData: true, Delivered: delivered}
+		}
+		if err == nil && rep.code != 250 {
+			err = w.refusal(KindRejected, rep)
+		}
+		if err != nil {
+			var e *Error
+			if errors.As(err, &e) && e.Kind == KindNet {
+				e.afterData = true
+			}
+			return withDelivered(ctx, err, delivered)
+		}
+		for _, i := range taken {
+			delivered = append(delivered, to[i])
+		}
+		rest = left
 	}
 	_ = w.send("QUIT")
 	return nil
 }
 
-// envelope sends MAIL, every RCPT, DATA and the message, up to its closing dot.
-func envelope(w wire, sender string, needsUTF8 bool, paths []string, message []byte) error {
+// withDelivered is err with the recipients earlier transactions delivered to (Error.Delivered);
+// ctx's error, when it ended the send, is the network's then, so they are not lost with it.
+func withDelivered(ctx context.Context, err error, delivered []string) error {
+	if ctx.Err() != nil {
+		if len(delivered) == 0 {
+			return ctx.Err()
+		}
+		return &Error{Kind: KindNet, Net: ctx.Err(), Delivered: delivered}
+	}
+	var e *Error
+	if len(delivered) > 0 && errors.As(err, &e) {
+		e.Delivered = slices.Clone(delivered)
+	}
+	return err
+}
+
+// envelope sends MAIL, an RCPT for each of the paths at rest, DATA and the message, up to its
+// closing dot: the recipients taken, and those left for a further transaction (the server would
+// take no more in this one). A refused MAIL or recipient is reset (RSET) before its error.
+func envelope(w wire, sender string, needsUTF8 bool, paths []string, rest []int, message []byte) (taken, left []int, err error) {
 	c := w.c
 	mail := "MAIL FROM:<" + sender + ">"
 	if needsUTF8 {
 		mail += " SMTPUTF8"
 	}
 	if err := w.send(mail); err != nil {
-		return err
+		return nil, nil, err
 	}
 	if err := expect(w, 250); err != nil {
-		return err
+		w.reset()
+		return nil, nil, err
 	}
-	for _, p := range paths {
-		if err := w.send("RCPT TO:<" + p + ">"); err != nil {
-			return err
+	for n, i := range rest {
+		if err := w.send("RCPT TO:<" + paths[i] + ">"); err != nil {
+			return nil, nil, err
 		}
-		rep, err := readReply(c)
+		rep, err := w.reply()
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		if rep.code != 250 && rep.code != 251 {
-			return &Error{Kind: KindRecipientRejected, Code: rep.code, Text: rep.text(), Recipient: p}
+		if rep.code == 250 || rep.code == 251 {
+			taken = append(taken, i)
+			continue
 		}
+		if tooManyRecipients(rep) && len(taken) > 0 {
+			// Too many for one transaction: these go now, the rest in the next.
+			left = rest[n:]
+			break
+		}
+		e := w.refusal(KindRecipientRejected, rep)
+		e.Recipient = paths[i]
+		w.reset()
+		return nil, nil, e
 	}
 	if err := w.send("DATA"); err != nil {
-		return err
+		return nil, nil, err
 	}
 	if err := expect(w, 354); err != nil {
-		return err
+		return nil, nil, err
 	}
+	w.k.start("MESSAGE")
 	if err := c.Write(stuffed(message)); err != nil {
-		return netFail(err)
+		w.k.done(reply{}, err)
+		return nil, nil, netFail(err)
 	}
-	return nil
+	return taken, left, nil
+}
+
+// tooManyRecipients is a recipient's answer that says the transaction takes no more: 452 (RFC 5321
+// section 4.5.3.1.10), or 552 as before it, with no enhanced status or X.5.3 (RFC 3463: too many
+// recipients). With another (552 5.2.2, the mailbox full) it is that recipient's refusal.
+func tooManyRecipients(rep reply) bool {
+	if rep.code != 452 && rep.code != 552 {
+		return false
+	}
+	status := enhancedStatus(rep)
+	_, detail, _ := strings.Cut(status, ".")
+	return status == "" || detail == "5.3"
+}
+
+// reset drops the transaction under way (RSET) and says goodbye, its answers not waited on past
+// their reading: the send fails either way.
+func (w wire) reset() {
+	if w.send("RSET") == nil {
+		_, _ = w.reply()
+	}
+	_ = w.send("QUIT")
 }
 
 // CheckSender asks the server whether the account may send as from: it signs in, gives from as
@@ -177,7 +256,7 @@ func CheckSender(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, u
 		return netFail(err)
 	}
 	defer c.Close()
-	w := wire{c}
+	w := newWire(c, e)
 	features, err := handshakeWithin(ctx, w, e, user, cred)
 	if err != nil {
 		return err
@@ -195,19 +274,21 @@ func CheckSender(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, u
 		return err
 	}
 	if err := expect(w, 250); err != nil {
-		_ = w.send("QUIT")
+		w.reset()
 		return err
 	}
 	if err := w.send("RCPT TO:<" + recipient + ">"); err != nil {
 		return err
 	}
-	rep, err := readReply(c)
+	rep, err := w.reply()
 	if err != nil {
 		return err
 	}
 	if rep.code != 250 && rep.code != 251 {
-		_ = w.send("QUIT")
-		return &Error{Kind: KindRecipientRejected, Code: rep.code, Text: rep.text(), Recipient: recipient}
+		e := w.refusal(KindRecipientRejected, rep)
+		e.Recipient = recipient
+		w.reset()
+		return e
 	}
 	if err := w.send("RSET"); err != nil {
 		return err
@@ -228,7 +309,7 @@ func SignIn(ctx context.Context, e lineconn.Endpoint, o lineconn.Options, user s
 		return netFail(err)
 	}
 	defer c.Close()
-	w := wire{c}
+	w := newWire(c, e)
 	if _, err := handshakeWithin(ctx, w, e, user, cred); err != nil {
 		return err
 	}
@@ -275,7 +356,7 @@ func handshake(w wire, e lineconn.Endpoint, user string, cred Credential) (map[s
 		}
 	}
 	if !cred.AccessToken.IsZero() {
-		return features, authenticateToken(w, features, user, cred.AccessToken)
+		return features, authenticateToken(w, features, e, user, cred.AccessToken, cred.Bearer)
 	}
 	return features, authenticatePassword(w, features, user, cred.Password)
 }
@@ -284,12 +365,12 @@ func ehlo(w wire) (map[string]bool, error) {
 	if err := w.send("EHLO outwright.invalid"); err != nil {
 		return nil, err
 	}
-	rep, err := readReply(w.c)
+	rep, err := w.reply()
 	if err != nil {
 		return nil, err
 	}
 	if rep.code != 250 {
-		return nil, &Error{Kind: KindSessionRefused, Code: rep.code, Text: rep.text()}
+		return nil, w.refusal(KindSessionRefused, rep)
 	}
 	features := map[string]bool{}
 	for _, l := range rep.lines {
@@ -331,7 +412,8 @@ func authenticatePassword(w wire, features map[string]bool, user string, passwor
 		}
 		return expectAuth(w, 235)
 	}
-	return fail(KindAuthenticationFailed)
+	// No mechanism we speak: the account's setup, never its password.
+	return fail(KindAuthSetup)
 }
 
 // authMethods are the AUTH methods EHLO offered: servers may list them over more than one line
@@ -356,11 +438,25 @@ func keys(m map[string]bool) []string {
 	return out
 }
 
-func authFailure(code int) bool { return code == 535 || code == 534 || code == 538 || code == 454 }
-
-// authFailed is a refused sign-in with its reply's enhanced status code, never its words.
-func authFailed(rep reply) error {
-	return &Error{Kind: KindAuthenticationFailed, Status: enhancedStatus(rep)}
+// authAnswer is the error of a reply other than the one a sign-in step waits for, with its code
+// and enhanced status, never its words (they may repeat the credential): 535 and 534 refuse the
+// credential; 538 asks for stronger encryption, the account's setup; a 4xx (454, 421) is the
+// server's failure of the moment. Any other reply refuses the credential when refused says so (the
+// answer to a token's error challenge), else it is the account's setup (KindAuthSetup: 504, 530,
+// 500), never the password and never the message.
+func authAnswer(rep reply, refused bool) error {
+	kind := KindAuthSetup
+	switch {
+	case rep.code == 535 || rep.code == 534:
+		kind = KindAuthenticationFailed
+	case rep.code == 538:
+		kind = KindEncryptionRequired
+	case rep.code >= 400 && rep.code <= 499:
+		kind = KindSessionRefused
+	case refused:
+		kind = KindAuthenticationFailed
+	}
+	return &Error{Kind: kind, Code: rep.code, Status: enhancedStatus(rep), Command: "AUTH"}
 }
 
 // enhancedStatus is the enhanced status code (RFC 3463: class "." subject "." detail, each of
@@ -383,39 +479,35 @@ func enhancedStatus(rep reply) string {
 }
 
 func expectAuth(w wire, code int) error {
-	rep, err := readReply(w.c)
+	rep, err := w.reply()
 	if err != nil {
 		return err
 	}
-	switch {
-	case rep.code == code:
+	if rep.code == code {
 		return nil
-	case authFailure(rep.code):
-		return authFailed(rep)
 	}
-	// The server's words after a credential may repeat it; never pass them on.
-	return &Error{Kind: KindRejected, Code: rep.code}
+	return authAnswer(rep, false)
 }
 
 func expect(w wire, code int) error {
-	rep, err := readReply(w.c)
+	rep, err := w.reply()
 	if err != nil {
 		return err
 	}
 	if rep.code != code {
-		return &Error{Kind: KindRejected, Code: rep.code, Text: rep.text()}
+		return w.refusal(KindRejected, rep)
 	}
 	return nil
 }
 
 // expectSession reads a reply before any of the message is sent: another code refuses the session.
 func expectSession(w wire, code int) error {
-	rep, err := readReply(w.c)
+	rep, err := w.reply()
 	if err != nil {
 		return err
 	}
 	if rep.code != code {
-		return &Error{Kind: KindSessionRefused, Code: rep.code, Text: rep.text()}
+		return w.refusal(KindSessionRefused, rep)
 	}
 	return nil
 }
@@ -506,9 +598,24 @@ type replyReader interface {
 	ReadLine(maxBytes int, deadline time.Time) ([]byte, error)
 }
 
-// readReply reads one reply to its final line; "250-" lines continue it. Bounded in lines and length.
-func readReply(r replyReader) (reply, error) {
-	return readLines(func() ([]byte, error) { return r.ReadLine(maxLine, time.Time{}) })
+// readReply reads one reply to its final line; "250-" lines continue it. Bounded in lines and
+// length, each line by the read timeout and the whole of it by replyWait, counted on the real clock
+// (a line that comes past it fails it).
+func readReply(r replyReader) (reply, error) { return readReplyOn(r, time.Now) }
+
+// readReplyOn is readReply with the whole of it counted on now, the clock of the connection.
+func readReplyOn(r replyReader, now func() time.Time) (reply, error) {
+	deadline := now().Add(replyWait)
+	return readLines(func() ([]byte, error) {
+		if !now().Before(deadline) {
+			return nil, lineconn.ErrTimeout
+		}
+		line, err := r.ReadLine(maxLine, time.Time{})
+		if err == nil && !now().Before(deadline) {
+			return nil, lineconn.ErrTimeout
+		}
+		return line, err
+	})
 }
 
 // readReplyBy is readReply, the whole of it by deadline.
@@ -548,14 +655,83 @@ func isDigits(b []byte) bool {
 }
 
 // wire writes protocol lines.
-type wire struct{ c *lineconn.Conn }
+type wire struct {
+	c *lineconn.Conn
+	k *clock
+}
+
+func newWire(c *lineconn.Conn, e lineconn.Endpoint) wire {
+	return wire{c: c, k: &clock{server: wiretime.Server(e.Host, int(e.Port))}}
+}
+
+// clock times each command from its line to its reply, for wiretime; last is the verb of the
+// command last sent, which a refusal names.
+type clock struct {
+	server, verb, last string
+	at                 time.Time
+}
+
+// smtpVerbs are the commands told by name; any other line (a credential, a message's text) is
+// never told.
+var smtpVerbs = map[string]bool{"EHLO": true, "HELO": true, "STARTTLS": true, "AUTH": true, "MAIL": true,
+	"RCPT": true, "DATA": true, "BDAT": true, "RSET": true, "QUIT": true, "NOOP": true}
+
+func (k *clock) start(verb string) {
+	k.verb, k.last, k.at = verb, verb, time.Now()
+}
+
+// done tells wiretime of the command awaiting rep, if one is.
+func (k *clock) done(rep reply, err error) {
+	if k.verb == "" || !wiretime.On() {
+		k.verb = ""
+		return
+	}
+	wiretime.Observe(wiretime.Request{Protocol: "smtp", Op: k.verb, Server: k.server, Started: k.at,
+		Took: time.Since(k.at), Failed: err != nil || rep.code >= 400})
+	k.verb = ""
+}
+
+// reply reads the reply to the command last sent, timing it.
+func (w wire) reply() (reply, error) {
+	rep, err := readReplyOn(w.c, w.c.Now)
+	w.k.done(rep, err)
+	return rep, err
+}
+
+// replyBy is reply, the whole of it by deadline.
+func (w wire) replyBy(deadline time.Time) (reply, error) {
+	rep, err := readReplyBy(w.c, deadline)
+	w.k.done(rep, err)
+	return rep, err
+}
 
 // send writes a line with CR, LF and NUL taken out.
 func (w wire) send(line string) error {
+	verb, _, _ := strings.Cut(line, " ")
+	if verb = strings.ToUpper(verb); smtpVerbs[verb] {
+		w.k.start(verb)
+	} else {
+		w.k.start("OTHER")
+	}
 	if err := w.c.Write([]byte(lineconn.Clean(line) + "\r\n")); err != nil {
+		// A line that could not be written is a request that failed, told with its time.
+		w.k.done(reply{}, err)
 		return netFail(err)
 	}
 	return nil
+}
+
+// refusal is the error of rep, a reply other than the one the command last sent waits for: its
+// code, enhanced status and words, and the command's verb (the message's data is DATA's).
+func (w wire) refusal(kind Kind, rep reply) *Error {
+	command := w.k.last
+	switch command {
+	case "MESSAGE":
+		command = "DATA"
+	case "OTHER":
+		command = ""
+	}
+	return &Error{Kind: kind, Code: rep.code, Text: rep.text(), Status: enhancedStatus(rep), Command: command}
 }
 
 // sendSecret writes a line that carries a credential, already base64 and so clean.

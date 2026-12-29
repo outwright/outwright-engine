@@ -62,7 +62,7 @@ var EventProperties = []string{
 	"id", "type", "subject", "body", "start", "end", "isAllDay", "location", "isReminderOn",
 	"reminderMinutesBeforeStart", "organizer", "attendees", "isCancelled", "showAs", "sensitivity",
 	"originalStartTimeZone", "originalEndTimeZone", "originalStart", "seriesMasterId", "recurrence", "changeKey",
-	"isOrganizer", "iCalUId", "responseStatus", "responseRequested",
+	"isOrganizer", "iCalUId", "responseStatus", "responseRequested", "onlineMeeting", "allowNewTimeProposals",
 }
 
 // textBodies asks for event bodies as plain text.
@@ -376,9 +376,40 @@ func (c *Client) UpdateEvent(ctx context.Context, id string, body map[string]any
 }
 
 // Respond answers an invitation (the event, or one occurrence's instance); with sendResponse,
-// Graph tells the organiser, with the owner's comment when there is one. Graph answers 202 with no
-// body.
-func (c *Client) Respond(ctx context.Context, id string, answer Answer, sendResponse bool, comment string) error {
+// Graph tells the organiser, with the owner's comment when there is one, and with proposed the new
+// time the owner proposes (proposedNewTime: a tentative or a decline only). Graph answers 202
+// with no body.
+// TimeSlot is a proposed new time: two instants, written in UTC.
+type TimeSlot struct{ Start, End time.Time }
+
+func slotJSON(t time.Time) map[string]any {
+	return map[string]any{"dateTime": t.UTC().Format("2006-01-02T15:04:05"), "timeZone": "UTC"}
+}
+
+// ForwardEvent forwards the event to people (POST …/forward), with the owner's comment; Exchange
+// sends them the invitation and tells the organiser. Graph answers 202 with no body.
+func (c *Client) ForwardEvent(ctx context.Context, id string, to []string, comment string) error {
+	u, err := c.url("me/events/" + segment(id) + "/forward")
+	if err != nil {
+		return err
+	}
+	recipients := make([]any, 0, len(to))
+	for _, address := range to {
+		recipients = append(recipients, map[string]any{"emailAddress": map[string]any{"address": address}})
+	}
+	object := map[string]any{"toRecipients": recipients}
+	if comment != "" {
+		object["comment"] = comment
+	}
+	data, err := json.Marshal(object)
+	if err != nil {
+		return fail(KindMalformed)
+	}
+	_, err = c.send(ctx, http.MethodPost, u, request{body: data})
+	return err
+}
+
+func (c *Client) Respond(ctx context.Context, id string, answer Answer, sendResponse bool, comment string, proposed *TimeSlot) error {
 	u, err := c.url("me/events/" + segment(id) + "/" + segment(string(answer)))
 	if err != nil {
 		return err
@@ -386,6 +417,9 @@ func (c *Client) Respond(ctx context.Context, id string, answer Answer, sendResp
 	object := map[string]any{"sendResponse": sendResponse}
 	if comment != "" {
 		object["comment"] = comment
+	}
+	if proposed != nil && answer != AnswerAccept {
+		object["proposedNewTime"] = map[string]any{"start": slotJSON(proposed.Start), "end": slotJSON(proposed.End)}
 	}
 	data, err := json.Marshal(object)
 	if err != nil {

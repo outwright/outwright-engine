@@ -10,7 +10,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -47,7 +46,7 @@ func helperMain() int {
 	if sw == nil {
 		return 1
 	}
-	sw.interval, sw.settle, sw.retry, sw.retryCap = 20*time.Millisecond, 100*time.Millisecond, 100*time.Millisecond, time.Second
+	handClock(sw)
 	err := run(context.Background(), func(ctx context.Context) (*sdk.Server, error) {
 		return newServerWith(ctx, d, passThrough(*d.catalog))
 	}, os.Stdin, os.Stdout, res, sw)

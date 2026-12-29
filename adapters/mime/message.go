@@ -47,7 +47,7 @@ type CalendarPart struct {
 	Data   []byte
 }
 
-var invitationMethods = []string{"REQUEST", "ADD", "CANCEL", "REPLY"}
+var invitationMethods = []string{"REQUEST", "ADD", "CANCEL", "REPLY", "COUNTER", "DECLINECOUNTER"}
 
 // IsInvitation is whether the method makes the message an invitation message.
 func (c CalendarPart) IsInvitation() bool { return slices.Contains(invitationMethods, c.Method) }

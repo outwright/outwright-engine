@@ -248,3 +248,11 @@ func (p *pending) end() protocol.Event {
 	}
 	return evs[len(evs)-1]
 }
+
+// closing is a func that closes ch once, however many times it is called: a test calls it to
+// release what holds work, and registers it with t.Cleanup so a failed step never leaves the work
+// held when the server closes.
+func closing(ch chan struct{}) func() {
+	var once sync.Once
+	return func() { once.Do(func() { close(ch) }) }
+}

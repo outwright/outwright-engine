@@ -6,6 +6,7 @@ package platform
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"time"
 
@@ -31,19 +32,53 @@ type Services struct {
 	Locale Locale
 	// Device names this device; nil is its host name (DeviceName).
 	Device Device
-	// Attest proves to the push relay that it is talking to the genuine app on a real device
-	// (App Attest on iOS); nil offers no push.
-	Attest Attester
+	// Enclave is the device's security chip, which seals a small value with a key that never
+	// leaves it; nil where there is none or the build uses none.
+	Enclave Enclave
+	// DeviceKey is the device's own signing key, in its security chip; nil where there is none.
+	DeviceKey DeviceKey
+	// Backups keeps the engine's home out of the device's backups; nil keeps it in them.
+	Backups Backups
 }
 
-// Attester is the device's attestation key, as the push relay asks for it: a key's id, an
-// attestation of a challenge when the device registers, and an assertion of one for each new
-// subscription. ForgetKey drops a key the relay no longer takes, so the next one is fresh.
-type Attester interface {
-	KeyID(ctx context.Context) (string, error)
-	Attest(ctx context.Context, keyID, challenge string) ([]byte, error)
-	Assert(ctx context.Context, keyID, challenge string) ([]byte, error)
-	ForgetKey(ctx context.Context)
+// Backups keeps a folder, and all it holds, out of the device's backups (iCloud's and a
+// computer's on the phone, Time Machine's on the Mac): what the engine keeps is synced again from
+// the servers, so a copy of it in a backup only exposes the mailbox.
+type Backups interface {
+	Exclude(dir string) error
+}
+
+// Enclave seals and unseals small values with a key that never leaves the device's security chip
+// (the Secure Enclave), usable from the first unlock after a restart, on this device only. Unseal
+// before the first unlock fails as the secret store's Get does then.
+type Enclave interface {
+	Seal(plain []byte) ([]byte, error)
+	Unseal(sealed []byte) ([]byte, error)
+}
+
+// DeviceKey is a P-256 key of the device's own, made in its security chip on first use, which never
+// leaves it and signs from the first unlock after a restart (ErrEnclaveLocked before it).
+type DeviceKey interface {
+	// PublicKey is the public key, uncompressed (X9.63, 65 bytes).
+	PublicKey() ([]byte, error)
+	// Sign is the ECDSA signature over the SHA-256 of message, r and s of 32 bytes each.
+	Sign(message []byte) ([]byte, error)
+	// Replace drops the key, one the chip no longer signs with; the next use makes another.
+	Replace() error
+}
+
+// LogTaker is a service that logs what it does itself, to the engine's log once it is open.
+type LogTaker interface {
+	SetLog(log *slog.Logger)
+}
+
+// ErrEnclaveLocked is the security chip refusing until the first unlock after a restart: the
+// value may well be there, and opens later. Any other refusal is a key that will not open again.
+var ErrEnclaveLocked = errors.New("platform: the security chip is locked")
+
+// SecretLister is a secret store that lists the keys it holds.
+type SecretLister interface {
+	List() ([]string, error)
 }
 
 // LocaleService is the locale to write in: the one given, else the environment's.

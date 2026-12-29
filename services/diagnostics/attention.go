@@ -13,7 +13,7 @@ import (
 const (
 	// AttentionMail is the account's newest mail sync, failed: Code its failure.
 	AttentionMail = "mail.failed"
-	// AttentionSend is the account's newest send, failed: refused for good (not Retryable, the
+	// AttentionSend is the account's newest send, failed: refused for good (FailureRefused, the
 	// message back in Drafts), or to be tried again while a send tried waits in the queue.
 	AttentionSend = "send.failed"
 )
@@ -40,12 +40,12 @@ func (j *Journal) Attention(ctx context.Context, account model.AccountID) ([]mod
 	j.mu.Unlock()
 	var items []model.AttentionItem
 	if hasMail && mail.Code != "" {
-		items = append(items, model.AttentionItem{ID: AttentionMail, Code: mail.Code, Retryable: mail.Retryable})
+		items = append(items, model.AttentionItem{ID: AttentionMail, Code: mail.Code, Class: mail.Class})
 	}
 	if !hasSend || send.Code == "" {
 		return items, nil
 	}
-	if send.Retryable {
+	if send.Class != model.FailureRefused {
 		waiting, err := j.sendWaiting(ctx, account)
 		if err != nil {
 			return nil, err
@@ -54,7 +54,7 @@ func (j *Journal) Attention(ctx context.Context, account model.AccountID) ([]mod
 			return items, nil
 		}
 	}
-	return append(items, model.AttentionItem{ID: AttentionSend, Code: send.Code, Retryable: send.Retryable}), nil
+	return append(items, model.AttentionItem{ID: AttentionSend, Code: send.Code, Class: send.Class}), nil
 }
 
 // sendWaiting is whether a send of the account that was tried waits in its queue.
@@ -85,7 +85,7 @@ func (j *Journal) seed(ctx context.Context) error {
 	}
 	found := map[noteKey]Entry{}
 	var before int64
-	for read := 0; read < MaxEntries; read += seedPage {
+	for read := 0; read < j.maxEntries(); read += seedPage {
 		page, err := j.Entries(ctx, before, seedPage)
 		if err != nil {
 			return err

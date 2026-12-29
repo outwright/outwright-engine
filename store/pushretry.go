@@ -29,7 +29,7 @@ type PushRetry struct {
 func (s *Store) PushRetry(ctx context.Context, account model.AccountID) (PushRetry, bool, error) {
 	r := PushRetry{Account: account}
 	var next, evidence int64
-	err := s.db.QueryRowContext(ctx, `SELECT failures, not_set_up, next_at, refused, evidence_at FROM push_retry WHERE account = ?`,
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT failures, not_set_up, next_at, refused, evidence_at FROM push_retry WHERE account = ?`,
 		string(account)).Scan(&r.Failures, &r.NotSetUp, &next, &r.Refused, &evidence)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PushRetry{}, false, nil
@@ -102,7 +102,7 @@ func (s *Store) ClaimPushEvidence(ctx context.Context, account model.AccountID, 
 // again (not one refused for good); zero for none.
 func (s *Store) NextPushRetry(ctx context.Context) (time.Time, error) {
 	var next sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT MIN(next_at) FROM push_retry WHERE refused = '' AND failures > 0`).Scan(&next)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT MIN(next_at) FROM push_retry WHERE refused = '' AND failures > 0`).Scan(&next)
 	if err != nil {
 		return time.Time{}, wrap("next push retry", err)
 	}

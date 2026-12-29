@@ -11,6 +11,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/outwright/outwright-engine/adapters/imap"
 	"github.com/outwright/outwright-engine/model"
@@ -71,8 +72,9 @@ func folderKind(role imap.FolderRole, byName, gmail bool) (model.FolderKind, boo
 // SyncFolder sends the queued changes, then brings the folder's sync window in step with the
 // server. New mail comes in batches, each a turn of its own, so opening a message (a body fetch)
 // waits for one batch at most and not for the whole folder. A ctx that ends fetches no further
-// batch; the next sync brings in the rest. A change the server refused is returned once the
-// folder is in step.
+// batch; the next sync brings in the rest. What the queue's run reports (RunActions: a send
+// refused, the server asking to wait) is returned once the folder is in step; a refused mark, move,
+// delete or folder change is the message's or the folder's, never the sync's failure.
 func (s *Syncer) SyncFolder(ctx context.Context, folder model.FolderID) error {
 	return s.bringIn(ctx, folder, true)
 }
@@ -201,6 +203,16 @@ func (s *Syncer) refreshFolders(ctx context.Context, c *imap.Client) error {
 	s.mu.Lock()
 	s.gmail, s.foldersRead = gmail, true
 	s.mu.Unlock()
+	// A kind the account lacks gets a folder here, made on the server when first used, where the
+	// server keeps its others; a reserved folder is one at that top.
+	ns, err := c.PersonalNamespace(ctx)
+	if err != nil {
+		return imapErr(err)
+	}
+	prefix := madePrefix(listed)
+	if ns != nil {
+		prefix = ns.Prefix
+	}
 	listedPaths := map[string]bool{}
 	var folders []model.Folder
 	var views []string
@@ -209,7 +221,7 @@ func (s *Syncer) refreshFolders(ctx context.Context, c *imap.Client) error {
 		if f.Role == imap.RoleAll {
 			views = append(views, f.Path)
 		}
-		if !f.Selectable || len(folders) >= maxFolders {
+		if !f.Selectable || len(folders) >= maxFolders || reservedIMAPPath(s.reserved, f.Path, prefix, f.Delimiter) {
 			continue
 		}
 		kind, shown := folderKind(f.Role, f.RoleByName, gmail)
@@ -221,16 +233,6 @@ func (s *Syncer) refreshFolders(ctx context.Context, c *imap.Client) error {
 			Account: a.ID, Path: f.Path, Name: f.Name, Kind: kind, UIDValidity: held.UIDValidity,
 			IsFavorite: held.IsFavorite, Delimiter: f.Delimiter,
 		})
-	}
-	// A kind the account lacks gets a folder here, made on the server when first used, where the
-	// server keeps its others.
-	ns, err := c.PersonalNamespace(ctx)
-	if err != nil {
-		return imapErr(err)
-	}
-	prefix := madePrefix(listed)
-	if ns != nil {
-		prefix = ns.Prefix
 	}
 	// Kept for the owner's folder edits, offline too.
 	if b, err := json.Marshal(prefix); err == nil {
@@ -358,6 +360,11 @@ type newMail struct {
 	uidValidity uint32
 	uids        []uint32
 	builder     *rowBuilder
+	// status and windowStart are the sync's, kept once every uid is fetched and kept (heldWhole);
+	// short is that one was not (marked \Deleted, or gone meanwhile).
+	status      imap.FolderStatus
+	windowStart time.Time
+	short       bool
 }
 
 // syncMessages selects the folder, brings the flags held in step (by mod-sequence where the
@@ -416,7 +423,7 @@ func (s *Syncer) syncMessages(ctx context.Context, id model.FolderID, c *imap.Cl
 		}
 		remembered = 0
 	}
-	windowStart := s.now().Add(-syncWindow(ctx, s.store))
+	windowStart := s.now().Add(-syncWindow(ctx, s.store, folder.Account))
 	unchanged := !renumbered && s.unchangedSince(ctx, id, status, windowStart)
 	since := resync{remembered: remembered, asked: changes != nil, status: status, unchanged: unchanged}
 	if changes != nil {
@@ -430,10 +437,16 @@ func (s *Syncer) syncMessages(ctx context.Context, id model.FolderID, c *imap.Cl
 		// Nothing come since the folder was held whole: no new mail to look for.
 		return nil, nil
 	}
+	from, grown := s.grownSince(ctx, id, status, windowStart, len(deleted))
 	s.forgetWhole(id)
 	inWindow, err := c.UIDsSince(ctx, windowStart)
 	if err != nil {
 		return nil, imapErr(err)
+	}
+	if grown {
+		// Held whole before, and only new mail come since: only uids from the UIDNEXT then on can be
+		// new (RFC 3501 › 2.3.1.1), so the rest of the window is not looked up again.
+		inWindow = slices.DeleteFunc(inWindow, func(uid uint32) bool { return uid < from })
 	}
 	skip, err := s.notNew(ctx, id, inWindow)
 	if err != nil {
@@ -458,7 +471,8 @@ func (s *Syncer) syncMessages(ctx context.Context, id model.FolderID, c *imap.Cl
 	// and a phone may get only a moment to sync).
 	slices.Sort(fresh)
 	slices.Reverse(fresh)
-	return s.fetchBatch(ctx, &newMail{folder: folder, uidValidity: status.UIDValidity, uids: fresh, builder: b}, c, true)
+	return s.fetchBatch(ctx, &newMail{folder: folder, uidValidity: status.UIDValidity, uids: fresh, builder: b,
+		status: status, windowStart: windowStart}, c, true)
 }
 
 // folder is one of the account's folders.
@@ -522,21 +536,29 @@ func (s *Syncer) fetchBatch(ctx context.Context, mail *newMail, c *imap.Client, 
 	// The batch goes in pieces: between them, the turn is handed over to the owner's changes
 	// waiting for it (the rest of the batch is the next one's).
 	done := 0
-	for done < min(batch, len(mail.uids)) {
+	size := s.batchRows()
+	for done < min(size, len(mail.uids)) {
 		if done > 0 && s.lock.OwnerWaiting() {
 			break
 		}
-		piece := mail.uids[done:min(done+batchPiece, batch, len(mail.uids))]
-		if _, err := s.storeSummaries(ctx, mail.folder, mail.builder, piece, c, true); err != nil {
+		piece := mail.uids[done:min(done+s.batchPieceRows(), size, len(mail.uids))]
+		kept, err := s.storeSummaries(ctx, mail.folder, mail.builder, piece, c, true)
+		if err != nil {
 			return nil, err
 		}
+		mail.short = mail.short || len(kept) < len(piece)
 		done += len(piece)
 	}
 	rest := mail.uids[done:]
 	if len(rest) == 0 {
+		if !mail.short {
+			s.heldWhole(ctx, mail.folder.ID, mail.status, mail.windowStart)
+		}
 		return nil, nil
 	}
-	return &newMail{folder: mail.folder, uidValidity: mail.uidValidity, uids: rest, builder: mail.builder}, nil
+	next := *mail
+	next.uids = rest
+	return &next, nil
 }
 
 // storeSummaries fetches the summaries of uids and keeps them, those marked \Deleted left out, and
@@ -571,11 +593,18 @@ func (s *Syncer) storeSummaries(ctx context.Context, folder model.Folder, b *row
 	if err != nil {
 		return nil, storeErr(err)
 	}
-	s.tell(Change{Folder: folder.ID, Added: ids, Synced: synced})
-	if err := s.keepWhatCame(ctx, folder, ids, sums); err != nil {
-		return ids, err
+	kept := s.keepWhatCame(ctx, folder, ids, sums)
+	told := ids
+	if synced && kept == nil {
+		// A blocked sender's mail is moved before the rows are told: nothing announces it.
+		received := make([]time.Time, 0, len(sums))
+		for _, sum := range sums {
+			received = append(received, sum.Date)
+		}
+		told = s.blocks.sortStored(ctx, folder, ids, rows, received)
 	}
-	return ids, nil
+	s.tell(Change{Folder: folder.ID, Added: told, Synced: synced})
+	return ids, kept
 }
 
 // keepWhatCame keeps what the summaries of the messages ids brought besides their rows: their

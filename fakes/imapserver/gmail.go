@@ -3,7 +3,10 @@
 
 package imapserver
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
 
 // Gmail's folders, as Gmail lists them (the spike of 2026-11-25).
 const (
@@ -125,4 +128,44 @@ func (s *Server) AddLabel(path string, uid uint32, label string) {
 			return
 		}
 	}
+}
+
+// HideFromIMAP is Gmail's "Show in IMAP" turned off for the folder: LIST leaves it out, and it
+// can be neither selected nor moved or copied into. Its messages stay, and a label added with
+// X-GM-LABELS still puts a message there.
+func (s *Server) HideFromIMAP(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unlisted[key(path)] = true
+	s.hidden[key(path)] = true
+}
+
+// addLabels answers STORE +X-GM-LABELS on Gmail: \Trash puts the messages in the Bin, listed to
+// IMAP or not, and takes them out of every other folder (the selected one's session told); any
+// other label is a folder of that name the messages are put in too.
+func (s *Server) addLabels(id int, tag, path string, chosen []matched, labels map[string]bool) {
+	for label := range labels {
+		if label != `\Trash` && (strings.HasPrefix(label, `\`) || s.folders[key(label)] == nil) {
+			s.reply(id, tag+" NO The fake adds only \\Trash and existing labels")
+			return
+		}
+	}
+	for label := range labels {
+		destination := key(label)
+		if label == `\Trash` {
+			destination = gmailBin
+		}
+		for _, m := range chosen {
+			s.storeAs(m.message.data, m.message.flags, m.message.internalDate, destination, m.message.emailID)
+		}
+		if destination == gmailBin {
+			ids := map[uint64]bool{}
+			for _, m := range chosen {
+				ids[m.message.emailID] = true
+			}
+			s.removeMessages(id, path, func(m stored) bool { return ids[m.emailID] })
+			s.dropEverywhereBut(id, gmailBin, chosen)
+		}
+	}
+	s.reply(id, tag+" OK STORE completed")
 }

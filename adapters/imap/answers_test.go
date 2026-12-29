@@ -60,6 +60,13 @@ var (
 		`* ID NIL`,
 	}
 	trickyUTF7 = []string{"Skr&AOQ-ppost", "&&--&,,-"}
+	// trickySections are answers to a FETCH of parts, whole or by a range: a range's origin that is
+	// not a number, one never closed, a part given as NIL, a literal8.
+	trickySections = []string{
+		"* 1 FETCH (UID 4 BODY[2]<0> {3}\r\nabc BINARY[1]<0> ~{2}\r\nxy)\r\n",
+		"* 1 FETCH (UID 4 BODY[2]<x> {1}\r\na BODY[2]< NIL BODY[1]<0 {0}\r\n)\r\n",
+		"* 1 FETCH (UID 4 BODY[2]<0> NIL BINARY[1] {99999999999}\r\n",
+	}
 )
 
 func TestHostileAnswersReadWithinBounds(t *testing.T) {
@@ -84,8 +91,29 @@ func TestHostileAnswersReadWithinBounds(t *testing.T) {
 	for _, s := range trickyUTF7 {
 		checkUTF7(t, s)
 	}
+	for _, s := range trickySections {
+		checkSections(t, []byte(s))
+	}
 	for _, s := range trickyAfterLogout {
 		checkReadUntilClosed(t, []byte(s))
+	}
+}
+
+// checkSections reads b as answers to a FETCH of parts 1 and 2, whole or by a range: no part is
+// longer than the answer that held it.
+func checkSections(t *testing.T, b []byte) {
+	r := bytesReader{bytes.NewReader(b)}
+	for range 50 {
+		resp, n, err := readResponse(r, time.Second, time.Second, 1<<16)
+		if err != nil {
+			return
+		}
+		items := fetchItems(resp.values)
+		for _, name := range []string{"BODY[1]", "BODY[2]", "BINARY[1]", "BINARY[2]"} {
+			if data, ok := items.exactSection(name); ok && len(data) > n {
+				t.Fatalf("%s is %d bytes of an answer of %d", name, len(data), n)
+			}
+		}
 	}
 }
 
@@ -182,8 +210,15 @@ func checkMetadataAndID(t *testing.T, b []byte) {
 	if err != nil {
 		return
 	}
-	if n := len(metadataEntries([]response{r})); n > maxMetadataEntries {
+	entries := metadataEntries([]response{r})
+	if n := len(entries); n > maxMetadataEntries {
 		t.Fatalf("%d METADATA entries", n)
+	}
+	// What is kept under a prefix starts with it, whatever case either has.
+	for name := range entries {
+		if underEntry(name, "/Private/Vendor") && !strings.HasPrefix(strings.ToLower(name), "/private/vendor") {
+			t.Fatalf("%q kept under /private/vendor", name)
+		}
 	}
 	if n := len(idFields([]response{r})); n > maxIDFields {
 		t.Fatalf("%d ID fields", n)

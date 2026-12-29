@@ -58,6 +58,9 @@ type Details struct {
 	// owner's Use JMAP (its mail over JMAP where offered), on until turned off.
 	JMAPOffered bool `json:"jmap_offered"`
 	UseJMAP     bool `json:"use_jmap"`
+	// ServerSignIn is whether the account may sign in on its own server's page: its servers offer
+	// it for every side the account uses, or it signs in that way now (accounts.ServerSignIn).
+	ServerSignIn bool `json:"server_sign_in"`
 }
 
 // DetailsAnswer is accounts.get's answer, and accounts.set's and accounts.dav_confirm's: the account
@@ -82,6 +85,9 @@ type DiscoverAnswer struct {
 	// Provider is whose the address is: a provider whose servers are known (gmail), else the
 	// owner's own server.
 	Provider string `json:"provider"`
+	// OAuth is whether the owner's own servers offer a sign-in by OAuth this build can use: Add
+	// account then signs in in the browser (accounts.signin, provider standard), with no password.
+	OAuth bool `json:"oauth,omitempty"`
 }
 
 // SoftwareAnswer is accounts.software's answer: what the account's servers say they run.
@@ -169,6 +175,19 @@ func Settings(d Deps) []commands.Spec {
 		},
 		{
 			Command: protocol.Command{
+				Name: "accounts.set_off", CLIPath: "accounts off", Title: "Turn an account off on this device", Group: group,
+				Summary: "Turn an account off on this device, or on again. Off, its mail, calendars and contacts are not synced or shown here, " +
+					"and nothing is removed; your other devices keep it. On again, it is back as it was.",
+				Class: protocol.ClassAccounts,
+				Params: []protocol.Param{account,
+					{Name: "off", Kind: protocol.KindBool, Required: true, Positional: 2,
+						Help: "yes to turn the account off on this device, no to turn it on again"}},
+				Trusted: detailsTrusted,
+			},
+			Run: d.setOff,
+		},
+		{
+			Command: protocol.Command{
 				Name: "accounts.dav_confirm", Title: "Answer for an address found elsewhere", Group: group,
 				Summary: "Say yes or no to the calendars or contacts address found outside the account's domain.",
 				Class:   protocol.ClassAccounts,
@@ -182,10 +201,11 @@ func Settings(d Deps) []commands.Spec {
 		{
 			Command: protocol.Command{
 				Name: "accounts.discover", Title: "Find an address's servers", Group: group,
-				Summary: "Find the mail servers an address's domain names, else the usual names, and its calendars' and contacts' addresses, as Add account's form shows them.",
-				Class:   protocol.ClassRead, Read: true, NotForAgents: true,
+				Summary: "Find the mail servers an address's domain names, else the usual names, and its calendars' and contacts' addresses, as Add account's form shows them, " +
+					"and whether they offer a sign-in in the browser (OAuth).",
+				Class: protocol.ClassRead, Read: true, NotForAgents: true,
 				Params:  []protocol.Param{{Name: "email", Kind: protocol.KindString, Required: true}},
-				Trusted: []string{"port", "security", "guessed"},
+				Trusted: []string{"port", "security", "guessed", "oauth"},
 			},
 			Run: d.discover,
 		},
@@ -232,6 +252,7 @@ func (d Deps) details(ctx context.Context, a model.Account) Details {
 	if d.Accounts != nil {
 		out.JMAPOffered, _ = d.Accounts.JMAPOffered(ctx, a.ID)
 		out.UseJMAP, _ = d.Accounts.UseJMAP(ctx, a.ID)
+		out.ServerSignIn, _ = d.Accounts.ServerSignIn(ctx, a)
 	}
 	return out
 }
@@ -378,6 +399,11 @@ func (d Deps) discover(ctx context.Context, req commands.Request, _ commands.Sin
 				answer.Outside = append(answer.Outside, host)
 			}
 		}
+	}
+	// Read with no credential from the hosts found; held for the sign-in Connect starts.
+	if _, ok := d.Accounts.OwnOAuth(ctx, email, found, calDAV.URL, cardDAV.URL); ok {
+		answer.OAuth = true
+		text += " They offer a sign-in in the browser."
 	}
 	return commands.Result{Payload: answer, Answer: text}, nil
 }

@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/outwright/outwright-engine/model"
+
 	// The pure Go SQLite, with FTS5, the store needs on every platform.
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
@@ -23,6 +25,9 @@ import (
 // Store is the daemon's database. Only the daemon opens it.
 type Store struct {
 	db *sql.DB
+	// owner is the owner's reads' own pool (readDB): the same pool as db when the store holds
+	// fewer than two connections to share.
+	owner *sql.DB
 	// writer is the writes' own connections (a write and a checkpoint): the gate's holder never
 	// waits on reads holding every connection of db.
 	writer *sql.DB
@@ -63,12 +68,25 @@ type Store struct {
 	newSizer func() *groupSizer
 	// watch is told of the writes entering and leaving the gate (WatchGate); nil is none.
 	watch atomic.Pointer[func(GateEvent)]
+	// reads is told of each read beside the gate as it begins (WatchReads); nil is none.
+	reads atomic.Pointer[func(op string)]
 	// moveSlice is how long a group of the body move runs (moveStep): groupSlice, as a group of
 	// bodies fetched ahead. A test sets it to 0, so each group moves one row.
 	moveSlice time.Duration
+	// moveBytes is the most a group of the body move carries besides its first row; compactSlice how
+	// long a group of the compaction rewrites rows; checkpointEvery how many writes go by between the
+	// store's own checkpoints. A test sets each small.
+	moveBytes       int
+	compactSlice    time.Duration
+	checkpointEvery int64
+	// statsFirst is the newest message's id at which SQLite's figures are first kept (statsFirst).
+	statsFirst int64
 	// lowSpaceWait is how long the upkeep waits before it looks again at a disk short of room
-	// (roomFor). A test lowers it.
+	// (roomFor).
 	lowSpaceWait time.Duration
+	// lowSpaceAfter, when set (by tests), takes the place of that wait's timer: the test ends it by
+	// hand.
+	lowSpaceAfter func(time.Duration) <-chan time.Time
 	// now is the clock a bulk write's groups and a group of bodies are timed by (OpenOptions.Now).
 	now func() time.Time
 	// ownerAt is when the owner last acted, in Unix nanoseconds (NoteOwner).
@@ -103,11 +121,13 @@ type Store struct {
 	searched func(path string, candidates int)
 }
 
-// clock is what a wait reads the time from and sleeps by.
-type clock interface {
+// OwnerClock is what a wait reads the time from and sleeps by.
+type OwnerClock interface {
 	Now() time.Time
 	After(d time.Duration) <-chan time.Time
 }
+
+type clock = OwnerClock
 
 // systemClock is the system's clock.
 type systemClock struct{}
@@ -196,11 +216,20 @@ type OpenOptions struct {
 	// Now is the clock a bulk write's groups and a group of bodies are timed by; nil is time.Now.
 	// A test whose outcome must not hang on a busy machine's pace stops it.
 	Now func() time.Time
+	// FirstPage is how many rows of a list the owner sees first (FirstPageRows); 0 is the usual
+	// FirstPage. A test sets it small so a few messages cross the line.
+	FirstPage int
+	// BulkPage is how many rows one read of a rest gives (BulkPageRows), and so how many ids go into
+	// one statement; 0 is the usual. A test sets it small so a few messages cross the limit.
+	BulkPage int
+	// OwnerClock is the clock the upkeep's wait on the owner reads and sleeps by; nil is the
+	// system's. A test moves one by hand.
+	OwnerClock OwnerClock
 }
 
 // IsZero is whether o sets nothing: every field its zero value.
 func (o OpenOptions) IsZero() bool {
-	return o.Conns == 0 && o.CacheKiB == 0 && o.MmapBytes == 0 && o.Now == nil
+	return o.Conns == 0 && o.CacheKiB == 0 && o.MmapBytes == 0 && o.Now == nil && o.FirstPage == 0 && o.BulkPage == 0 && o.OwnerClock == nil
 }
 
 // Open opens or creates the database at path, in WAL mode with foreign keys on, and applies the
@@ -221,6 +250,12 @@ func OpenDriver(path, driver string) (*Store, error) {
 	return openWith(path, driver, OpenOptions{})
 }
 
+// OpenDriverWith is OpenDriver with o: a test that records a store's statements and sets its pages
+// small.
+func OpenDriverWith(path, driver string, o OpenOptions) (*Store, error) {
+	return openWith(path, driver, o)
+}
+
 // openDB opens the pool of the store's connections, held as its options say.
 func (s *Store) openDB() (*sql.DB, error) {
 	named, err := sql.Open(s.driver, s.dsn)
@@ -230,7 +265,15 @@ func (s *Store) openDB() (*sql.DB, error) {
 	drv := named.Driver()
 	_ = named.Close()
 	db := sql.OpenDB(gatedConnector{driver: drv, dsn: s.dsn, suspended: &s.suspended})
-	if s.pool.Conns > 0 {
+	s.owner = db
+	if s.pool.Conns > 1 {
+		// The owner's reads have a pool of their own, as large as the engine's: what they read never
+		// waits for the engine's own readers, nor queues behind another of their own.
+		db.SetMaxOpenConns(s.pool.Conns - 1)
+		s.owner = sql.OpenDB(gatedConnector{driver: drv, dsn: s.dsn, suspended: &s.suspended})
+		s.owner.SetMaxOpenConns(s.pool.Conns - 1)
+		s.owner.SetMaxIdleConns(s.idleConns())
+	} else if s.pool.Conns > 0 {
 		db.SetMaxOpenConns(s.pool.Conns)
 	}
 	db.SetMaxIdleConns(s.idleConns())
@@ -238,6 +281,23 @@ func (s *Store) openDB() (*sql.DB, error) {
 	s.writer.SetMaxOpenConns(writerConns)
 	s.writer.SetMaxIdleConns(writerIdle)
 	return db, nil
+}
+
+// readDB is the pool a read of ctx goes through: the owner's own pool for the owner's reads
+// (model.IsOwnersRead), the shared pool for every other.
+func (s *Store) readDB(ctx context.Context) *sql.DB {
+	if model.IsOwnersRead(ctx) {
+		return s.owner
+	}
+	return s.db
+}
+
+// readPools are the store's read pools, one when the owner's is the shared one.
+func (s *Store) readPools() []*sql.DB {
+	if s.owner == s.db {
+		return []*sql.DB{s.db}
+	}
+	return []*sql.DB{s.db, s.owner}
 }
 
 // writerConns is the most connections the writes hold (one write at a time through the gate, and
@@ -250,6 +310,9 @@ const (
 // idleConns is how many connections the store keeps open while idle: every one of a bound pool,
 // else database/sql's own two.
 func (s *Store) idleConns() int {
+	if s.pool.Conns > 1 {
+		return s.pool.Conns - 1
+	}
 	if s.pool.Conns > 0 {
 		return s.pool.Conns
 	}
@@ -291,8 +354,8 @@ func openWith(path, driver string, o OpenOptions) (*Store, error) {
 	if now == nil {
 		now = time.Now
 	}
-	s := &Store{dsn: dsn, driver: driver, pool: o, wake: make(chan struct{}, 1), searchRare: searchRare, searchShort: shortWord,
-		moveSlice: groupSlice, lowSpaceWait: lowSpaceWait, path: path, walLimit: walLimit, now: now}
+	s := &Store{dsn: dsn, driver: driver, pool: o, wake: make(chan struct{}, 1), ownerClock: o.OwnerClock, searchRare: searchRare, searchShort: shortWord,
+		moveSlice: groupSlice, moveBytes: moveBytes, compactSlice: compactSlice, checkpointEvery: checkpointEvery, statsFirst: statsFirst, lowSpaceWait: lowSpaceWait, path: path, walLimit: walLimit, now: now}
 	db, err := s.openDB()
 	if err != nil {
 		return nil, fmt.Errorf("store: open: %w", err)
@@ -324,7 +387,11 @@ const lowSpaceWait = 30 * time.Second
 // Close closes the database. It brings no statistics up to date: reading an index holds the
 // store for seconds on a large mailbox, and the upkeep keeps them (keepStatistics).
 func (s *Store) Close() error {
-	return errors.Join(s.writer.Close(), s.db.Close())
+	errs := []error{s.writer.Close()}
+	for _, db := range s.readPools() {
+		errs = append(errs, db.Close())
+	}
+	return errors.Join(errs...)
 }
 
 // ErrInUse is a store suspended while a connection stayed in use past its wait: closed all the
@@ -347,32 +414,38 @@ func suspendDeadline(ctx context.Context) time.Time {
 // Suspend closes every connection to the database, so the process holds no file of it (iOS ends
 // an app suspended with a lock on a shared file), until Resume. Nothing may use the store between
 // the two; a use that does gets an error, never a crash. A connection in use is waited for until
-// ctx's deadline (suspendWait without one). Suspending twice is harmless.
+// ctx's deadline (suspendWait without one) or until it is cancelled. Suspending twice is harmless.
 func (s *Store) Suspend(ctx context.Context) error {
 	if !s.suspended.CompareAndSwap(false, true) {
 		return nil
 	}
 	s.idleLooks.Store(0)
 	// No connection opens from now on, the idle ones close now and each in use as it is let go.
-	s.db.SetMaxIdleConns(0)
-	s.writer.SetMaxIdleConns(0)
+	pools := append(s.readPools(), s.writer)
+	for _, db := range pools {
+		db.SetMaxIdleConns(0)
+	}
 	deadline := suspendDeadline(ctx)
-	if s.waitIdle(s.db, max(time.Until(deadline), 0)) || s.waitIdle(s.writer, max(time.Until(deadline), 0)) {
+	busy := false
+	for _, db := range pools {
+		busy = s.waitIdle(ctx, db, max(time.Until(deadline), 0)) || busy
+	}
+	if busy {
 		return ErrInUse
 	}
 	return nil
 }
 
-// waitIdle waits until no connection of db is in use, for at most d; it answers whether one still
-// was.
-func (s *Store) waitIdle(db *sql.DB, d time.Duration) bool {
+// waitIdle waits until no connection of db is in use, for at most d or until ctx ends; it answers
+// whether one still was.
+func (s *Store) waitIdle(ctx context.Context, db *sql.DB, d time.Duration) bool {
 	deadline := time.Now().Add(d)
 	for {
 		s.idleLooks.Add(1)
 		if db.Stats().InUse == 0 {
 			return false
 		}
-		if time.Now().After(deadline) {
+		if time.Now().After(deadline) || ctx.Err() != nil {
 			return true
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -385,15 +458,26 @@ func (s *Store) Resume() error {
 		return nil
 	}
 	s.suspended.Store(false)
-	s.db.SetMaxIdleConns(s.idleConns())
-	s.writer.SetMaxIdleConns(writerIdle)
-	if err := s.db.Ping(); err != nil {
-		s.db.SetMaxIdleConns(0)
-		s.writer.SetMaxIdleConns(0)
-		s.suspended.Store(true)
-		return fmt.Errorf("store: resume: %w", err)
+	s.setIdle()
+	for _, db := range s.readPools() {
+		if err := db.Ping(); err != nil {
+			s.suspended.Store(true)
+			for _, db := range append(s.readPools(), s.writer) {
+				db.SetMaxIdleConns(0)
+			}
+			return fmt.Errorf("store: resume: %w", err)
+		}
 	}
 	return nil
+}
+
+// setIdle sets how many connections each pool keeps while idle.
+func (s *Store) setIdle() {
+	s.db.SetMaxIdleConns(s.idleConns())
+	if s.owner != s.db {
+		s.owner.SetMaxIdleConns(s.idleConns())
+	}
+	s.writer.SetMaxIdleConns(writerIdle)
 }
 
 // OpenSmall is Open with SQLite's page cache held to cacheKiB on each connection, for a process

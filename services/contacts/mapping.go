@@ -64,13 +64,18 @@ func Written(d model.ContactDetails, photo []byte) vcard.Fields {
 	return f
 }
 
-// newUID is a fresh urn:uuid: UID, a random (version 4) UUID.
+// newUID is a fresh urn:uuid UID for a new card.
 func newUID() string {
+	return "urn:uuid:" + newUUID()
+}
+
+// newUUID is a random (version 4) UUID.
+func newUUID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	b[6] = b[6]&0x0f | 0x40
 	b[8] = b[8]&0x3f | 0x80
-	return fmt.Sprintf("urn:uuid:%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // NewCard is a new vCard 4.0 of details, with a fresh urn:uuid UID.

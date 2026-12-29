@@ -44,7 +44,7 @@ const compactSlice = maxHold / 8
 
 // compactStep is one group of the compaction, a transaction of the upkeep's class: the rows after
 // where it stopped, compactBatch at a time, deleted and written back as they were until the group
-// has run compactSlice, or the store's moveSlice when a test lowers it (one batch at least). done
+// has run the store's compactSlice (one batch at least). done
 // is whether every row held from before the migration is.
 func (s *Store) compactStep(ctx context.Context) (bool, error) {
 	var done bool
@@ -81,7 +81,7 @@ func (s *Store) compactStep(ctx context.Context) (bool, error) {
 				at = r.until
 				break
 			}
-			if time.Since(started) >= min(s.moveSlice, compactSlice) {
+			if time.Since(started) >= s.compactSlice {
 				break
 			}
 		}
@@ -107,16 +107,16 @@ const compactWarm = 4 * compactBatch
 // holds the store only to write them; the group reads the rows again in its transaction, so a row
 // changed or gone meanwhile is written back as it is then.
 func (s *Store) warmCompact(ctx context.Context) error {
-	r, err := fillRangeOf(ctx, s.db, fillCompact)
+	r, err := fillRangeOf(ctx, s.readDB(ctx), fillCompact)
 	if err != nil || r.done {
 		return err
 	}
 	var last int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), ?) FROM (SELECT id FROM message WHERE id > ? AND id <= ?
+	if err := s.readDB(ctx).QueryRowContext(ctx, `SELECT COALESCE(MAX(id), ?) FROM (SELECT id FROM message WHERE id > ? AND id <= ?
 		ORDER BY id LIMIT ?)`, r.at, r.at, r.until, compactWarm).Scan(&last); err != nil || last == r.at {
 		return err
 	}
-	shapes, err := indexShapes(ctx, s.db)
+	shapes, err := indexShapes(ctx, s.readDB(ctx))
 	if err != nil {
 		return err
 	}
@@ -130,7 +130,7 @@ func (s *Store) warmCompact(ctx context.Context) error {
 			where = "(" + shape.where + ") AND "
 		}
 		var n int64
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM message INDEXED BY `+shape.quotedIndexed+` WHERE `+where+
+		if err := s.readDB(ctx).QueryRowContext(ctx, `SELECT COUNT(*) FROM message INDEXED BY `+shape.quotedIndexed+` WHERE `+where+
 			`(`+cols+`) IN (SELECT `+cols+` FROM message WHERE id > ? AND id <= ?)`, r.at, last).Scan(&n); err != nil {
 			return err
 		}

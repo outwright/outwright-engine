@@ -18,6 +18,11 @@ var (
 	// ErrNeedsSignIn is an OAuth account whose provider renews no tokens in this build, or whose
 	// refresh token is gone or refused: the owner signs in again.
 	ErrNeedsSignIn = errors.New("accounts: needs sign-in")
+	// ErrNeverSignedIn is ErrNeedsSignIn of an account no refresh token was ever kept for here (one
+	// brought to this device): the owner signs in to it once.
+	ErrNeverSignedIn = fmt.Errorf("%w: never signed in here", ErrNeedsSignIn)
+	// ErrNoPasswordYet is ErrNoPassword of an account no password was ever kept for here.
+	ErrNoPasswordYet = fmt.Errorf("%w: none kept here yet", ErrNoPassword)
 	// ErrNoSubmission is an account whose provider has no SMTP submission beside its mail.
 	ErrNoSubmission = errors.New("accounts: no submission")
 )
@@ -43,13 +48,16 @@ func (s *Service) Credentials(ctx context.Context, a model.Account) (Credential,
 		if err != nil {
 			return Credential{}, err
 		}
-		return Credential{AccessToken: token}, nil
+		return Credential{AccessToken: token, Bearer: UsesOAuthBearer(a)}, nil
 	}
 	password, ok, err := ReadSecret(s.Secrets, PasswordKey(a.ID), a)
 	if err != nil {
 		return Credential{}, fmt.Errorf("accounts: reading the password: %w", err)
 	}
 	if !ok || password.IsZero() {
+		if neverKept(s.Secrets, PasswordKey(a.ID)) {
+			return Credential{}, ErrNoPasswordYet
+		}
 		return Credential{}, ErrNoPassword
 	}
 	return Credential{Password: password}, nil

@@ -105,7 +105,7 @@ func detailsOf(event ical.Component, zones map[string]model.ZoneRules) (model.Ev
 	}
 	d := model.EventDetails{
 		Title: text(event, "SUMMARY"), Place: text(event, "LOCATION"), Notes: text(event, "DESCRIPTION"),
-		Start: start, End: endOf(event, start, zones), Reminder: reminderOf(event),
+		Start: start, End: endOf(event, start, zones), Reminder: reminderOf(event), JoinURL: joinOf(event), NoProposals: ical.DisallowsCounter(event),
 	}
 	if organizer, ok := event.First("ORGANIZER"); ok {
 		d.Organizer = address(organizer.Value)
@@ -131,6 +131,39 @@ func detailsOf(event ical.Component, zones map[string]model.ZoneRules) (model.Ev
 		}
 	}
 	return d, true
+}
+
+// joinOf is the link that joins the event's online meeting: the first CONFERENCE (RFC 7986 §
+// 5.11) for video or audio, else the first that is a web link, else Google's X-GOOGLE-CONFERENCE,
+// else Teams' X-MICROSOFT-SKYPETEAMSMEETINGURL; "" for none.
+func joinOf(event ical.Component) string {
+	first := ""
+	for _, p := range event.All("CONFERENCE") {
+		link, ok := model.JoinLink(p.Value)
+		if !ok {
+			continue
+		}
+		features, _ := p.LookupParam("FEATURE")
+		for _, f := range strings.Split(features, ",") {
+			if f = strings.ToUpper(trimBlanks(f)); f == "VIDEO" || f == "AUDIO" {
+				return link
+			}
+		}
+		if first == "" {
+			first = link
+		}
+	}
+	if first != "" {
+		return first
+	}
+	for _, name := range []string{"X-GOOGLE-CONFERENCE", "X-MICROSOFT-SKYPETEAMSMEETINGURL"} {
+		if p, ok := event.First(name); ok {
+			if link, ok := model.JoinLink(p.Value); ok {
+				return link
+			}
+		}
+	}
+	return ""
 }
 
 // busyStatus is the vendor property that says tentative and away, which TRANSP cannot.

@@ -59,7 +59,7 @@ func (s *Store) ForgetPictures(ctx context.Context, sender string) error {
 
 // PictureSenders is the list, in order.
 func (s *Store) PictureSenders(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT sender FROM picture_sender ORDER BY sender LIMIT ?`, MaxPictureSenders)
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT sender FROM picture_sender ORDER BY sender LIMIT ?`, MaxPictureSenders)
 	if err != nil {
 		return nil, wrap("picture senders", err)
 	}
@@ -89,7 +89,7 @@ func (s *Store) PicturesAllowed(ctx context.Context, from, vouched string) (bool
 		domain = names[0]
 	}
 	var found int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM picture_sender WHERE sender IN (?, ?)`, names[0], domain).Scan(&found)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT COUNT(*) FROM picture_sender WHERE sender IN (?, ?)`, names[0], domain).Scan(&found)
 	if err != nil {
 		return false, wrap("pictures allowed", err)
 	}

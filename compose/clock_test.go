@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,145 +74,70 @@ func remindersHome(t *testing.T, real time.Time, ahead time.Duration) (string, m
 	return home, a.ID
 }
 
-// An engine given its own clock (Options.Now, an e2e build's offset) plans the reminders on it:
-// one already past on that clock is not handed over, one still ahead of it is.
-func TestTheReminderPlanFollowsTheEnginesClock(t *testing.T) {
+// reminderGate holds the notifier's next schedule calls until released, and tells when one is held.
+type reminderGate struct {
+	mu      sync.Mutex
+	ch      chan struct{}
+	entered chan struct{}
+}
+
+func newReminderGate() *reminderGate { return &reminderGate{entered: make(chan struct{}, 8)} }
+
+// arm makes the next schedule calls wait; the returned release lets them (and later ones) go.
+func (g *reminderGate) arm() (release func()) {
+	g.mu.Lock()
+	ch := make(chan struct{})
+	g.ch = ch
+	g.mu.Unlock()
+	return sync.OnceFunc(func() {
+		g.mu.Lock()
+		if g.ch == ch {
+			g.ch = nil
+		}
+		g.mu.Unlock()
+		close(ch)
+	})
+}
+
+func (g *reminderGate) before(op, _ string) {
+	if op != "schedule" {
+		return
+	}
+	g.mu.Lock()
+	ch := g.ch
+	g.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case g.entered <- struct{}{}:
+	default:
+	}
+	<-ch
+}
+
+func scheduled(n *fake.Notifier) int {
+	count := 0
+	for _, c := range n.Calls() {
+		if c.Op == "schedule" {
+			count++
+		}
+	}
+	return count
+}
+
+// An engine that plans reminders: on its own clock, handed over before a suspension and never
+// holding a pass, a close or a refusal back for a system slow to take them (#178, #301).
+func TestTheClockDrivesTheReminders(t *testing.T) {
 	ctx := context.Background()
 	real := time.Now()
-	ahead := 2 * time.Hour
-	home, _ := remindersHome(t, real, ahead)
-	notifier := &fake.Notifier{}
+	home, account := remindersHome(t, real, 2*time.Hour)
+	var offset atomic.Int64
+	offset.Store(int64(2 * time.Hour))
+	gate := newReminderGate()
+	notifier := &fake.Notifier{Before: gate.before}
 	services := fake.Services()
 	services.Notify = notifier
-	o := compose.Options{Plan: "open", Platform: services, Now: func() time.Time { return time.Now().Add(ahead) }}
-	e, err := compose.OpenOnce(ctx, o, home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(e.Close)
-	owner, err := client.Over(ctx, e.OwnerPipe(ctx))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer owner.Close()
-	if end, err := owner.Run(ctx, protocol.CommandRequest{Command: "sync.reminders_again"}, nil); err != nil || end.Type != protocol.TypeResult {
-		t.Fatalf("sync.reminders_again: %+v %v", end, err)
-	}
-	// The reminders are handed over beside the command's answer.
-	if err := e.SettleReminders(ctx); err != nil {
-		t.Fatal(err)
-	}
-	var titles []string
-	for _, r := range notifier.Pending() {
-		titles = append(titles, r.Title)
-	}
-	slices.Sort(titles)
-	if !slices.Equal(titles, []string{"Ahead on both"}) {
-		t.Fatalf("handed %v, want only the one ahead of the engine's clock", titles)
-	}
-}
-
-// A reminder asked for just before the app goes to the background is handed over before the
-// engine suspends (#178), though the system is slow to take each one.
-func TestRemindersAskedForAreHandedOverBeforeTheSuspend(t *testing.T) {
-	ctx := context.Background()
-	home, _ := remindersHome(t, time.Now(), 0)
-	entered, held := make(chan struct{}, 4), make(chan struct{})
-	notifier := &fake.Notifier{Before: func(op, _ string) {
-		if op == "schedule" {
-			entered <- struct{}{}
-			<-held
-		}
-	}}
-	services := fake.Services()
-	services.Notify = notifier
-	e, err := compose.OpenOnce(ctx, compose.Options{Plan: "open", Platform: services}, home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(e.Close)
-	// Opened before the engine closes, should the test end first.
-	var release sync.Once
-	t.Cleanup(func() { release.Do(func() { close(held) }) })
-	owner, err := client.Over(ctx, e.OwnerPipe(ctx))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer owner.Close()
-	if end, err := owner.Run(ctx, protocol.CommandRequest{Command: "sync.reminders_again"}, nil); err != nil || end.Type != protocol.TypeResult {
-		t.Fatalf("sync.reminders_again: %+v %v", end, err)
-	}
-	// The system holds the first reminder while the suspension begins; what the suspension has
-	// handed over is counted the moment it returns.
-	wait.Recv(t, "the first reminder handed over", entered)
-	type suspended struct {
-		err    error
-		handed int
-	}
-	returned := make(chan suspended, 1)
-	go func() {
-		err := e.Suspend(wait.Context(t))
-		returned <- suspended{err, len(notifier.Pending())}
-	}()
-	wait.Until(t, "the suspension to wait for the reminders", func() bool { return e.RemindersSettling() == 1 })
-	release.Do(func() { close(held) })
-	got := wait.Recv(t, "the suspension", returned)
-	if got.err != nil {
-		t.Fatal(got.err)
-	}
-	if got.handed != 2 {
-		t.Fatalf("%d reminders handed over before the suspend, want 2", got.handed)
-	}
-}
-
-// A background pass on a one-shot engine ends at its deadline, though the reminders it waits for
-// are not all handed over by then: the system takes each slowly (#178).
-func TestABackgroundPassEndsAtItsDeadlineThoughTheRemindersWait(t *testing.T) {
-	ctx := context.Background()
-	home, account := remindersHome(t, time.Now(), 0)
-	entered, held := make(chan struct{}, 4), make(chan struct{})
-	notifier := &fake.Notifier{Before: func(op, _ string) {
-		if op == "schedule" {
-			entered <- struct{}{}
-			<-held
-		}
-	}}
-	services := fake.Services()
-	services.Notify = notifier
-	e, err := compose.OpenOnce(ctx, compose.Options{Plan: "open", Platform: services}, home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(e.Close)
-	t.Cleanup(func() { close(held) })
-	owner, err := client.Over(ctx, e.OwnerPipe(ctx))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer owner.Close()
-	if end, err := owner.Run(ctx, protocol.CommandRequest{Command: "sync.reminders_again"}, nil); err != nil || end.Type != protocol.TypeResult {
-		t.Fatalf("sync.reminders_again: %+v %v", end, err)
-	}
-	// The system holds the reminders for good; the pass's deadline is reached already.
-	wait.Recv(t, "a reminder handed over", entered)
-	wait.Returns(t, "the pass, past its deadline", func() { _, _ = e.RefreshAccount(ctx, account, time.Now()) })
-}
-
-// A one-shot engine's close lets the home go though the system holds a reminder being handed over
-// for good: an app's background work must let go of its files before iOS suspends it (#301).
-func TestACloseLetsTheHomeGoThoughTheRemindersWait(t *testing.T) {
-	ctx := context.Background()
-	home, _ := remindersHome(t, time.Now(), 0)
-	entered, held := make(chan struct{}, 4), make(chan struct{})
-	notifier := &fake.Notifier{Before: func(op, _ string) {
-		if op == "schedule" {
-			entered <- struct{}{}
-			<-held
-		}
-	}}
-	services := fake.Services()
-	services.Notify = notifier
-	// The close's grace ends when the test says: once the reminder is held.
 	graceOver := make(chan struct{})
 	grace := func(ctx context.Context) (context.Context, context.CancelFunc) {
 		bounded, cancel := context.WithCancel(ctx)
@@ -224,60 +150,130 @@ func TestACloseLetsTheHomeGoThoughTheRemindersWait(t *testing.T) {
 		}()
 		return bounded, cancel
 	}
-	e, err := compose.OpenOnce(ctx, compose.Options{Plan: "open", Platform: services, CloseGrace: grace}, home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { close(held) })
-	owner, err := client.Over(ctx, e.OwnerPipe(ctx))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if end, err := owner.Run(ctx, protocol.CommandRequest{Command: "sync.reminders_again"}, nil); err != nil || end.Type != protocol.TypeResult {
-		t.Fatalf("sync.reminders_again: %+v %v", end, err)
-	}
-	wait.Recv(t, "a reminder handed over", entered)
-	owner.Close()
-	close(graceOver)
-	wait.Returns(t, "the close, the system holding a reminder", e.Close)
-	again, err := compose.OpenOnce(ctx, compose.Options{Plan: "open", Platform: fake.Services()}, home)
-	if err != nil {
-		t.Fatalf("the home after the close: %v", err)
-	}
-	again.Close()
-}
-
-// A background pass asked of a running engine is refused at once, whatever reminders are being
-// handed over meanwhile (#178).
-func TestABackgroundPassOnARunningEngineIsRefusedAtOnce(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	home, account := remindersHome(t, time.Now(), 0)
-	held := make(chan struct{})
-	notifier := &fake.Notifier{Before: func(op, _ string) {
-		if op == "schedule" {
-			<-held
-		}
-	}}
-	services := fake.Services()
-	services.Notify = notifier
-	e, err := compose.Start(ctx, compose.Options{Plan: "open", Platform: services}, home)
+	e, err := compose.OpenOnce(ctx, compose.Options{Plan: "open", Platform: services, CloseGrace: grace,
+		Now: func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }}, home)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(e.Close)
-	t.Cleanup(func() { close(held) })
 	owner, err := client.Over(ctx, e.OwnerPipe(ctx))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer owner.Close()
-	if end, err := owner.Run(ctx, protocol.CommandRequest{Command: "sync.reminders_again"}, nil); err != nil || end.Type != protocol.TypeResult {
-		t.Fatalf("sync.reminders_again: %+v %v", end, err)
+	t.Cleanup(func() { _ = owner.Close() })
+	again := func(t *testing.T) {
+		t.Helper()
+		if end, err := owner.Run(wait.Context(t), protocol.CommandRequest{Command: "sync.reminders_again"}, nil); err != nil || end.Type != protocol.TypeResult {
+			t.Fatalf("sync.reminders_again: %+v %v", end, err)
+		}
 	}
-	// Its deadline is far past the test's wait: refused at once, or the wait runs out.
-	wait.Returns(t, "the refusal", func() { _, err = e.RefreshAccount(ctx, account, time.Now().Add(time.Hour)) })
-	if !errors.Is(err, mail.ErrRunning) {
-		t.Fatalf("a pass on a running engine: %v", err)
+
+	if !t.Run("the plan follows the engine's clock: a reminder past on it is not handed over, one ahead of it is", func(t *testing.T) {
+		again(t)
+		if err := e.SettleReminders(wait.Context(t)); err != nil {
+			t.Fatal(err)
+		}
+		var titles []string
+		for _, r := range notifier.Pending() {
+			titles = append(titles, r.Title)
+		}
+		slices.Sort(titles)
+		if !slices.Equal(titles, []string{"Ahead on both"}) {
+			t.Fatalf("handed %v, want only the one ahead of the engine's clock", titles)
+		}
+		offset.Store(0)
+	}) {
+		return
 	}
+
+	if !t.Run("a reminder asked for just before the app goes to the background is handed over before the suspension returns", func(t *testing.T) {
+		before := scheduled(notifier)
+		release := gate.arm()
+		t.Cleanup(release)
+		again(t)
+		wait.Recv(t, "the first reminder handed over", gate.entered)
+		type suspended struct {
+			err    error
+			handed int
+		}
+		returned := make(chan suspended, 1)
+		go func() {
+			err := e.Suspend(wait.Context(t))
+			returned <- suspended{err, scheduled(notifier) - before}
+		}()
+		wait.Until(t, "the suspension to wait for the reminders", func() bool { return e.RemindersSettling() == 1 })
+		release()
+		got := wait.Recv(t, "the suspension", returned)
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		if got.handed != 2 || len(notifier.Pending()) != 2 {
+			t.Fatalf("%d reminders handed over before the suspend, want both", got.handed)
+		}
+		if err := e.Resume(wait.Context(t)); err != nil {
+			t.Fatal(err)
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a background pass ends at its deadline though the reminders it waits for are not all handed over", func(t *testing.T) {
+		release := gate.arm()
+		t.Cleanup(release)
+		again(t)
+		wait.Recv(t, "a reminder handed over", gate.entered)
+		wait.Returns(t, "the pass, past its deadline", func() { _, _ = e.RefreshAccount(ctx, account, time.Now()) })
+		release()
+	}) {
+		return
+	}
+
+	if !t.Run("a pass asked of a running engine is refused at once, whatever reminders are being handed over", func(t *testing.T) {
+		running, err := compose.Start(ctx, compose.Options{Plan: "open", Platform: services}, mustRemindersHome(t, real))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(running.Close)
+		release := gate.arm()
+		t.Cleanup(release)
+		c, err := client.Over(ctx, running.OwnerPipe(ctx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		if end, err := c.Run(ctx, protocol.CommandRequest{Command: "sync.reminders_again"}, nil); err != nil || end.Type != protocol.TypeResult {
+			t.Fatalf("sync.reminders_again: %+v %v", end, err)
+		}
+		// Its deadline is far past the test's wait: refused at once, or the wait runs out.
+		wait.Returns(t, "the refusal", func() { _, err = running.RefreshAccount(ctx, account, time.Now().Add(time.Hour)) })
+		if !errors.Is(err, mail.ErrRunning) {
+			t.Fatalf("a pass on a running engine: %v", err)
+		}
+		release()
+	}) {
+		return
+	}
+
+	t.Run("a close lets the home go though the system holds a reminder being handed over", func(t *testing.T) {
+		release := gate.arm()
+		t.Cleanup(release)
+		again(t)
+		wait.Recv(t, "a reminder handed over", gate.entered)
+		_ = owner.Close()
+		close(graceOver)
+		wait.Returns(t, "the close, the system holding a reminder", e.Close)
+		next, err := compose.OpenOnce(ctx, compose.Options{Plan: "open", Platform: fake.Services()}, home)
+		if err != nil {
+			t.Fatalf("the home after the close: %v", err)
+		}
+		next.Close()
+		release()
+	})
+}
+
+// mustRemindersHome is a second home of two events, its account's id not needed.
+func mustRemindersHome(t *testing.T, real time.Time) string {
+	t.Helper()
+	home, _ := remindersHome(t, real, 0)
+	return home
 }

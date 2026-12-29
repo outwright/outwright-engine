@@ -35,6 +35,14 @@ type Rest struct {
 // bulkPage is how many rows one read of a rest gives; the rest reads the next page below it.
 var bulkPage = maxRows * 10
 
+// BulkPageRows is how many rows one read of a rest gives.
+func (s *Store) BulkPageRows() int {
+	if s.pool.BulkPage > 0 {
+		return s.pool.BulkPage
+	}
+	return bulkPage
+}
+
 // OweRest keeps a rest as owed, and answers its id.
 func (s *Store) OweRest(ctx context.Context, r Rest) (int64, error) {
 	var id int64
@@ -52,7 +60,7 @@ func (s *Store) OweRest(ctx context.Context, r Rest) (int64, error) {
 
 // OwedRests is every rest owed, the oldest first (at most maxRows).
 func (s *Store) OwedRests(ctx context.Context) ([]Rest, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, kind, folder, held, sender, class FROM owed_rest ORDER BY id LIMIT ?`, maxRows)
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT id, kind, folder, held, sender, class FROM owed_rest ORDER BY id LIMIT ?`, maxRows)
 	if err != nil {
 		return nil, wrap("owed rests", err)
 	}
@@ -81,17 +89,17 @@ func (s *Store) RestPaid(ctx context.Context, id int64) error {
 // id below, the newest first, at most limit (and at most bulkPage): the next page of a mark all
 // read's rest, whose next page is below the last id of this one.
 func (s *Store) UnreadHeld(ctx context.Context, folder model.FolderID, below model.MessageID, limit int) ([]model.MessageID, error) {
-	most := clampLimit(limit, bulkPage)
+	most := clampLimit(limit, s.BulkPageRows())
 	if most == 0 || below <= 0 {
 		return nil, nil
 	}
-	q, args := `SELECT id FROM message WHERE id < ? AND is_read = 0 AND folder IN (SELECT id FROM folder WHERE kind = 'inbox' AND account NOT IN `+leavingAccounts+`)
+	q, args := `SELECT id FROM message WHERE id < ? AND is_read = 0 AND folder IN (SELECT id FROM folder WHERE kind = 'inbox' AND account NOT IN `+hiddenAccounts+`)
 		ORDER BY id DESC LIMIT ?`, []any{int64(min(below, math.MaxInt64))}
 	if folder != 0 {
 		q, args = `SELECT id FROM message WHERE id < ? AND is_read = 0 AND folder = ? ORDER BY id DESC LIMIT ?`,
 			[]any{int64(below), int64(folder)}
 	}
-	ids, err := messageIDs(ctx, s.db, q, append(args, most)...)
+	ids, err := messageIDs(ctx, s.readDB(ctx), q, append(args, most)...)
 	return ids, wrap("unread held", err)
 }
 
@@ -123,8 +131,8 @@ func (s *Store) allIDs(ctx context.Context, op, query string, args ...any) ([]mo
 func (s *Store) eachPage(ctx context.Context, op, query string, args []any, do func(ids []int64) error) error {
 	after := int64(math.MinInt64)
 	for {
-		rows, err := s.db.QueryContext(ctx, `SELECT id FROM (`+query+`) WHERE id > ? ORDER BY id LIMIT ?`,
-			append(append([]any(nil), args...), after, bulkPage)...)
+		rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT id FROM (`+query+`) WHERE id > ? ORDER BY id LIMIT ?`,
+			append(append([]any(nil), args...), after, s.BulkPageRows())...)
 		if err != nil {
 			return wrap(op, err)
 		}
@@ -147,7 +155,7 @@ func (s *Store) eachPage(ctx context.Context, op, query string, args []any, do f
 		if err := do(ids); err != nil {
 			return err
 		}
-		if len(ids) < bulkPage {
+		if len(ids) < s.BulkPageRows() {
 			return nil
 		}
 		after = ids[len(ids)-1]

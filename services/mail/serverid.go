@@ -7,6 +7,7 @@ import (
 	"context"
 
 	"github.com/outwright/outwright-engine/adapters/imap"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/accounts"
 )
@@ -50,7 +51,7 @@ func (s *JMAPSyncer) ServerID(ctx context.Context) (map[string]string, error) {
 	if !ok {
 		return nil, &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind: imap.KindNet, Net: accounts.ErrUnknownSecurity}}
 	}
-	c, err := imap.Connect(ctx, at, s.accounts.TLS)
+	c, err := imap.Connect(retry.WithAccount(ctx, string(a.ID)), at, s.accounts.TLS)
 	if err != nil {
 		return nil, imapErr(err)
 	}

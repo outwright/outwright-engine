@@ -149,7 +149,7 @@ func classOf(ctx context.Context) writeClass {
 }
 
 // checkpointEvery is how many writes go by between the store's own checkpoints.
-var checkpointEvery int64 = 1000
+const checkpointEvery int64 = 1000
 
 // walLimit is the log's size past which the store's own checkpoint runs sooner than
 // checkpointEvery writes: SQLite's own, which runs inside the commit that passes 1,000 pages (and
@@ -159,6 +159,9 @@ const walLimit = 4 << 20
 // checkpointWait is how long the store's own checkpoint waits for the reads under way to move on
 // before it leaves the log for the next one.
 const checkpointWait = 100
+
+// checkpointTime is the longest a write's checkpoints may take, whatever the connections' waits.
+const checkpointTime = 30 * time.Second
 
 // leave gives up the store's write gate after a write of class c. Every checkpointEvery writes, or
 // once the log has passed walLimit, a write of the background's copies the write-ahead log into
@@ -173,14 +176,16 @@ const checkpointWait = 100
 func (s *Store) leave(c writeClass) {
 	n := s.sinceCheckpoint.Add(1)
 	s.gate.leave()
-	if c == classFirst || n < checkpointEvery && s.walGrown() < s.walLimit {
+	if c == classFirst || n < s.checkpointEvery && s.walGrown() < s.walLimit {
 		return
 	}
 	s.sinceCheckpoint.Store(0)
 	s.checkpoints.Add(1)
-	_ = s.checkpoint(context.Background(), `PASSIVE`)
+	ctx, cancel := context.WithTimeout(context.Background(), checkpointTime)
+	defer cancel()
+	_ = s.checkpoint(ctx, `PASSIVE`)
 	if s.gate.tryEnter() {
-		_ = s.checkpoint(context.Background(), `TRUNCATE`)
+		_ = s.checkpoint(ctx, `TRUNCATE`)
 		s.gate.leave()
 	}
 	s.walLeft.Store(s.walBytes())
@@ -327,8 +332,22 @@ func (s *Store) WatchGate(watch func(GateEvent)) {
 	s.watch.Store(&watch)
 }
 
+// WatchReads has watch told of every read beside the write gate (by its op) as it begins, before it
+// reads, for a test that holds a read; nil stops it.
+func (s *Store) WatchReads(watch func(op string)) {
+	if watch == nil {
+		s.reads.Store(nil)
+		return
+	}
+	s.reads.Store(&watch)
+}
+
 // GateWaiters is how many writes wait for the write gate now, for a test that orders writes.
 func (s *Store) GateWaiters() int { return s.gate.waiters(classUpkeep) }
+
+// OwnerWaiting is whether a write of the owner's (OwnerFirst) waits for the write gate now, for a
+// test that orders writes: another write may wait there too.
+func (s *Store) OwnerWaiting() bool { return s.gate.waiters(classFirst) > 0 }
 
 // tell tells the gate's watch of e, when one is set.
 func (s *Store) tell(e GateEvent) {

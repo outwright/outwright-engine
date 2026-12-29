@@ -42,7 +42,7 @@ var (
 var ours = []error{
 	ErrNoSuchAccount, ErrNoSuchFolder, ErrNoSuchMessage, ErrNoSuchAction, ErrNoSuchCalendar, ErrNoSuchEvent,
 	ErrNoSuchAddressBook, ErrNoSuchContact, ErrNoCalDAV, ErrNoCardDAV, ErrReadOnly, ErrReadOnlyAddressBook,
-	ErrUnreadableEvent, ErrUnreadableContact, ErrPictureSendersFull, ErrNoSuchMode,
+	ErrUnreadableEvent, ErrUnreadableContact, ErrPictureSendersFull, ErrNoSuchMode, ErrUnsentWork, ErrAccountOff,
 }
 
 // Most rows any one read gives, whatever limit is asked.
@@ -241,7 +241,7 @@ func (s *Store) writeTxOn(ctx context.Context, op string, unkeyed bool, body fun
 	}
 	if err := body(tx); err != nil {
 		_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
-		if isOurs(err) {
+		if err := offRaised(err); isOurs(err) {
 			return err
 		}
 		return fmt.Errorf("store: %s: %w", op, err)

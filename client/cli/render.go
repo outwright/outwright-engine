@@ -68,6 +68,26 @@ func (r renderer) progress(e protocol.Event) {
 	if e.Note != "" {
 		fmt.Fprintln(r.err, "…", e.Note)
 	}
+	// A move's confirmation code, and a page to approve the other device's sign-in on, are shown
+	// under the note.
+	var step struct {
+		Step     string `json:"step"`
+		Code     string `json:"code"`
+		URI      string `json:"uri"`
+		UserCode string `json:"userCode"`
+	}
+	if len(e.Payload) == 0 || json.Unmarshal(e.Payload, &step) != nil {
+		return
+	}
+	switch {
+	case step.Step == "confirm" && step.Code != "":
+		fmt.Fprintln(r.err, "   ", oneLine(step.Code))
+	case step.Step == "approve" && step.URI != "":
+		fmt.Fprintln(r.err, "   ", oneLine(step.URI))
+		if step.UserCode != "" {
+			fmt.Fprintln(r.err, "   ", oneLine(step.UserCode))
+		}
+	}
 }
 
 func (r renderer) end(e protocol.Event) int {

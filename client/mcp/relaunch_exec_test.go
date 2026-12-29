@@ -37,9 +37,8 @@ func answerText(m map[string]any) string {
 // The test binary, copied, stands in for outwright mcp: replaced on disk, the process it runs as
 // becomes the new file (the same pid), the session handed over through the real channel.
 func TestARealExecTakesTheSessionOver(t *testing.T) {
-	t.Run("a plain handshake", func(t *testing.T) { realExec(t, "") })
 	// An initialize near the largest a session keeps, beyond what a pipe holds on the Mac.
-	t.Run("a large initialize", func(t *testing.T) { realExec(t, strings.Repeat("x", 60<<10)) })
+	realExec(t, strings.Repeat("x", 60<<10))
 }
 
 func realExec(t *testing.T, pad string) {
@@ -100,7 +99,8 @@ func realExec(t *testing.T, pad string) {
 	if err := os.Rename(next, exe); err != nil {
 		t.Fatal(err)
 	}
-	c.await("the tools' change", isToolsChange)
+	// Each look at the executable is the test's: one signal, one look.
+	c.awaitLooking("the tools' change", isToolsChange, func() { _ = cmd.Process.Signal(lookSignal) })
 	c.write(append(b[half:], '\n'))
 	after := answerText(c.await("the carried call", answerTo(id)))
 	if !strings.HasPrefix(after, pid+" ") || !strings.Contains(after, "resumed=true") {

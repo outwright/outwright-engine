@@ -13,10 +13,15 @@ var (
 	ErrLimit       = errors.New("relay: subscription limit reached")
 	ErrRateLimited = errors.New("relay: rate limited")
 	ErrMalformed   = errors.New("relay: malformed answer")
-	ErrTransport   = errors.New("relay: unreachable")
-	ErrCrypto      = errors.New("relay: push cryptography failed")
-	ErrAttest      = errors.New("relay: device attestation failed")
-	ErrTimeout     = errors.New("relay: timed out")
+	// ErrNotSent is a request refused here before anything was sent (an id or a path that is no
+	// base64url segment, a request that cannot be built): no answer of the relay's, so never its
+	// fault.
+	ErrNotSent   = errors.New("relay: the request was not sent")
+	ErrTransport = errors.New("relay: unreachable")
+	ErrCrypto    = errors.New("relay: push cryptography failed")
+	// ErrRefused is the relay's 403, or its 401 of the app's proof (DPoP): it does not take the app.
+	ErrRefused = errors.New("relay: the app was refused")
+	ErrTimeout = errors.New("relay: timed out")
 )
 
 // HTTPError is a status the relay answered that no other error names.

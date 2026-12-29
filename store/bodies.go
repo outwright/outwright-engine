@@ -174,18 +174,18 @@ func putSealedBody(ctx context.Context, tx execer, id int64, sealed []byte) erro
 // finds its pages read already and holds the store only to write: the group reads them again in
 // its transaction, so a row changed or gone meanwhile is moved as it is then.
 func (s *Store) warmMove(ctx context.Context) error {
-	r, err := fillRangeOf(ctx, s.db, fillBodies)
+	r, err := fillRangeOf(ctx, s.readDB(ctx), fillBodies)
 	if err != nil || r.done {
 		return err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT body, header, sealed_body FROM message WHERE id < ? ORDER BY id DESC LIMIT ?`,
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT body, header, sealed_body FROM message WHERE id < ? ORDER BY id DESC LIMIT ?`,
 		r.at, moveBatch)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	var bytes int
-	for rows.Next() && bytes <= moveBytes {
+	for rows.Next() && bytes <= s.moveBytes {
 		var body, header, sealed sql.RawBytes
 		if err := rows.Scan(&body, &header, &sealed); err != nil {
 			return err
@@ -198,13 +198,13 @@ func (s *Store) warmMove(ctx context.Context) error {
 // moveBatch is how many ids a group of the move reads at a time.
 const moveBatch = 64
 
-// moveBytes is the most a group of the move carries besides its first row: a group's time is
+// moveBytes is the most a group of the move carries besides its first row (Store.moveBytes): a group's time is
 // mostly its commit writing what it moved to the log, so its bytes bound it as well as its clock.
 const moveBytes = 256 << 10
 
 // moveStep is one group of the body move, a transaction of the upkeep's class: the rows below
 // where it stopped, the newest first, each moved (moveRow), until the group has run the store's
-// moveSlice or the next row would take it past moveBytes (one row at least, so a large body ends
+// moveSlice or the next row would take it past its moveBytes (one row at least, so a large body ends
 // its group alone). Its progress is kept in the group's transaction; done is whether every row
 // held before the migration is moved.
 func (s *Store) moveStep(ctx context.Context) (bool, error) {
@@ -249,7 +249,7 @@ func (s *Store) moveStep(ctx context.Context) (bool, error) {
 				return err
 			}
 			for _, b := range batch {
-				if moved > 0 && (time.Since(started) >= s.moveSlice || bytes+b.bytes > moveBytes) {
+				if moved > 0 && (time.Since(started) >= s.moveSlice || bytes+b.bytes > int64(s.moveBytes)) {
 					_, err := tx.ExecContext(ctx, `UPDATE store_fill SET at = ? WHERE step = ?`, next, fillBodies)
 					return err
 				}

@@ -126,9 +126,9 @@ func (j *job) emitPrivate(e protocol.Event, private protocol.Secrets) {
 			w.alive()
 		}
 		if w.c == j.owner && w.session == j.ownerSession {
-			w.c.emit(context.Background(), w.session, e)
+			w.c.emit(w.c.life, w.session, e)
 		} else {
-			w.c.emit(context.Background(), w.session, hidden)
+			w.c.emit(w.c.life, w.session, hidden)
 		}
 	}
 }

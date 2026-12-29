@@ -49,13 +49,13 @@ func (c *Client) FetchBodiesWithin(ctx context.Context, uids []uint32, within in
 // fetchBodies is FetchBodies, within bytes of messages when above zero.
 func (c *Client) fetchBodies(ctx context.Context, uids []uint32, within int, each func(uid uint32, raw []byte) error) error {
 	var stopped error
-	limit := saturatingAdd(saturatingAdd(within, saturatingMul(len(uids), bodySlack)), bodySlackPerSet)
+	limit := saturatingAdd(saturatingAdd(within, saturatingMul(len(uids), bodySlack)), c.timing.setSlackBytes())
 	if within <= 0 {
 		limit = saturatingMul(len(uids), maxLiteral+bodySlack)
 	}
 	read := 0
 	err := c.perform(ctx, func() error {
-		for _, chunk := range chunks(uids, fetchChunk) {
+		for _, chunk := range chunks(uids, c.timing.fetchChunkSize()) {
 			wanted := uidSetOf(chunk)
 			done, err := c.executeEach(func(r response, n int) bool {
 				read = saturatingAdd(read, n)
@@ -65,7 +65,7 @@ func (c *Client) fetchBodies(ctx context.Context, uids []uint32, within int, eac
 					stopped = each(uid, raw)
 				}
 				// Stopped with much of the set still to come: the connection goes, the rest unread.
-				return stopped != nil && within > 0 && limit-read > drainBytes
+				return stopped != nil && within > 0 && limit-read > c.timing.drainBytes()
 			}, streamLimit{bytes: limit - read, answers: answersFor(len(chunk))}, word("UID FETCH"), word(uidSetText(chunk)), word("(UID BODY.PEEK[])"))
 			if errors.Is(err, errCut) {
 				return nil

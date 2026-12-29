@@ -32,12 +32,14 @@ const (
 )
 
 // Entry is one entry of diagnostics.journal: when, whose, what (mail, calendar, contacts or send),
-// its failure's code ("" when it worked) and whether that failure is worth another try.
+// its failure's code ("" when it worked) and class (model.FailureClass), and whether that failure is
+// worth another try (its class passing; kept for clients that read no class).
 type Entry struct {
 	Time      string `json:"time"`
 	Account   string `json:"account"`
 	Area      string `json:"area"`
 	Code      string `json:"code"`
+	Class     string `json:"class,omitempty"`
 	Retryable bool   `json:"retryable"`
 }
 
@@ -51,20 +53,33 @@ type ExportAnswer struct {
 	Archive string `json:"archive"`
 }
 
+// Limits are the page sizes of diagnostics.journal: a page without a limit shows Default entries and
+// no page shows more than Max. Zero is the default of each (100 and 1,000).
+type Limits struct{ Default, Max int }
+
 // Commands is diagnostics.journal and diagnostics.export on the journal (nil: they fail).
-func Commands(src Source) []commands.Spec {
+func Commands(src Source) []commands.Spec { return CommandsWith(src, Limits{}) }
+
+// CommandsWith is Commands with page sizes of its own.
+func CommandsWith(src Source, limits Limits) []commands.Spec {
+	if limits.Default <= 0 {
+		limits.Default = defaultLimit
+	}
+	if limits.Max <= 0 {
+		limits.Max = maxLimit
+	}
 	return []commands.Spec{
 		{
 			Command: protocol.Command{
 				Name: "diagnostics.journal", Title: "Read the diagnostics journal", Group: group,
 				Summary: "Show the log of your accounts' recent syncs and sends, newest first, and what went wrong.",
 				Class:   protocol.ClassRead, Read: true,
-				Params: []protocol.Param{{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(defaultLimit),
-					Help: "How many entries a page shows, up to 1000"}},
-				Trusted: []string{"time", "account", "area", "code", "retryable"},
+				Params: []protocol.Param{{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(limits.Default),
+					Help: "How many entries a page shows, up to " + strconv.Itoa(limits.Max)}},
+				Trusted: []string{"time", "account", "area", "code", "class", "retryable"},
 			},
 			Run: func(ctx context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {
-				return journal(ctx, src, req)
+				return journal(ctx, src, req, limits.Max)
 			},
 		},
 		{
@@ -110,7 +125,7 @@ func readCursor(s string) (journalCursor, error) {
 	return c, nil
 }
 
-func journal(ctx context.Context, src Source, req commands.Request) (commands.Result, error) {
+func journal(ctx context.Context, src Source, req commands.Request, most int) (commands.Result, error) {
 	if src == nil {
 		return commands.Result{}, errNoJournal
 	}
@@ -123,7 +138,7 @@ func journal(ctx context.Context, src Source, req commands.Request) (commands.Re
 	} else {
 		cur.Limit, _ = strconv.Atoi(req.Params["limit"])
 	}
-	cur.Limit = max(1, min(cur.Limit, maxLimit))
+	cur.Limit = max(1, min(cur.Limit, most))
 	// One more than the page, to tell whether more remain.
 	list, err := src.Entries(ctx, cur.Before, cur.Limit+1)
 	if err != nil {
@@ -138,7 +153,7 @@ func journal(ctx context.Context, src Source, req commands.Request) (commands.Re
 	answer := JournalAnswer{Entries: make([]Entry, 0, len(list))}
 	for _, e := range list {
 		answer.Entries = append(answer.Entries, Entry{Time: e.Time.UTC().Format(time.RFC3339), Account: string(e.Account),
-			Area: e.Area, Code: e.Code, Retryable: e.Retryable})
+			Area: e.Area, Code: e.Code, Class: string(e.Class), Retryable: e.Class.Retryable()})
 	}
 	res.Payload = answer
 	res.Answer = strconv.Itoa(len(answer.Entries)) + " entries."

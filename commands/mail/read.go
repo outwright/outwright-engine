@@ -43,6 +43,19 @@ type Deps struct {
 	Transfers *transfer.Transfers
 	// Notices is where mail.new_notices claims new mail; nil answers none.
 	Notices Notices
+	// Push is told when a folder's alerts change; nil: this build has no push.
+	Push AlertsTeller
+	// Limits are the sizes of a page; zero is today's.
+	Limits Limits
+}
+
+// Limits are the most messages a page shows: a search's page is SearchDefault when it asks for
+// none and at most SearchMax (20 and 100), a list's ListDefault and at most ListMax (50 and 200).
+type Limits struct{ SearchDefault, SearchMax, ListDefault, ListMax int }
+
+// AlertsTeller is push, told in the background that an account's alerting folders changed.
+type AlertsTeller interface {
+	TellAlerts(account model.AccountID)
 }
 
 // Locale is the system's locale in BCP 47 (platform.Locale).
@@ -97,7 +110,7 @@ func Read(d Deps) []commands.Spec {
 				Params: append([]protocol.Param{
 					{Name: "query", Kind: protocol.KindQuery, Grammar: mailservice.QueryGrammar, Positional: 1,
 						Help: "What to look for, such as from:bo invoice is:unread"},
-					{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(defaultLimit),
+					{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(d.limits().SearchDefault),
 						Help: "How many messages a page shows, up to 100"},
 					{Name: "server", Kind: protocol.KindBool, CLIName: "on-server",
 						Help: "Search the mail servers too, for older mail not kept here yet"},
@@ -176,6 +189,11 @@ func (d Deps) attached(ctx context.Context, req commands.Request, sink commands.
 	if !row.HasBody {
 		// The whole message comes from its server first, as for mail.attachment: said at once.
 		sink.Progress("Fetching the message from its server.")
+		if r, ok := sink.(commands.Reporter); ok {
+			if m, ok := d.rowOnly(ctx, row, d.folderNames(ctx)); ok {
+				r.Report("The message's row is held; its body is on its way.", ReadAnswer{Messages: []Message{m}})
+			}
+		}
 	}
 	started := time.Now()
 	o, err := d.Mail.OpenAttached(ctx, id, path)
@@ -234,8 +252,15 @@ func (d Deps) folders(ctx context.Context, req commands.Request, _ commands.Sink
 		if err != nil {
 			return commands.Result{}, failure(err)
 		}
+		// One turned off on this device shows nowhere here.
+		off, err := d.Mail.OffAccounts(ctx)
+		if err != nil {
+			return commands.Result{}, failure(err)
+		}
 		for _, a := range list {
-			accounts = append(accounts, a.ID)
+			if !off[a.ID] {
+				accounts = append(accounts, a.ID)
+			}
 		}
 	}
 	answer := FoldersAnswer{Folders: []FolderRow{}}
@@ -302,7 +327,7 @@ func (d Deps) search(ctx context.Context, req commands.Request, sink commands.Si
 		}
 		from = mailservice.Page{Date: time.Unix(0, cur.Date), ID: model.MessageID(cur.ID)}
 	}
-	cur.Limit = max(1, min(cur.Limit, maxLimit))
+	cur.Limit = max(1, min(cur.Limit, d.limits().SearchMax))
 	var ask searchAsk
 	if cur.Ask != nil {
 		ask = *cur.Ask
@@ -481,6 +506,9 @@ func (d Deps) read(ctx context.Context, req commands.Request, sink commands.Sink
 		}
 		m.PicturesAddress, m.PicturesDomain = mailservice.PictureChoices(o, model.FolderKind(m.FolderKind))
 		m.PicturesAddressShown, m.PicturesDomainShown = shownUnlessKey(m.PicturesAddress), shownUnlessKey(m.PicturesDomain)
+		if m.Unsubscribe, err = d.unsubscribeOf(ctx, o, model.FolderKind(m.FolderKind)); err != nil {
+			return failure(err)
+		}
 		messages[i], read[i] = m, true
 		return nil
 	}
@@ -494,7 +522,12 @@ func (d Deps) read(ctx context.Context, req commands.Request, sink commands.Sink
 			held.Messages = append(held.Messages, messages[i])
 		}
 	}
-	if r, ok := sink.(commands.Reporter); ok && len(held.Messages) > 0 && len(held.Messages) < len(rows) {
+	if r, ok := sink.(commands.Reporter); ok && len(rows) == 1 && !rows[0].HasBody {
+		// One message whose body is not held: its row is told at once, the body follows as the answer.
+		if m, ok := d.rowOnly(ctx, rows[0], names); ok {
+			r.Report("The message's row is held; its body is on its way.", ReadAnswer{Messages: []Message{m}})
+		}
+	} else if ok && len(held.Messages) > 0 && len(held.Messages) < len(rows) {
 		r.Report(count(len(held.Messages), "message")+" held; the others are on their way.", held)
 	}
 	for i := range rows {
@@ -506,6 +539,15 @@ func (d Deps) read(ctx context.Context, req commands.Request, sink commands.Sink
 	}
 	answer := ReadAnswer{Messages: messages}
 	return commands.Result{Payload: answer, Answer: count(len(answer.Messages), "message"), Log: readLog(rows, fetched, took, wait)}, nil
+}
+
+// rowOnly is a message as its row holds it, with no body, for a client to show while the body comes.
+func (d Deps) rowOnly(ctx context.Context, row model.MessageRow, names *folderNames) (Message, bool) {
+	first, err := d.Mail.ThreadFirst(ctx, row)
+	if err != nil {
+		return Message{}, false
+	}
+	return message(mailservice.Opened{Row: row}, first, names), true
 }
 
 // readLog is what mail.read adds to its log line: the account of what was read (its id), whether
@@ -605,7 +647,7 @@ func failure(err error) error {
 		errors.Is(err, mailservice.ErrNoSuchPart), errors.Is(err, mailservice.ErrNoSuchFolder):
 		return commands.Fail(protocol.CodeNotFound, "there is no such message, folder, account or attachment")
 	case errors.Is(err, mailservice.ErrNoPassword), errors.Is(err, mailservice.ErrNeedsSignIn):
-		return commands.Fail(protocol.CodeSignInNeeded, "the account needs you to sign in again")
+		return commands.Fail(protocol.CodeSignInNeeded, "the account needs you to sign in")
 	case errors.As(err, &se) && (se.Kind == mailservice.KindIMAP || se.Kind == mailservice.KindSMTP || se.Kind == mailservice.KindGraph):
 		detail, _ := json.Marshal(map[string]string{"detail": se.Code()})
 		return &commands.Failure{Code: protocol.CodeServerFailed, Msg: serverWords(se.Code()), Payload: detail}
@@ -661,4 +703,18 @@ func noun(n int, what string) string {
 		return "1 " + what
 	}
 	return strconv.Itoa(n) + " " + what + "s"
+}
+
+// limits are the page sizes with today's for each one left zero.
+func (d Deps) limits() Limits {
+	l := d.Limits
+	for _, v := range []struct {
+		to *int
+		is int
+	}{{&l.SearchDefault, defaultLimit}, {&l.SearchMax, maxLimit}, {&l.ListDefault, defaultListLimit}, {&l.ListMax, maxListLimit}} {
+		if *v.to <= 0 {
+			*v.to = v.is
+		}
+	}
+	return l
 }

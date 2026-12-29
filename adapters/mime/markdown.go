@@ -4,6 +4,7 @@
 package mime
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/JohannesKaufmann/dom"
@@ -36,6 +37,7 @@ func markdown(body string, escaped bool) (md string) {
 	unescapeAngles(conv)
 	conv.Register.RendererFor("img", converter.TagTypeInline, pictureAsAltText, converter.PriorityEarly)
 	conv.Register.RendererFor("tr", converter.TagTypeBlock, rowAsLine, converter.PriorityEarly)
+	conv.Register.RendererFor("blockquote", converter.TagTypeBlock, indentAsBlock, converter.PriorityEarly)
 	for _, cell := range []string{"td", "th"} {
 		conv.Register.RendererFor(cell, converter.TagTypeInline, cellSpaced, converter.PriorityEarly)
 	}
@@ -81,6 +83,22 @@ func pictureAsAltText(_ converter.Context, w converter.Writer, n *html.Node) con
 	if alt := strings.Join(strings.Fields(dom.GetAttributeOr(n, "alt", "")), " "); alt != "" {
 		_, _ = w.WriteString(alt)
 	}
+	return converter.RenderSuccess
+}
+
+// indentBorder is the border an indent written by a compose editor (WebKit's indent) has: none.
+var indentBorder = regexp.MustCompile(`border:\s*none`)
+
+// indentAsBlock writes an indent as its lines, with no quote's marker: an indent is a blockquote
+// with a margin and no border, as WebKit's indent writes it. Any other blockquote is a quote.
+func indentAsBlock(ctx converter.Context, w converter.Writer, n *html.Node) converter.RenderStatus {
+	style := strings.ToLower(dom.GetAttributeOr(n, "style", ""))
+	if dom.GetAttributeOr(n, "type", "") == "cite" || !indentBorder.MatchString(style) || !strings.Contains(style, "margin") {
+		return converter.RenderTryNext
+	}
+	_, _ = w.WriteString("\n\n")
+	ctx.RenderChildNodes(ctx, w, n)
+	_, _ = w.WriteString("\n\n")
 	return converter.RenderSuccess
 }
 

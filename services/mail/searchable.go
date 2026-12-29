@@ -26,14 +26,14 @@ func awaitingAhead(ctx context.Context, st *store.Store, folder model.Folder, no
 	if slices.Contains([]model.FolderKind{model.FolderJunk, model.FolderTrash, model.FolderDrafts}, folder.Kind) {
 		return nil
 	}
-	settings, err := st.FetchAhead(ctx)
+	settings, err := st.FetchAhead(ctx, folder.Account)
 	if err != nil || !settings.On {
 		return nil
 	}
 	if mode, err := st.FolderSyncMode(ctx, folder.ID); err != nil || mode != store.ModeKept {
 		return nil
 	}
-	since, latest, most := now.Add(-syncWindow(ctx, st)), now.Add(store.DatedAhead), int64(settings.MessageMB)<<20
+	since, latest, most := now.Add(-syncWindow(ctx, st, folder.Account)), now.Add(store.DatedAhead), int64(settings.MessageMB)<<20
 	return func(r model.MessageRow) bool {
 		return r.UID > 0 && !r.Date.Before(since) && !r.Date.After(latest) && int64(r.Size) <= most
 	}
@@ -58,10 +58,10 @@ func (c *Coordinator) SettleSearch(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	settings, ok := c.aheadNow(ctx)
 	now := c.cfg.Now()
-	since := now.Add(-syncWindow(ctx, c.cfg.Store))
 	for _, a := range accounts {
+		settings, ok := c.aheadNow(ctx, a.ID)
+		since := now.Add(-syncWindow(ctx, c.cfg.Store, a.ID))
 		c.settleWaiting(ctx, a, store.WaitingRule{Since: since, Now: now, CapMB: settings.MessageMB, All: !ok,
 			Refused: c.refusedIDs(a.ID)})
 	}

@@ -52,7 +52,12 @@ type Transfers struct {
 	bytes, downloads int
 	now              func() time.Time
 	timer            *time.Timer
+	// limits are the bounds above; New sets today's, a test sets small ones.
+	limits limits
 }
+
+// limits are maxHeld, maxHeldBytes, maxUploads and maxUploadBytes.
+type limits struct{ held, heldBytes, uploads, uploadBytes int }
 
 type file struct {
 	data     []byte
@@ -68,7 +73,8 @@ var errUploadsFull = commands.Fail(protocol.CodeTooLarge, "the uploads under way
 
 // New is an empty set of transfers.
 func New() *Transfers {
-	return &Transfers{held: map[string]*file{}, now: time.Now}
+	return &Transfers{held: map[string]*file{}, now: time.Now,
+		limits: limits{held: maxHeld, heldBytes: maxHeldBytes, uploads: maxUploads, uploadBytes: maxUploadBytes}}
 }
 
 // Offer holds data as a download and answers its token, ending the oldest downloads to make
@@ -77,7 +83,7 @@ func (ts *Transfers) Offer(data []byte) string {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	ts.evict()
-	for ts.downloads > 0 && (ts.downloads >= maxHeld || ts.bytes+len(data) > maxHeldBytes) {
+	for ts.downloads > 0 && (ts.downloads >= ts.limits.held || ts.bytes+len(data) > ts.limits.heldBytes) {
 		oldest := ""
 		for k, v := range ts.held {
 			if v.download && (oldest == "" || v.touched.Before(ts.held[oldest].touched)) {
@@ -108,7 +114,7 @@ func (ts *Transfers) begin(conn string, size int) (string, error) {
 			sizes += f.size
 		}
 	}
-	if count >= maxHeld || sizes+size > maxHeldBytes || all >= maxUploads || allSizes+size > maxUploadBytes {
+	if count >= ts.limits.held || sizes+size > ts.limits.heldBytes || all >= ts.limits.uploads || allSizes+size > ts.limits.uploadBytes {
 		return "", errUploadsFull
 	}
 	return ts.hold(&file{size: size, conn: conn}), nil

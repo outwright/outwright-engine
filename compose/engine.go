@@ -4,6 +4,7 @@
 package compose
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,24 +14,26 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/outwright/outwright-engine/adapters/httpx"
 	"github.com/outwright/outwright-engine/adapters/mime"
 	"github.com/outwright/outwright-engine/adapters/relay"
 	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/commands"
 	"github.com/outwright/outwright-engine/commands/settings"
+	"github.com/outwright/outwright-engine/commands/transfer"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/platform"
 	"github.com/outwright/outwright-engine/platform/fake"
 	"github.com/outwright/outwright-engine/protocol"
 	"github.com/outwright/outwright-engine/services/accounts"
-	"github.com/outwright/outwright-engine/services/activity"
+	"github.com/outwright/outwright-engine/services/calendar"
 	"github.com/outwright/outwright-engine/services/davsync"
 	"github.com/outwright/outwright-engine/services/diagnostics"
+	"github.com/outwright/outwright-engine/services/fault"
 	"github.com/outwright/outwright-engine/services/mail"
 	"github.com/outwright/outwright-engine/services/notices"
 	"github.com/outwright/outwright-engine/services/push"
@@ -46,10 +49,20 @@ type Engine struct {
 	log *slog.Logger
 	// closeGrace bounds each wait of Close (Options.CloseGrace).
 	closeGrace func(context.Context) (context.Context, context.CancelFunc)
-	logFile    *logFile
+	// closeFloor is the least a suspension keeps past a deadline already reached (Options.CloseFloor).
+	closeFloor time.Duration
+	// pipeGrace bounds the last answers of an engine that closes itself (Options.PipeGrace).
+	pipeGrace func(context.Context) (context.Context, context.CancelFunc)
+	logFile   *logFile
 	// unnote takes the log away from the protocol clients' asks to wait (retry.Shared).
-	unnote      func()
-	lock        *transport.HomeLock
+	unnote func()
+	lock   *transport.HomeLock
+	// selfClose is closeSoon's once; listening is Listen called, whose caller then closes; quitting
+	// ends the pipes of a linked engine that closes itself (quit).
+	selfClose   sync.Once
+	listening   atomic.Bool
+	quitting    context.Context
+	quit        context.CancelFunc
 	db          *store.Store
 	stores      Stores
 	coordinator *mail.Coordinator
@@ -73,9 +86,16 @@ type Engine struct {
 	// home is the engine's home: the store's disk is the one it is on.
 	home string
 
+	// mu guards suspended and transit, and is held only to read or change them (and while files
+	// open again at a return): no wait of a suspension or a background refresh is made under it.
 	mu        sync.Mutex
 	suspended bool
+	// transit is the suspension or background refresh under way, nil when none: a return ends it.
+	transit   *transit
 	closeOnce sync.Once
+	// closing is called as a suspension begins to close the files, nil but in a test that holds it
+	// there.
+	closing func()
 }
 
 // quieting is a notifier whose reminders come quietly while quiet says so at their firing (the
@@ -94,6 +114,13 @@ const oneShotCacheKiB = 256
 
 // cancelGrace is how long Suspend gives the jobs it cancelled to end.
 const cancelGrace = 2 * time.Second
+
+// pipeGrace is how long a linked engine closing itself leaves its pipes open for the last
+// answers: as long as a stopping daemon gives its clients.
+const pipeGrace = 500 * time.Millisecond
+
+// readTime is how long a read of the store, made where no caller's context reaches, may take.
+const readTime = 10 * time.Second
 
 // ErrRunning is another engine holding the home: transport.ErrRunning, for whoever composes an
 // engine without speaking to the transport (the phone's binding).
@@ -118,15 +145,62 @@ func start(ctx context.Context, o Options, home string, syncing bool) (*Engine, 
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		return nil, err
 	}
-	logFile, err := openLog(filepath.Join(home, "daemon.log"), logLimit, logKeep)
-	if err != nil {
-		return nil, err
+	// The lock first: only the one engine of this home opens anything in it. A home another
+	// engine holds is left alone, its log too.
+	lock, lockErr := transport.LockHome(home)
+	if errors.Is(lockErr, transport.ErrRunning) {
+		return nil, lockErr
 	}
-	e := &Engine{logFile: logFile, log: slog.New(slog.NewJSONHandler(logFile, nil))}
-	// A server asking to wait, as the protocol clients wait it out: its command, code and wait (the
-	// log names no server).
+	// Before the log, the store or anything else of the home is opened.
+	var erased error
+	if lockErr == nil {
+		erased = o.beforeOpen(home)
+	}
+	limit := o.LogLimit
+	if limit <= 0 {
+		limit = logLimit
+	}
+	logFile, err := openLog(filepath.Join(home, "daemon.log"), limit, logKeep)
+	if err != nil {
+		if lock != nil {
+			lock.Release()
+		}
+		return nil, cmp.Or(lockErr, err)
+	}
+	e := &Engine{lock: lock, home: home, logFile: logFile, log: slog.New(slog.NewJSONHandler(logFile, nil))}
+	e.quitting, e.quit = context.WithCancel(context.WithoutCancel(ctx))
+	if lockErr != nil {
+		e.log.Error("lock", "err", lockErr.Error())
+		e.Close()
+		return nil, lockErr
+	}
+	if erased != nil {
+		e.log.Error("before open", "err", erased.Error())
+		e.Close()
+		return nil, erased
+	}
+	// The home is kept out of the device's backups, each time in case the folder was made anew:
+	// what it holds is synced again from the servers, so a backup of it only exposes the mailbox.
+	// A device that can't keep it out still opens the mailbox.
+	if b := o.Platform.Backups; b != nil {
+		if err := b.Exclude(home); err != nil {
+			e.log.Warn("home kept in backups", "error", err.Error())
+		}
+	}
+	observeWire(e)
+	// A server asking to wait, as the protocol clients wait it out: the account it was asked for,
+	// its command, code and wait, and a client giving up on the command after its tries (the log
+	// names no server).
 	e.unnote = retry.Shared.SetNoted(func(n retry.Note) {
-		e.log.Info("server asked to wait", "protocol", n.Protocol, "command", n.Command, "code", n.Code, "ms", n.Pause.Milliseconds())
+		attrs := []any{"protocol", n.Protocol, "command", n.Command, "code", n.Code}
+		if n.Account != "" {
+			attrs = append([]any{"account", n.Account}, attrs...)
+		}
+		if n.GaveUp {
+			e.log.Info("server still asks to wait, gave up", append(attrs, "tries", retry.Tries)...)
+			return
+		}
+		e.log.Info("server asked to wait", append(attrs, "ms", n.Pause.Milliseconds())...)
 	})
 	if err := e.open(ctx, o, home, syncing); err != nil {
 		e.Close()
@@ -139,23 +213,23 @@ func start(ctx context.Context, o Options, home string, syncing bool) (*Engine, 
 }
 
 func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool) error {
+	e.pipeGrace = o.PipeGrace
+	if e.pipeGrace == nil {
+		e.pipeGrace = func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, pipeGrace)
+		}
+	}
 	e.closeGrace = o.CloseGrace
+	e.closeFloor = closeFloor
+	if o.CloseFloor != nil {
+		e.closeFloor = *o.CloseFloor
+	}
 	if e.closeGrace == nil {
 		e.closeGrace = func(ctx context.Context) (context.Context, context.CancelFunc) {
 			return context.WithTimeout(ctx, cancelGrace)
 		}
 	}
 	log := e.log
-	// The lock first: only the one engine of this home opens its store.
-	lock, err := transport.LockHome(home)
-	if errors.Is(err, transport.ErrRunning) {
-		return err
-	}
-	if err != nil {
-		log.Error("lock", "err", err.Error())
-		return err
-	}
-	e.lock, e.home = lock, home
 	storePath := filepath.Join(home, "outwright.db")
 	open := func(path string) (*store.Store, error) { return store.OpenWith(path, o.storeOptions()) }
 	if !syncing {
@@ -176,13 +250,11 @@ func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool)
 		log.Warn("secrets", "store", "memory")
 		secrets = &fake.Secrets{}
 	}
-	var shared platform.Secrets
-	if h, ok := secrets.(platform.HomeSecrets); ok {
-		// Each home its own secrets: another home's engine never reads the owner's.
-		if identity := homeIdentity(home); identity != "" {
-			shared, secrets = secrets, h.ForHome(identity)
-		}
+	if l, ok := secrets.(platform.LogTaker); ok {
+		// A store that logs what it does itself (a sealing store moving values) logs here.
+		l.SetLog(log)
 	}
+	secrets, shared := homeSecrets(secrets, home)
 	if o.Sealer != nil {
 		// Before anything writes: decrypted mail is never stored decrypted.
 		db.SetSealer(o.Sealer(secrets))
@@ -201,7 +273,7 @@ func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool)
 		// brings its secrets there, once.
 		moveHomeSecrets(ctx, db, shared, secrets, e.stores, fresh, log)
 	}
-	accts := newAccounts(o, db, secrets)
+	accts := newAccounts(o, db, secrets, log)
 	accts.Log = log
 	e.behind = &model.Behind{}
 	accts.Behind = e.behind
@@ -215,18 +287,23 @@ func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool)
 		log.Warn("browser", "system", "none")
 	}
 	events := &mailEvents{}
+	faults := fault.New(fault.Config{Told: events.Fault, Log: log, Now: o.Now})
+	accts.Fault = faults
 	// Each sync and send is noted in the diagnostics journal, by its code, and each piece of work
 	// summed in it; what needs the owner's attention is read from it (its newest mail sync and
 	// send), beside the composition's sources, and looked at again on each note, the clients told
 	// when it changed.
 	var attention *accounts.Attention
-	journal := diagnostics.New(diagnostics.Config{Store: db, Noted: func(id model.AccountID) { attention.Look(id) }})
+	journal := diagnostics.New(diagnostics.Config{Store: db, Log: log, Fault: faults, Noted: func(id model.AccountID) { attention.Look(id) }})
 	e.journal = journal
 	board := workBoard(o.Now, events, log, journal)
 	attention = accounts.NewAttention(accts.Providers, events.Attention)
 	attention.Behind = e.behind
 	e.attention = attention
 	accts.Providers.RegisterAttention(journal)
+	// A new finding of the daily check, or a switch, is told to the clients at once: what the
+	// account's settings offer (server_sign_in) changed, while no attention item did.
+	accts.OAuthOfferChanged = events.Attention
 	events.attention = attention
 	notify := o.Platform.Notify
 	if notify == nil {
@@ -237,7 +314,9 @@ func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool)
 	if q, ok := notify.(quieting); ok {
 		// Reminders come quietly under the bell's Do Not Disturb, as the phone's do.
 		q.QuietWhen(func(at time.Time) bool {
-			until, err := db.DoNotDisturb(context.Background())
+			read, cancel := context.WithTimeout(context.Background(), readTime)
+			defer cancel()
+			until, err := db.DoNotDisturb(read)
 			return err == nil && at.Before(until)
 		})
 	}
@@ -254,10 +333,25 @@ func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool)
 		Store:  db, Accounts: accts, Locks: locks, Events: events, Journal: journal, SyncJournal: journal, Log: log,
 		Companion: beside, Protections: mail.NewProtections(protections...),
 		GraphBase: func(a model.Account) string { return bases[a.Provider] }, Board: board,
+		After: o.MailAfter, SievePort: o.SievePort, AutoRepliesChanged: func(id model.AccountID) { attention.Look(id) },
 	})
+	// The automatic replies' banner, looked at again whenever they change or a period ends.
+	accts.Providers.RegisterAttention(coordinator.AutoReplies())
 	e.coordinator = coordinator
 	e.beside = beside
-	pieces := Pieces{Store: db, Accounts: accts, Mail: coordinator, Attention: attention, Behind: e.behind}
+	pieces := Pieces{Store: db, Accounts: accts, Mail: coordinator, Attention: attention, Behind: e.behind, Fault: faults, Log: log,
+		Home: home, Close: e.closeSoon, Transfers: transfer.New(), Version: o.version()}
+	// The composition's folder names and hooks are made on the pieces, the coordinator among them,
+	// so they join it here, before any account is synced.
+	var reserved []string
+	var after []func(context.Context, model.AccountID)
+	if o.ReservedFolders != nil {
+		reserved = o.ReservedFolders(pieces)
+	}
+	if o.AfterRefresh != nil {
+		after = o.AfterRefresh(pieces)
+	}
+	coordinator.Extend(reserved, after)
 	if o.AddressSources != nil {
 		accts.Sources = o.AddressSources(pieces)
 	}
@@ -266,7 +360,7 @@ func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool)
 			accts.Providers.RegisterAttention(src)
 		}
 	}
-	pushes := newPush(o, pieces, secrets, journal, log)
+	pushes := newPush(o, pieces, secrets, journal, log, events.Push)
 	e.pushes = pushes
 	if pushes != nil && !syncing {
 		// Mail a background refresh brought that came without a push has push check itself. Not on
@@ -291,12 +385,17 @@ func (e *Engine) open(ctx context.Context, o Options, home string, syncing bool)
 		parts = o.SetupParts(pieces)
 	}
 	set := OpenSettings(accts, coordinator, beside, ownSettings)
+	setups := o.setups(accts, coordinator, o.Platform.Neighbours, o.Platform.DeviceName(), parts...)
+	if setups != nil {
+		setups.Transfers = pieces.Transfers
+	}
 	server, err := transport.New(transport.Config{
 		Home: home, Version: o.version(), Plan: o.Plan,
 		Registry: registry(home, o.Plan, o.version(), accts, coordinator, beside, extra, o.Platform.LocaleService(),
-			Setups(accts, coordinator, o.Platform.Neighbours, o.Platform.DeviceName(), parts...), pushes, allowed, set, attention, journal, runningWork(board)),
+			setups, pushes, allowed, set, attention, journal, runningWork(board)),
 		Settings: set, Grants: set.Grants(),
-		Platform: o.Platform, Rules: db, Lock: lock, Log: log, Active: db.NoteOwner,
+		Platform: o.Platform, Rules: db, Lock: e.lock, Log: log, Active: db.NoteOwner,
+		AppListening: faults.Connected,
 	})
 	if err != nil {
 		log.Error("serve", "err", err.Error())
@@ -351,92 +450,54 @@ func (e *Engine) startUpkeep() {
 		defer close(done)
 		keepUpkeep(ctx, e.log, e.db.UpkeepWanted(), upkeepBackoff{first: upkeepRetryFirst, most: upkeepRetryMost},
 			func(ctx context.Context) error {
-				return e.db.RunUpkeep(ctx, store.UpkeepOptions{FreeSpace: func() (int64, error) { return freeSpace(e.home) },
-					DecodeName:    func(name string) string { return mime.FileName(map[string]string{"filename": name}, nil) },
-					NamesFromBody: namesFromBody})
+				o := upkeepOptions()
+				o.FreeSpace = func() (int64, error) { return freeSpace(e.home) }
+				return e.db.RunUpkeep(ctx, o)
 			})
 	}()
 }
 
-// upkeepRetryFirst and upkeepRetryMost bound the waits before an upkeep that failed is tried again.
-const (
-	upkeepRetryFirst = 5 * time.Second
-	upkeepRetryMost  = 10 * time.Minute
-)
-
-// upkeepBackoff is how long keepUpkeep waits after a failure: first, doubling up to most. after
-// starts a wait and answers its end; nil is a timer. A test sets it to end the wait by hand.
-type upkeepBackoff struct {
-	first, most time.Duration
-	after       func(time.Duration) <-chan time.Time
+// upkeepOptions are what every step of the upkeep needs to finish, but the disk's free space: a run
+// without them leaves the steps they are for.
+func upkeepOptions() store.UpkeepOptions {
+	return store.UpkeepOptions{
+		DecodeName:    func(name string) string { return mime.FileName(map[string]string{"filename": name}, nil) },
+		NamesFromBody: namesFromBody, EventSeries: eventSeries}
 }
 
-// keepUpkeep runs run until ctx ends: at once, again whenever wanted says the store wants it, and
-// after a failure (logged) again after a wait that doubles from the backoff's first to its most,
-// until one succeeds.
-func keepUpkeep(ctx context.Context, log *slog.Logger, wanted <-chan struct{}, b upkeepBackoff, run func(context.Context) error) {
-	wait := time.Duration(0)
-	for {
-		var retry <-chan time.Time
-		var t *time.Timer
-		if err := run(ctx); err != nil && ctx.Err() == nil {
-			wait = min(max(wait*2, b.first), b.most)
-			log.Warn("upkeep", "cause", store.Cause(err), "retry_s", int(wait.Seconds()))
-			if b.after != nil {
-				retry = b.after(wait)
-			} else {
-				t = time.NewTimer(wait)
-				retry = t.C
-			}
-		} else {
-			wait = 0
-		}
-		select {
-		case <-ctx.Done():
-		case <-wanted:
-		case <-retry:
-		}
-		if t != nil {
-			t.Stop()
-		}
-		if ctx.Err() != nil {
-			return
-		}
-	}
-}
-
-// haltUpkeep stops the store's upkeep and waits for it: the group under way ends (maxHold at most)
-// and no other starts.
-func (e *Engine) haltUpkeep() {
-	e.upkeepMu.Lock()
-	defer e.upkeepMu.Unlock()
-	if e.stopUpkeep != nil {
-		e.stopUpkeep()
-		e.stopUpkeep = nil
-	}
-}
-
-// newPush is the phone's push on the engine's pieces: only with a relay and the platform's
-// attestation, else nil (push not offered). Each push's note goes in journal.
-func newPush(o Options, p Pieces, secrets platform.Secrets, journal push.Journal, log *slog.Logger) *push.Service {
-	if o.Relay == nil || o.Platform.Attest == nil {
+// newPush is the phone's push on the engine's pieces: only with a relay and a way to prove the app to it,
+// else nil (push not offered). Each push's note goes in journal; each account's push as
+// it changes is told to told (the push broadcast).
+func newPush(o Options, p Pieces, secrets platform.Secrets, journal push.Journal, log *slog.Logger, told func(push.StateChange)) *push.Service {
+	if o.Relay == nil || o.RelayAuth == nil {
 		return nil
 	}
 	var methods []push.Method
 	if o.PushMethods != nil {
 		methods = o.PushMethods(p)
 	}
+	client := relayHTTP(nil)
+	client.Transport = o.RelayAuth(client.Transport)
 	return push.New(push.Config{
-		Relay:  &relay.Client{Base: o.Relay, HTTP: &http.Client{Timeout: 30 * time.Second}},
-		Attest: o.Platform.Attest, Store: p.Store, Secrets: secrets, Environment: o.APNs, Methods: methods, Log: log,
+		Relay: &relay.Client{Base: o.Relay, HTTP: client},
+		Store: p.Store, Secrets: secrets, Environment: o.APNs, Methods: methods, Log: log,
 		// The coordinator's own refresh, not the engine's: a command runs on an engine that is
 		// not suspended, and the engine's would wait on a Suspend that waits on the command.
-		Refresh: p.Mail, Journal: journal,
+		Refresh: p.Mail, Journal: journal, Behind: p.Behind, Told: told, Fault: p.Fault,
 	})
+}
+
+// relayHTTP is the client the push relay (and the closed push channels through it) is spoken to
+// with: httpx's, so no proxy named in the environment sees the device's secret, its waits bounded,
+// and the relay's 429 waited out by its Retry-After on waits (nil: retry.Shared).
+func relayHTTP(waits *retry.Waits) *http.Client {
+	return httpx.New(httpx.Config{Dial: 10 * time.Second, Header: 20 * time.Second, Total: 30 * time.Second,
+		Protocol: "relay", Waits: waits})
 }
 
 // Listen serves the engine on its home's socket until ctx ends.
 func (e *Engine) Listen(ctx context.Context) error {
+	e.listening.Store(true)
 	err := e.server.Listen(ctx)
 	if err != nil && !errors.Is(err, transport.ErrRunning) {
 		e.log.Error("serve", "err", err.Error())
@@ -446,377 +507,25 @@ func (e *Engine) Listen(ctx context.Context) error {
 
 // Pipe serves one in-process connection, as a client on the same process speaks to the engine,
 // and answers the client's end.
-func (e *Engine) Pipe(ctx context.Context) net.Conn { return e.server.Pipe(ctx) }
+func (e *Engine) Pipe(ctx context.Context) net.Conn { return e.server.Pipe(e.untilClosing(ctx)) }
 
 // OwnerPipe serves the owner's own in-process connection, the app that links the engine: nothing
 // on it is gated (transport.Server.OwnerPipe).
-func (e *Engine) OwnerPipe(ctx context.Context) net.Conn { return e.server.OwnerPipe(ctx) }
-
-// ErrStillBusy is a suspension that closed the files while something of the engine still ran
-// past its cancel (a command, or sync): it may hold a file until it ends.
-var ErrStillBusy = errors.New("compose: suspended with work still running past its cancel")
-
-// Suspend readies the engine to be suspended (iOS gives an app a moment before it does), and is
-// done by ctx's deadline, when iOS ends the app's background task (an app suspended with a lock on
-// its store is killed, 0xdead10cc): no command runs from now on (each waits for Resume), what runs
-// (reads and jobs) gets until a reserve before the deadline, and backgroundWork at most, and is
-// cancelled then (a job waiting on the owner stays), sync and the queue stop and close their
-// connections, and every file lock goes:
-// the stores' connections closed and the home's lock let go. What was cancelled and the files'
-// closing share the reserve, each wait ending at the deadline. It returns once that is done;
-// ErrStillBusy says something outlived its cancel, and the log names what. A ctx without a
-// deadline gets suspendTime; one already reached still gets closeFloor. Suspending twice is
-// harmless.
-func (e *Engine) Suspend(ctx context.Context) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.suspended {
-		return nil
-	}
-	begun := time.Now()
-	// Logged before any waiting: an app iOS kills while it suspends writes nothing after, so the log
-	// shows a suspension that never ended, and the time it had.
-	if deadline, ok := ctx.Deadline(); ok {
-		e.log.Info("suspend", "stage", "begin", "given_ms", deadline.Sub(begun).Milliseconds())
-	} else {
-		e.log.Info("suspend", "stage", "begin", "given", "none")
-	}
-	work, final, done := suspendTimes(ctx, begun)
-	defer done()
-	stages := newStageClock(begun)
-	e.server.Hold()
-	// Upkeep first: it stops between two groups, before the store closes under it.
-	e.haltUpkeep()
-	var busy []string
-	if err := e.server.WaitRunning(work); err != nil {
-		e.server.CancelRunning()
-		if e.server.WaitRunning(final) != nil {
-			busy = append(busy, "commands")
-		}
-	}
-	commandsMs := stages.lap()
-	// Sync paused after the commands, so none of them connects a syncer again.
-	var syncRunning []syncWork
-	if err := e.coordinator.Pause(work); err != nil {
-		// What of sync still runs at the work's deadline, for the log.
-		syncRunning = syncStillRunning(e.coordinator.Board().Unended())
-		if e.coordinator.WaitDrained(final) != nil {
-			busy = append(busy, "sync")
-		}
-	}
-	syncMs := stages.lap()
-	// The reminders after sync, which may ask for them as it stops: what was asked is handed over
-	// within the work's time, then the plans pause.
-	_ = e.beside.SettleReminders(work)
-	if err := e.beside.PauseReminders(work); err != nil && e.beside.SettleReminders(final) != nil {
-		busy = append(busy, "reminders")
-	}
-	remindersMs := stages.lap()
-	// The work behind the answers last: sync's notes (a look at what needs attention) start it.
-	if !e.haltBehindBy(work, final) {
-		busy = append(busy, "behind")
-	}
-	behindMs := stages.lap()
-	e.suspended = true
-	closed := e.closeFiles(final)
-	if closed != nil {
-		busy = append(busy, "stores")
-	}
-	storesMs := stages.lap()
-	fields := []any{"ms", time.Since(begun).Milliseconds(), "commands_ms", commandsMs, "sync_ms", syncMs,
-		"reminders_ms", remindersMs, "behind_ms", behindMs, "stores_ms", storesMs}
-	if syncRunning != nil {
-		fields = append(fields, "sync_running", syncRunning)
-	}
-	if len(busy) == 0 {
-		e.log.Info("suspend", fields...)
-		return nil
-	}
-	e.log.Warn("suspend", append(fields, "busy", strings.Join(busy, ","))...)
-	return errors.Join(ErrStillBusy, closed)
+func (e *Engine) OwnerPipe(ctx context.Context) net.Conn {
+	return e.server.OwnerPipe(e.untilClosing(ctx))
 }
 
-// stageClock times a suspension's stages one after another.
-type stageClock struct{ last time.Time }
-
-func newStageClock(begun time.Time) *stageClock { return &stageClock{last: begun} }
-
-// lap is the milliseconds since the last lap (or the beginning), and starts the next.
-func (c *stageClock) lap() int64 {
-	now := time.Now()
-	ms := now.Sub(c.last).Milliseconds()
-	c.last = now
-	return ms
-}
-
-// syncWork is a piece of sync's work as the suspension's log names it: the account by its id and
-// the kind of work.
-type syncWork struct {
-	Account string `json:"account"`
-	Kind    string `json:"kind"`
-}
-
-// syncStillRunning is the board's unended work as the log names it, each account's kind once;
-// never nil, so an empty board still shows in the log as nothing on it.
-func syncStillRunning(running []activity.Running) []syncWork {
-	named := []syncWork{}
-	for _, r := range running {
-		w := syncWork{Account: string(r.Account), Kind: string(r.Kind)}
-		if !slices.Contains(named, w) {
-			named = append(named, w)
-		}
-	}
-	return named
-}
-
-// backgroundWork is the most a suspension lets what runs go on before it is cancelled and the files
-// are let go: iOS may end the background task long before the time it gave, and an app suspended
-// holding its store is killed (0xdead10cc). What is cut short stays queued for the next launch or
-// background refresh.
-const backgroundWork = 3 * time.Second
-
-// suspendTime is a suspension's time when its ctx gives no deadline.
-const suspendTime = 25 * time.Second
-
-// closeFloor is the least a suspension keeps, past a deadline already reached, for what it
-// cancelled to end and the files to close in: the app keeps a moment of its background task past
-// the engine's deadline for it (EngineGrace's margin).
-const closeFloor = time.Second
-
-// suspendTimes splits a suspension's time, from begun to ctx's deadline (suspendTime without one):
-// work ends a reserve before the deadline (cancelGrace, at most half the time) and at most
-// backgroundWork after begun, and final at the deadline, for what was cancelled to end and the
-// files to close in; final is at least closeFloor after begun, so a suspension with no time left
-// still lets what ends at its cancel end.
-func suspendTimes(ctx context.Context, begun time.Time) (work, final context.Context, done func()) {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = begun.Add(suspendTime)
-	}
-	reserve := min(cancelGrace, max(deadline.Sub(begun), 0)/2)
-	workEnds := deadline.Add(-reserve)
-	if capped := begun.Add(backgroundWork); capped.Before(workEnds) {
-		workEnds = capped
-	}
-	work, cancelWork := context.WithDeadline(ctx, workEnds)
-	final, cancelFinal := context.WithDeadline(context.WithoutCancel(ctx), later(deadline, begun.Add(closeFloor)))
-	return work, final, func() {
-		cancelWork()
-		cancelFinal()
-	}
-}
-
-// later is the later of a and b.
-func later(a, b time.Time) time.Time {
-	if a.After(b) {
-		return a
-	}
-	return b
-}
-
-// haltBehindBy ends the work behind the answers, waiting for it until work ends and, cancelled
-// then, until final ends; false when some outlived that.
-func (e *Engine) haltBehindBy(work, final context.Context) bool {
-	if e.behind == nil || e.behind.Halt(work) == nil || e.behind.Halt(final) == nil {
-		return true
-	}
-	return false
-}
-
-// haltBehind ends the work behind the answers and waits for it until ctx ends and cancelGrace
-// after; false when some outlived that.
-func (e *Engine) haltBehind(ctx context.Context) bool {
-	if e.behind == nil {
-		return true
-	}
-	if err := e.behind.Halt(ctx); err == nil {
-		return true
-	}
-	if e.within(e.behind.Halt) {
-		return true
-	}
-	e.log.Warn("suspend", "behind", "still running")
-	return false
-}
-
-// within is whether wait is done within cancelGrace.
-func (e *Engine) within(wait func(context.Context) error) bool {
-	grace, cancel := context.WithTimeout(context.Background(), cancelGrace)
-	defer cancel()
-	return wait(grace) == nil
-}
-
-// Resume undoes Suspend: the home's lock and the stores again, sync and the queue started (each
-// queue replayed first), and the commands that waited go on. Without a Suspend it does nothing.
-func (e *Engine) Resume(ctx context.Context) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if !e.suspended {
-		return nil
-	}
-	begun := time.Now()
-	err := e.resume(ctx)
-	if err != nil {
-		// The error's text is left out: it may carry what a server said.
-		e.log.Warn("resume", "ms", time.Since(begun).Milliseconds(), "failed", true)
-		return err
-	}
-	e.log.Info("resume", "ms", time.Since(begun).Milliseconds())
-	return nil
-}
-
-// resume is Resume's work on a suspended engine; held by e.mu.
-func (e *Engine) resume(ctx context.Context) error {
-	if err := e.openFiles(); err != nil {
-		return err
-	}
-	e.beside.ResumeReminders()
-	e.behind.Open()
-	// What a look the suspension cut short (or held back) was for is looked at again.
-	e.attention.Resume()
-	// The commands go on at once; the queues' replay runs beside them, never ahead.
-	e.suspended = false
-	e.server.Release()
-	// Sync begins behind the answer, once the paused run has drained (#307).
-	err := e.coordinator.Resume(ctx)
-	e.startUpkeep()
-	return err
-}
-
-// RefreshOnce is a background pass while suspended (iOS waking the app to refresh): the files
-// opened, each account's queue sent and the account brought in step until deadline
-// (mail.Coordinator.RefreshOnce), then the files closed again. While not suspended it is
-// mail.ErrRunning.
-func (e *Engine) RefreshOnce(ctx context.Context, deadline time.Time) (mail.Refresh, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if !e.suspended {
-		return mail.Refresh{}, mail.ErrRunning
-	}
-	begun := e.logRefreshBegun(deadline, "")
-	if err := e.openFiles(); err != nil {
-		e.logRefreshEnded(begun, "", err)
-		return mail.Refresh{}, err
-	}
-	e.beside.ResumeReminders()
-	r, err := e.coordinator.RefreshOnce(ctx, deadline)
-	err = errors.Join(err, e.remindersPlanned(ctx, deadline), e.closeFiles(context.Background()))
-	e.logRefreshEnded(begun, "", err)
-	return r, err
-}
-
-// RefreshAccount brings one account in step until deadline (mail.Coordinator.RefreshAccount): on
-// a one-shot engine (OpenOnce) as it stands, on a suspended one with the files opened around it as
-// RefreshOnce does. On a running engine it is mail.ErrRunning.
-func (e *Engine) RefreshAccount(ctx context.Context, account model.AccountID, deadline time.Time) (mail.AccountRefresh, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if !e.suspended {
-		// Begun before the refresh, so a kill during it leaves a begin with no end in the log.
-		begun := e.logRefreshBegun(deadline, account)
-		r, err := e.coordinator.RefreshAccount(ctx, account, deadline)
-		if errors.Is(err, mail.ErrRunning) {
-			e.logRefreshEnded(begun, account, err)
-			return r, err
-		}
-		// What the refresh moved is handed over before the caller goes on (a one-shot engine
-		// closes), until the deadline.
-		e.settleUntil(ctx, deadline)
-		e.logRefreshEnded(begun, account, err)
-		return r, err
-	}
-	begun := e.logRefreshBegun(deadline, account)
-	if err := e.openFiles(); err != nil {
-		e.logRefreshEnded(begun, account, err)
-		return mail.AccountRefresh{}, err
-	}
-	e.beside.ResumeReminders()
-	r, err := e.coordinator.RefreshAccount(ctx, account, deadline)
-	err = errors.Join(err, e.remindersPlanned(ctx, deadline), e.closeFiles(context.Background()))
-	e.logRefreshEnded(begun, account, err)
-	return r, err
-}
-
-// logRefreshBegun logs a background refresh as it begins, with the time to its deadline, and
-// answers when: an app iOS kills during it writes nothing after. An account's refresh names it.
-func (e *Engine) logRefreshBegun(deadline time.Time, account model.AccountID) time.Time {
-	begun := time.Now()
-	fields := []any{"stage", "begin", "given_ms", deadline.Sub(begun).Milliseconds()}
-	if account != "" {
-		fields = append(fields, "account", string(account))
-	}
-	e.log.Info("refresh", fields...)
-	return begun
-}
-
-// logRefreshEnded logs a background refresh begun at begun as it ends, and whether it failed.
-func (e *Engine) logRefreshEnded(begun time.Time, account model.AccountID, err error) {
-	fields := []any{"ms", time.Since(begun).Milliseconds()}
-	if account != "" {
-		fields = append(fields, "account", string(account))
-	}
-	if err != nil {
-		// The error's text is left out: it may carry what a server said.
-		e.log.Warn("refresh", append(fields, "failed", true)...)
-		return
-	}
-	e.log.Info("refresh", fields...)
-}
-
-// settleUntil lets the reminders asked for be handed over, until ctx ends or deadline passes.
-func (e *Engine) settleUntil(ctx context.Context, deadline time.Time) {
-	bounded, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	_ = e.beside.SettleReminders(bounded)
-}
-
-// remindersPlanned lets the reminders a background pass asked for be planned, until ctx ends or
-// deadline passes, then pauses them again before the files close (what is left is planned at the
-// resume); ErrStillBusy when one outlived its cancel.
-func (e *Engine) remindersPlanned(ctx context.Context, deadline time.Time) error {
-	e.settleUntil(ctx, deadline)
-	if err := e.beside.PauseReminders(ctx); err != nil && !e.within(e.beside.SettleReminders) {
-		return ErrStillBusy
-	}
-	return nil
-}
-
-// closeFiles closes the stores' files and lets the home's lock go, waiting for a connection still
-// in use until ctx's deadline (the stores' own wait without one).
-func (e *Engine) closeFiles(ctx context.Context) error {
-	// The work summed since the last write goes to the store before it closes (a suspended app may
-	// never run again).
-	if e.journal != nil {
-		_ = e.journal.FlushWork(ctx)
-	}
-	var err error
-	if e.stores.Suspend != nil {
-		err = e.stores.Suspend(ctx)
-	}
-	err = errors.Join(err, e.db.Suspend(ctx))
-	e.lock.Release()
-	return err
-}
-
-// openFiles takes the home's lock again and opens the stores' files; failing part-way it closes
-// what it opened, so nothing is held.
-func (e *Engine) openFiles() error {
-	if err := e.lock.Retake(); err != nil {
-		return err
-	}
-	err := e.db.Resume()
-	if err == nil && e.stores.Resume != nil {
-		err = e.stores.Resume()
-	}
-	if err != nil {
-		return errors.Join(err, e.closeFiles(context.Background()))
-	}
-	return nil
+// untilClosing is ctx, ended too when the engine closes itself (closeSoon).
+func (e *Engine) untilClosing(ctx context.Context) context.Context {
+	ctx, cancel := context.WithCancel(ctx)
+	context.AfterFunc(e.quitting, cancel)
+	return ctx
 }
 
 // Close stops the engine and closes what it opened; a second call does nothing.
 func (e *Engine) Close() {
 	e.closeOnce.Do(func() {
+		unobserveWire(e)
 		begun := time.Now()
 		if e.unnote != nil {
 			e.unnote()
@@ -862,6 +571,55 @@ func (e *Engine) Close() {
 	})
 }
 
+// homeSecrets is the secrets of home, and shared the store they are a part of when the home has
+// its own: nil for the owner's own home and for a store that keeps no homes apart. Each home has
+// its own secrets, so another home's engine never reads the owner's.
+func homeSecrets(secrets platform.Secrets, home string) (own, shared platform.Secrets) {
+	if h, ok := secrets.(platform.HomeSecrets); ok {
+		if identity := homeIdentity(home); identity != "" {
+			return h.ForHome(identity), secrets
+		}
+	}
+	return secrets, nil
+}
+
+// beforeOpen runs Options.BeforeOpen on home and its secrets.
+func (o Options) beforeOpen(home string) error {
+	if o.BeforeOpen == nil {
+		return nil
+	}
+	secrets := o.Platform.Secrets
+	if secrets == nil {
+		secrets = &fake.Secrets{}
+	}
+	own, _ := homeSecrets(secrets, home)
+	return o.BeforeOpen(home, own)
+}
+
+// closeSoon has the engine close once the commands under way have answered (Pieces.Close): a
+// daemon's Listen returns, for it to exit, and a linked engine's pipes end, for its app to start
+// it again. A question waiting on the owner is cancelled.
+func (e *Engine) closeSoon() {
+	e.selfClose.Do(func() {
+		if e.server == nil {
+			return
+		}
+		e.server.StopWhenDone()
+		go func() {
+			<-e.server.Stopped()
+			if e.listening.Load() {
+				// Listen's caller closes, once it returns.
+				return
+			}
+			grace, cancel := e.pipeGrace(e.quitting)
+			e.server.Drain(grace)
+			cancel()
+			e.quit()
+			e.Close()
+		}()
+	})
+}
+
 // homeIdentity is what tells the home's secrets apart from every other home's: "" for the owner's
 // own home (protocol.OwnersHome), else the first 16 hex digits of the SHA-256 of its canonical path.
 func homeIdentity(home string) string {
@@ -882,6 +640,16 @@ func canonicalPath(path string) string {
 		path = real
 	}
 	return filepath.Clean(path)
+}
+
+// eventSeries is a calendar object the store keeps read as its series: Graph's JSON for a Graph
+// account, else iCalendar (the upkeep's join links' fill).
+func eventSeries(object []byte, graph bool) (model.EventSeries, bool) {
+	if graph {
+		return calendar.GraphSeries(object, nil)
+	}
+	s, err := calendar.EventFrom(object)
+	return s, err == nil
 }
 
 // namesFromBody is the names a message's body gives the parts its sender named, by IMAP section

@@ -17,7 +17,7 @@ import (
 // JMAPFolder is the folder's Mailbox id and the Email state its mail was last brought in step
 // at ("" for none); false when the folder has no Mailbox id.
 func (s *Store) JMAPFolder(ctx context.Context, folder model.FolderID) (jmapID, state string, ok bool, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT jmap_id, state FROM jmap_folder WHERE folder = ?`, int64(folder)).
+	err = s.readDB(ctx).QueryRowContext(ctx, `SELECT jmap_id, state FROM jmap_folder WHERE folder = ?`, int64(folder)).
 		Scan(&jmapID, &state)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", false, nil
@@ -73,14 +73,14 @@ func (s *Store) NextJMAPUIDs(ctx context.Context, folder model.FolderID, n int) 
 // JMAPMessages is the messages the folder holds under these Email ids, by Email id, in one read; an
 // id not held is left out.
 func (s *Store) JMAPMessages(ctx context.Context, folder model.FolderID, jmapIDs []string) (map[string]model.MessageID, error) {
-	return heldByKey(ctx, s.db, "jmap messages", `SELECT jmap_id, message FROM jmap_message WHERE folder = ?
+	return heldByKey(ctx, s.readDB(ctx), "jmap messages", `SELECT jmap_id, message FROM jmap_message WHERE folder = ?
 		AND jmap_id IN (SELECT value FROM json_each(?))`, int64(folder), jmapIDs)
 }
 
 // JMAPMessage is the message the folder holds under the Email id; false when none.
 func (s *Store) JMAPMessage(ctx context.Context, folder model.FolderID, jmapID string) (model.MessageID, bool, error) {
 	var id int64
-	err := s.db.QueryRowContext(ctx, `SELECT message FROM jmap_message WHERE folder = ? AND jmap_id = ?`,
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT message FROM jmap_message WHERE folder = ? AND jmap_id = ?`,
 		int64(folder), jmapID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
@@ -98,7 +98,7 @@ func (s *Store) JMAPHeldPage(ctx context.Context, folder model.FolderID, after s
 	if limit <= 0 {
 		return out, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT jmap_id, message FROM jmap_message WHERE folder = ? AND jmap_id > ?
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT jmap_id, message FROM jmap_message WHERE folder = ? AND jmap_id > ?
 		ORDER BY jmap_id LIMIT ?`, int64(folder), after, limit)
 	if err != nil {
 		return nil, wrap("jmap held", err)
@@ -117,7 +117,7 @@ func (s *Store) JMAPHeldPage(ctx context.Context, folder model.FolderID, after s
 
 // JMAPIDOf is the message's Email id and the blob of its raw form; false when it has none.
 func (s *Store) JMAPIDOf(ctx context.Context, message model.MessageID) (jmapID, blobID string, ok bool, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT jmap_id, blob_id FROM jmap_message WHERE message = ?`, int64(message)).
+	err = s.readDB(ctx).QueryRowContext(ctx, `SELECT jmap_id, blob_id FROM jmap_message WHERE message = ?`, int64(message)).
 		Scan(&jmapID, &blobID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", false, nil
@@ -244,7 +244,7 @@ const MaxCandidates = maxCandidates
 func (s *Store) candidates(ctx context.Context, folder model.FolderID, limit int, where string, more ...any) ([]MoveCandidate, error) {
 	limit = min(max(limit, 0), maxCandidates)
 	args := append([]any{int64(folder), limit}, more...)
-	rows, err := s.db.QueryContext(ctx, `SELECT m.id, m.folder, m.uid, m.email_id, COALESCE(m.message_id_header, ''), m.date,
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT m.id, m.folder, m.uid, m.email_id, COALESCE(m.message_id_header, ''), m.date,
 		m.size, EXISTS (SELECT 1 FROM pending_action q WHERE q.source_folder = ?1 AND json_extract(q.action, '$.message') = m.id
 			AND (q.source_uid > 0 OR COALESCE(q.source_graph, '') != '')) FROM message m WHERE `+where+` ((m.folder = ?1 AND m.uid > 0) OR (m.folder != ?1 AND m.id IN
 			(SELECT json_extract(p.action, '$.message') FROM pending_action p WHERE p.source_folder = ?1)))
@@ -272,7 +272,7 @@ func (s *Store) candidates(ctx context.Context, folder model.FolderID, limit int
 // JMAPFolders is the account's folders that still have a Mailbox id: over IMAP, those whose
 // messages are still numbered as JMAP numbered them (RenumberFolder).
 func (s *Store) JMAPFolders(ctx context.Context, account model.AccountID) ([]model.FolderID, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT folder FROM jmap_folder WHERE account = ? ORDER BY folder LIMIT ?`,
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT folder FROM jmap_folder WHERE account = ? ORDER BY folder LIMIT ?`,
 		string(account), maxFolders)
 	if err != nil {
 		return nil, wrap("jmap folders", err)

@@ -20,6 +20,11 @@ type Limits struct {
 	// CalendarPartBytes is the largest text/calendar part read as the message's calendar; a
 	// larger one is only an attachment.
 	CalendarPartBytes int
+	// DashLines is the most lines starting with "--" indexed for a message's boundary candidates,
+	// and Candidates the most boundary candidates all its multiparts look at; a message past
+	// either has too many parts. Zero is the defaults.
+	DashLines  int
+	Candidates int
 }
 
 // DefaultLimits are the limits a message is read with unless a caller says otherwise.

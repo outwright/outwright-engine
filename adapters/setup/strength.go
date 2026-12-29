@@ -9,12 +9,12 @@ import (
 	"unicode"
 )
 
-// minimumBits is the least a passphrase of the owner's own must be worth. It is low on purpose: a
-// setup file is kept on the owner's own devices, so someone guessing at it has first taken a device,
-// and the owner then changes the passwords anyway. The check keeps out what a person would guess in
-// the first minutes (a word, a name and a year, a run of keys), not what a machine could take years
-// over.
-const minimumBits = 35.0
+// minimumBits is the least a passphrase of the owner's own must be worth, as estimatedBits counts:
+// a sentence of seven or eight ordinary words only the owner would think of, about 60 real bits. The
+// count overrates natural language (every word of the list costs what picking it at random would,
+// some 18 to 20 bits a word with the space), so a phrase of five or six words, a word and a year, or
+// characters of any kind short of a sentence stay below it.
+const minimumBits = 130.0
 
 // commonPassphrases are the passwords everyone tries first, each worth a few bits.
 var commonPassphrases = map[string]bool{
@@ -30,13 +30,25 @@ var commonPassphrases = map[string]bool{
 // neighbour in one of them, in either direction, adds nothing a guesser would not try.
 var runs = []string{"abcdefghijklmnopqrstuvwxyz", "0123456789", "qwertyuiop", "asdfghjkl", "zxcvbnm"}
 
-// CheckStrength is nil for a passphrase worth at least the minimum, and ErrWeakPassphrase for one
-// that is not. The words the app made are always strong enough; six words the owner typed are
-// judged like any other text, so the same word six times is not.
-func (p Passphrase) CheckStrength() error {
-	if p.made {
-		return nil
+// StrengthShare is how far text, a passphrase being typed, has got toward the minimum, in percent
+// from 0 to 100: 100 exactly when CheckStrength passes it, so a screen can show it as it is typed.
+// Text that is no passphrase (empty, too long, not UTF-8) is 0.
+func StrengthShare(text string) int {
+	p, err := ParsePassphrase(text)
+	if err != nil {
+		return 0
 	}
+	if p.CheckStrength() == nil {
+		return 100
+	}
+	// Short of the minimum, so below 100 however close: only a passphrase that passes is all the way.
+	return min(99, max(0, int(estimatedBits(p.text)*100/minimumBits)))
+}
+
+// CheckStrength is nil for a passphrase worth at least the minimum, and ErrWeakPassphrase for one
+// that is not. Words of the list are judged like any other text, so the same word eight times is
+// not.
+func (p Passphrase) CheckStrength() error {
 	if estimatedBits(p.text) < minimumBits {
 		return ErrWeakPassphrase
 	}

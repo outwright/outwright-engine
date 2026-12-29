@@ -150,11 +150,15 @@ const (
 	// (RFC 6047), written to the owner's copy on the server (RFC 6638 › 3.2.2.2). It changes
 	// nothing itself: the object it is written onto is the organiser's change already.
 	EditOrganiserChange EditKind = "organiserChange"
+	// EditForward is the owner's forward of an invitation to the people in To, with Comment as
+	// the note, sent through the calendar service (Graph's forward); it changes nothing held.
+	EditForward EditKind = "forward"
 )
 
 // EventEdit is one change the owner makes to an event. The fields each kind uses: create
 // Details and Rule; update Details, Rule and Scope; delete Scope; respond Response, Scope,
-// SendReply and Comment; ownReminder Reminder and Scope; guestAnswer Email, Response and Scope.
+// SendReply and Comment; ownReminder Reminder and Scope; guestAnswer Email, Response and Scope;
+// forward To, Comment and Scope.
 type EventEdit struct {
 	Kind      EditKind        `json:"kind"`
 	Details   *EventDetails   `json:"details,omitempty"`
@@ -165,6 +169,14 @@ type EventEdit struct {
 	Comment   string          `json:"comment,omitempty"`
 	Reminder  *int            `json:"reminder,omitempty"`
 	Email     string          `json:"email,omitempty"`
+	// Proposal is, on a respond, the new time the owner proposes with the answer (a COUNTER by
+	// mail, Graph's proposedNewTime).
+	Proposal *EventProposal `json:"proposal,omitempty"`
+	// Joins is, on a guestAnswer, that the guest is not on the meeting yet: someone it was
+	// forwarded to, whose answer adds them (RFC 5546 › 3.2.3).
+	Joins bool `json:"joins,omitempty"`
+	// To is, on a forward, who the invitation goes to.
+	To []string `json:"to,omitempty"`
 }
 
 // MaxComment is the longest comment kept on an answer, in characters.
@@ -200,6 +212,10 @@ const (
 	MethodAdd     InvitationMethod = "ADD"
 	MethodCancel  InvitationMethod = "CANCEL"
 	MethodReply   InvitationMethod = "REPLY"
+	// MethodCounter is a guest's proposal of a new time (RFC 5546 › 3.2.7).
+	MethodCounter InvitationMethod = "COUNTER"
+	// MethodDeclineCounter is the organiser's refusal of a proposal (RFC 5546 › 3.2.8).
+	MethodDeclineCounter InvitationMethod = "DECLINECOUNTER"
 )
 
 // InvitationReply is who answered a REPLY, and how.
@@ -221,6 +237,9 @@ type InvitationState struct {
 	WasApplied bool `json:"wasApplied,omitempty"`
 	// Reply is, for a REPLY, who answered and how.
 	Reply *InvitationReply `json:"reply,omitempty"`
+	// ForwardedBy is, for a REQUEST one of the meeting's guests passed on (RFC 5546 › 3.2.2.6),
+	// that guest's address.
+	ForwardedBy string `json:"forwardedBy,omitempty"`
 	// RecurrenceID is the occurrence the message is about, as the message names it; nil for the
 	// whole event.
 	RecurrenceID *EventTime `json:"recurrenceID,omitempty"`

@@ -471,7 +471,7 @@ func (c *Coordinator) shownFromParts(ctx context.Context, row model.MessageRow, 
 	}
 	fields, _ := headerFields(header)
 	o := Opened{Row: row, ReplyTo: modelAddresses(head.ReplyTo), Bcc: modelAddresses(head.Bcc), Headers: fields,
-		DMARCPass: vouchedBy(fields, account), FromParts: true}
+		DMARCPass: vouchedBy(fields, account), Unsubscribe: unsubscribeFor(fields, row.From, account), FromParts: true}
 	texts := textEntities(parts)
 	if len(texts) == 0 {
 		return Opened{}, false

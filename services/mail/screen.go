@@ -62,6 +62,10 @@ type daySpent struct {
 // body is spared.
 const aheadSpentStep = 64 << 20
 
+// storeTime is the longest a read or write of the store may take where no caller's context
+// reaches.
+const storeTime = 10 * time.Second
+
 // loadSpent reads what fetching ahead took of the account's allowance today from the store, the
 // first time it is asked in this engine.
 func (c *Coordinator) loadSpent(id model.AccountID) {
@@ -72,7 +76,9 @@ func (c *Coordinator) loadSpent(id model.AccountID) {
 		return
 	}
 	var spent daySpent
-	if v, ok, err := c.cfg.Store.AccountSetting(context.Background(), id, store.SettingAheadSpent); err == nil && ok {
+	ctx, cancel := context.WithTimeout(context.Background(), storeTime)
+	defer cancel()
+	if v, ok, err := c.cfg.Store.AccountSetting(ctx, id, store.SettingAheadSpent); err == nil && ok {
 		var rec string
 		if json.Unmarshal([]byte(v), &rec) == nil {
 			if dayText, bytesText, ok := strings.Cut(rec, " "); ok {
@@ -97,7 +103,9 @@ func (c *Coordinator) keepSpent(id model.AccountID, spent daySpent) {
 	if err != nil {
 		return
 	}
-	if err := c.cfg.Store.SetAccountSetting(context.Background(), id, store.SettingAheadSpent, string(b)); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), storeTime)
+	defer cancel()
+	if err := c.cfg.Store.SetAccountSetting(ctx, id, store.SettingAheadSpent, string(b)); err != nil {
 		c.log.Warn("bodies ahead", "account", string(id), "code", "allowance_not_kept")
 	}
 }
@@ -155,9 +163,9 @@ func (c *Coordinator) syncSoon(run context.Context, f model.Folder, opened bool)
 		if !ok {
 			return
 		}
-		c.begin(run, f.Account)
+		t := c.begin(run, f.Account)
 		shown := model.ShownSync(run)
-		c.record(shown, f.Account, c.syncFolderOn(shown, f.Account, s, f, c.piece(f, opened)))
+		c.end(shown, t, c.syncFolderOn(shown, f.Account, s, f, c.piece(f, opened)))
 	})
 }
 
@@ -320,13 +328,11 @@ func (c *Coordinator) endAheadWait(id model.AccountID) {
 // besides the Inbox (but those NOTIFY watches now), and the folder on screen when it is one synced
 // when opened.
 func (c *Coordinator) watchSet(ctx context.Context) {
-	t := time.NewTicker(c.cfg.WatchInterval)
-	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-c.after(PaceWatch, c.cfg.WatchInterval):
 		}
 		for id, s := range c.current(ctx) {
 			var folders []model.FolderID
@@ -359,8 +365,8 @@ func (c *Coordinator) watchSet(ctx context.Context) {
 				if err != nil {
 					continue
 				}
-				c.begin(ctx, id)
-				c.record(ctx, id, c.syncFolder(ctx, id, s, f))
+				t := c.begin(ctx, id)
+				c.end(ctx, t, c.syncFolder(ctx, id, s, f))
 			}
 		}
 	}
@@ -417,15 +423,10 @@ func (c *Coordinator) SetFolderSync(ctx context.Context, folder model.FolderID, 
 	if f.Kind == model.FolderInbox && (mode != "" && mode != store.ModeKept || alerts != nil && !*alerts) {
 		return model.Folder{}, ErrInboxAlwaysKept
 	}
-	if mode != "" {
-		if err := c.cfg.Store.SetFolderSyncMode(ctx, folder, mode); err != nil {
-			return model.Folder{}, storeErr(err)
-		}
-	}
-	if alerts != nil {
-		if err := c.cfg.Store.SetFolderAlerts(ctx, folder, *alerts); err != nil {
-			return model.Folder{}, storeErr(err)
-		}
+	if err := c.cfg.Store.SetFolderSync(ctx, folder, mode, alerts, c.cfg.Now()); errors.Is(err, store.ErrTooManyAlerts) {
+		return model.Folder{}, ErrTooManyAlerts
+	} else if err != nil {
+		return model.Folder{}, storeErr(err)
 	}
 	f, err = c.Folder(ctx, folder)
 	if err == nil && mode == store.ModeKept {
@@ -433,6 +434,18 @@ func (c *Coordinator) SetFolderSync(ctx context.Context, folder model.FolderID, 
 	}
 	return f, err
 }
+
+// AlertFolders are the account's folders besides the Inbox whose new mail the owner is told of.
+func (c *Coordinator) AlertFolders(ctx context.Context, account model.AccountID) ([]model.FolderID, error) {
+	ids, err := c.cfg.Store.AlertFolders(ownersOwn(ctx), account)
+	return ids, storeErr(err)
+}
+
+// MaxAlertFolders is the most folders besides the Inbox whose new mail the owner is told of.
+const MaxAlertFolders = store.MaxAlertFolders
+
+// ErrTooManyAlerts is one alerting folder past MaxAlertFolders.
+var ErrTooManyAlerts = errors.New("mail: too many folders alert")
 
 // ErrInboxAlwaysKept is a folder sync the Inbox cannot have: it is always kept up to date, and its
 // new mail always told (its alerts are the account's).

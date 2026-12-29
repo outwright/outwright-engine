@@ -77,38 +77,50 @@ func Name(name, fallback string) string {
 		}
 		return r
 	}, name))
-	// No leading dot (a hidden file), and no trailing dot or space, which Windows drops when it
-	// makes the file.
-	name = strings.TrimRight(strings.TrimLeft(strings.TrimSpace(name), "."), ". ")
-	if name == "" || name == "/" {
-		return fallback
-	}
-	// What Windows refuses in a name: these characters, and its devices' names.
+	// No leading dot (a hidden file).
+	name = strings.TrimLeft(strings.TrimSpace(name), ".")
+	// What Windows refuses in a name.
 	name = strings.Map(func(r rune) rune {
 		if strings.ContainsRune(`<>:"|?*`, r) {
 			return '_'
 		}
 		return r
 	}, name)
-	stem, _, _ := strings.Cut(name, ".")
-	if slices.Contains(windowsDevices, strings.ToLower(stem)) {
-		name = "_" + name
+	// Trimmed again once cut: the cut may end the name right after a space or a dot.
+	name = trimmedEnd(cut(trimmedEnd(name), maxName-len(devicePrefix)))
+	if name == "" || name == "/" {
+		return fallback
 	}
-	// At most maxName bytes, the extension kept, cut between characters.
-	if len(name) > maxName {
-		ext := filepath.Ext(name)
-		if len(ext) > maxName/2 {
-			ext = ""
-		}
-		stem := name[:len(name)-len(ext)]
-		for len(stem)+len(ext) > maxName {
-			_, size := utf8.DecodeLastRuneInString(stem)
-			stem = stem[:len(stem)-max(size, 1)]
-		}
-		name = stem + ext
+	// Asked last, of the name as it is saved. Windows takes "con .txt" for the device too.
+	stem, _, _ := strings.Cut(name, ".")
+	if slices.Contains(windowsDevices, strings.ToLower(strings.TrimRight(stem, " "))) {
+		name = devicePrefix + name
 	}
 	return name
 }
+
+// trimmedEnd is name without trailing dots and spaces, which Windows drops when it makes the file.
+func trimmedEnd(name string) string { return strings.TrimRight(name, ". ") }
+
+// cut is name in at most limit bytes, the extension kept when it is short, cut between characters.
+func cut(name string, limit int) string {
+	if len(name) <= limit {
+		return name
+	}
+	ext := filepath.Ext(name)
+	if len(ext) > limit/2 {
+		ext = ""
+	}
+	stem := name[:len(name)-len(ext)]
+	for len(stem)+len(ext) > limit {
+		_, size := utf8.DecodeLastRuneInString(stem)
+		stem = stem[:len(stem)-max(size, 1)]
+	}
+	return stem + ext
+}
+
+// devicePrefix makes a device's name an ordinary one; a name is cut with room for it.
+const devicePrefix = "_"
 
 // maxName is the longest file name saved, in bytes: under every file system's limit.
 const maxName = 200

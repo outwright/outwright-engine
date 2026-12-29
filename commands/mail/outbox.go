@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/outwright/outwright-engine/commands"
 	"github.com/outwright/outwright-engine/model"
@@ -90,6 +91,13 @@ type PendingChange struct {
 	Message  string `json:"message,omitempty"`
 	Attempts int    `json:"attempts"`
 	Code     string `json:"code,omitempty"`
+	// HoldUntil is when a held send goes (Undo send), RFC 3339 in UTC; "" for none.
+	HoldUntil string `json:"hold_until,omitempty"`
+}
+
+// ReleasedAnswer is mail.pending_release's answer: how many held sends were let go.
+type ReleasedAnswer struct {
+	Released int `json:"released"`
 }
 
 // PendingID is the answer of mail.pending_retry and mail.pending_discard: the change's id.
@@ -118,11 +126,14 @@ func Outbox(d Deps) []commands.Spec {
 				{Name: "id", Kind: protocol.KindID},
 				{Name: "account", Kind: protocol.KindID},
 				{Name: "from", Kind: protocol.KindString},
+				{Name: "mailto", Kind: protocol.KindString},
 			}, []string{"account", "signature", "signature_html", "remote_pictures", "protect", "original", "reply", "calendar", "unquoted",
 				"left_out", "index", "size", "pictures"},
 			d.composeStart),
 		spec("mail.people", "List people", "List the people mail was exchanged with, the most first, then the contacts.",
-			protocol.ClassRead, []protocol.Param{{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(defaultPeople)}},
+			protocol.ClassRead, []protocol.Param{{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(defaultPeople)},
+				{Name: "account", Kind: protocol.KindID, Of: protocol.OfAccount,
+					Help: "Only this account's: its address or name, such as me@example.org"}},
 			nil, d.people),
 		spec("mail.pending", "List changes waiting", "List the mail and changes waiting to reach the servers. Mail being sent, and a change that failed, show here.",
 			protocol.ClassRead, []protocol.Param{{Name: "account", Kind: protocol.KindID, Of: protocol.OfAccount, Positional: 1,
@@ -132,10 +143,15 @@ func Outbox(d Deps) []commands.Spec {
 			protocol.ClassChange, pendingID, []string{"id"}, d.pendingRetry),
 		spec("mail.pending_discard", "Stop a send", "Stop a message being sent. It stays in Drafts, not sent.",
 			protocol.ClassDelete, pendingID, []string{"id"}, d.pendingDiscard),
+		spec("mail.pending_release", "Send held mail now", "Send the mail an app holds for Undo send now.",
+			protocol.ClassChange, []protocol.Param{{Name: "account", Kind: protocol.KindID, Of: protocol.OfAccount}},
+			[]string{"released"}, d.pendingRelease),
 	}
 	paths := map[string]string{"mail.pending": "mail outbox", "mail.pending_retry": "mail outbox retry", "mail.pending_discard": "mail outbox discard"}
 	for i := range specs {
 		specs[i].CLIPath = paths[specs[i].Name]
+		// The app's own, as it goes where it may be suspended: no agent or command line holds a send.
+		specs[i].NotForAgents = specs[i].Name == "mail.pending_release"
 		if name := specs[i].Name; name == "mail.pending_retry" || name == "mail.pending_discard" {
 			specs[i].Accounts = d.pendingAccount
 		}
@@ -144,11 +160,24 @@ func Outbox(d Deps) []commands.Spec {
 }
 
 func (d Deps) composeStart(ctx context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {
-	r, _, err := d.writeRequest(map[string]string{"kind": req.Params["kind"], "id": req.Params["id"], "account": req.Params["account"],
-		"from": req.Params["from"]})
+	params := map[string]string{"kind": req.Params["kind"], "id": req.Params["id"], "account": req.Params["account"],
+		"from": req.Params["from"]}
+	link, fromLink := req.Params["mailto"]
+	var body string
+	if fromLink {
+		m, ok := model.ParseMailto(link)
+		if kind := req.Params["kind"]; !ok || (kind != "" && kind != string(writing.KindNew)) {
+			return commands.Result{}, &commands.Failure{Code: protocol.CodeResolveFailed, Param: "mailto",
+				Msg: "That is not a mailto link for a new message."}
+		}
+		params["to"], params["cc"], params["bcc"] = strings.Join(m.To, ","), strings.Join(m.Cc, ","), strings.Join(m.Bcc, ",")
+		params["subject"], body = m.Subject, m.Body
+	}
+	r, _, err := d.writeRequest(params)
 	if err != nil {
 		return commands.Result{}, err
 	}
+	r.StartText = body
 	r.Writer, r.Owner = model.Writer{Agent: req.Writer.Agent, Platform: d.Platform}, req.Owner
 	draft, err := d.Mail.Compose(ctx, r, d.attachmentLimit())
 	if err != nil {
@@ -169,8 +198,9 @@ func (d Deps) composeStart(ctx context.Context, req commands.Request, _ commands
 		a.Files = append(a.Files, ComposeFile{Index: f.Index, Name: f.Name, Type: f.Type, Size: f.Size, ContentID: f.ContentID})
 	}
 	res := commands.Result{Payload: a}
-	if r.Kind == writing.KindNew {
-		// A fresh message's text is the owner's alone; any other starts from someone else's words.
+	if r.Kind == writing.KindNew && !fromLink {
+		// A fresh message's text is the owner's alone; any other, and one from a link another app
+		// gave, starts from someone else's words.
 		res.Trusted = []string{"text", "html"}
 	}
 	// The answer names the kind alone: the subject is someone else's words for all but a fresh
@@ -199,7 +229,7 @@ func (d Deps) people(ctx context.Context, req commands.Request, _ commands.Sink)
 	if limit <= 0 {
 		limit = defaultPeople
 	}
-	list, err := d.Mail.People(ctx, min(limit, maxPeople))
+	list, err := d.Mail.People(ctx, model.AccountID(req.Params["account"]), min(limit, maxPeople))
 	if err != nil {
 		return commands.Result{}, failure(err)
 	}
@@ -239,6 +269,9 @@ func pendingChange(p mailservice.Waiting) PendingChange {
 	if p.Action.Message != 0 {
 		c.Message = p.Action.Message.Wire()
 	}
+	if p.Action.HoldUntil > 0 {
+		c.HoldUntil = time.Unix(p.Action.HoldUntil, 0).UTC().Format(time.RFC3339)
+	}
 	switch {
 	case p.Code == "":
 	case p.Code == protocol.CodeSignInNeeded:
@@ -272,6 +305,14 @@ func (d Deps) pendingRetry(ctx context.Context, req commands.Request, _ commands
 
 func (d Deps) pendingDiscard(ctx context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {
 	return d.pendingDo(ctx, req, d.Mail.DiscardSend, "Stopped: the message is not sent and stays in Drafts.")
+}
+
+func (d Deps) pendingRelease(ctx context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {
+	n, err := d.Mail.ReleaseHeld(ctx, model.AccountID(req.Params["account"]))
+	if err != nil {
+		return commands.Result{}, failure(err)
+	}
+	return commands.Result{Payload: ReleasedAnswer{Released: n}, Answer: noun(n, "held message") + " sent now."}, nil
 }
 
 func (d Deps) pendingDo(ctx context.Context, req commands.Request,

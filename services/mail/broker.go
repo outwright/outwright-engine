@@ -52,9 +52,9 @@ type Budget struct {
 // same network (one address behind the router) share them, with a webmail or another client
 // besides. The daemon keeps to 4 and the phone, which also runs in the background and on a
 // metered connection, to 3: 7 together at most while only background work runs. Past its budget an
-// account goes only for the owner's own work, at most 2 (ceiling) and only while that work runs,
-// and the owner works on one device at a time: the daemon at its ceiling beside the phone at its
-// budget is 6 + 3, the phone at its ceiling beside the daemon at its budget 5 + 4, so 9 at the
+// account goes only for the owner's own work, at most 2 (ownerAllowance and aheadPlace) and only while that work runs,
+// and the owner works on one device at a time: the daemon at its most beside the phone at its
+// budget is 6 + 3, the phone at its most beside the daemon at its budget 5 + 4, so 9 at the
 // most, leaving one of Dovecot's 10 even then. (Gmail allows 15 per account.)
 var (
 	DaemonBudget = Budget{Total: 4}
@@ -69,16 +69,12 @@ var (
 // Besides it, the owner and a search take fetching ahead's connection at once: a connection lent
 // to fetching ahead counts as theirs from the moment they ask, and is closed when fetching ahead
 // gives it back at its set's end (about aheadBatchTime later). Fetching ahead's place counts once,
-// however many of its leases are out (aheadPlace), so an account is never more than ceiling past
+// however many of its leases are out (aheadPlace), so an account is never more than ownerAllowance + aheadPlace past
 // its budget.
 const ownerAllowance = 1
 
 // aheadPlace is how many of fetching ahead's leases the owner and a search may take the place of.
 const aheadPlace = 1
-
-// ceiling is the most connections an account opens past its budget: the owner's allowance and
-// fetching ahead's place.
-const ceiling = ownerAllowance + aheadPlace
 
 // turnPlace is where a borrow stands to the account's turn (Syncer.exclusive).
 type turnPlace int
@@ -450,14 +446,18 @@ func (b *Broker) give(l *Lease, broken bool) {
 	}
 }
 
-// inherit counts the leases prev (the broker this one replaces, closed) still has out as open
-// here, until they are returned: the account's connections stay within one budget across a
-// disconnect.
+// inherit counts the leases prev (the broker this one replaces) still has out as open here, until
+// they are returned: the account's connections stay within one budget across a disconnect. prev is
+// closed here, under the same lock that reads its count, if its closing has not come yet: the
+// connections it keeps idle are logged out, counted here until each LOGOUT is done, and every lease
+// returned from then on makes room here.
 func (b *Broker) inherit(prev *Broker) {
 	prev.mu.Lock()
+	idle, waiters := prev.closeLocked()
 	out := prev.open
 	prev.heir = b
 	prev.mu.Unlock()
+	prev.letGoClosed(idle, waiters)
 	b.mu.Lock()
 	b.open += out
 	b.mu.Unlock()
@@ -598,11 +598,26 @@ func (b *Broker) Wake(ctx context.Context, shown string) {
 // Each counts until its LOGOUT is done (in the heir's budget once there is one), as in give.
 func (b *Broker) Close() {
 	b.mu.Lock()
+	idle, waiters := b.closeLocked()
+	b.mu.Unlock()
+	b.letGoClosed(idle, waiters)
+}
+
+// closeLocked marks the broker closed and takes its kept connections and its waiters, for
+// letGoClosed; held by b.mu.
+func (b *Broker) closeLocked() ([]*brokered, []*waiter) {
 	b.closed = true
 	idle := b.idle
 	b.idle = nil
 	waiters := b.waiters
 	b.waiters = nil
+	return idle, waiters
+}
+
+// letGoClosed logs out the connections b, closed, kept, each counted until its LOGOUT is done
+// (released passes it on to the heir), and refuses its waiters.
+func (b *Broker) letGoClosed(idle []*brokered, waiters []*waiter) {
+	b.mu.Lock()
 	giveUp := b.giveUp
 	b.mu.Unlock()
 	for _, c := range idle {

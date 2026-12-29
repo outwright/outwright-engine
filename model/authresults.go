@@ -32,6 +32,17 @@ const (
 // vouches for nothing); nothing below it is read, and one that cannot be read whole (an
 // unended comment or quote, over 8 KiB) vouches for nothing.
 func DMARCVouched(fields []HeaderField, trusted func(authservID string) bool) string {
+	results, ok := trustedResults(fields, trusted)
+	if !ok {
+		return ""
+	}
+	return dmarcPass(results)
+}
+
+// trustedResults are the results (resinfos) of the topmost Authentication-Results header whose
+// authserv-id trusted takes, as DMARCVouched reads it; false when there is none, or it cannot be
+// read whole.
+func trustedResults(fields []HeaderField, trusted func(authservID string) bool) ([]string, bool) {
 	for _, f := range fields {
 		// Field names are ASCII (RFC 5322 § 2.2), compared without case in ASCII alone: Unicode
 		// folding would take a long s (U+017F) for an s.
@@ -44,16 +55,16 @@ func DMARCVouched(fields []HeaderField, trusted func(authservID string) bool) st
 		}
 		clean, whole := withoutComments(value)
 		parts := splitOutsideQuotes(clean, ';')
-		id, _, _ := strings.Cut(strings.TrimSpace(strings.Map(spaceForFWS, parts[0])), " ")
+		id, _, _ := strings.Cut(strings.Trim(strings.Map(spaceForFWS, parts[0]), " "), " ")
 		if !trusted(strings.ToLower(unquoted(id))) {
 			continue
 		}
 		if cut || !whole {
-			return ""
+			return nil, false
 		}
-		return dmarcPass(parts[1:])
+		return parts[1:], true
 	}
-	return ""
+	return nil, false
 }
 
 // asciiLower is text with its ASCII capitals made small, every other byte as it is.
@@ -90,7 +101,7 @@ func dmarcPass(results []string) string {
 		if !ok || !strings.EqualFold(method, "dmarc") {
 			continue
 		}
-		if !strings.EqualFold(result, "pass") {
+		if asciiLower(result) != "pass" {
 			return ""
 		}
 		for _, token := range tokens[1:] {

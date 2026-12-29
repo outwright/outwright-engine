@@ -30,3 +30,18 @@ func FuzzEndpointOf(f *testing.F) {
 	endpointOfSeeds(f, func(text string) { f.Add(text) })
 	f.Fuzz(checkEndpointOf)
 }
+
+// Any problem answer reads without a panic, as one of the request-level errors' names or none.
+func FuzzProblemType(f *testing.F) {
+	for _, s := range []string{`{"type":"urn:ietf:params:jmap:error:limit","limit":"maxSizeRequest"}`,
+		`{"type":"urn:ietf:params:jmap:error:notJSON"}`, `{"type":"about:blank","detail":"x"}`, `{"type":7}`, `[`, ``} {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(func(t *testing.T, body []byte) {
+		switch got := ProblemType(body); got {
+		case "", "limit", "not_json", "not_request", "unknown_capability":
+		default:
+			t.Fatalf("ProblemType(%q) = %q", body, got)
+		}
+	})
+}

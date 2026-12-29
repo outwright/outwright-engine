@@ -29,9 +29,15 @@ type Build struct {
 	Plus              string `json:"plus"`
 	MicrosoftClientID string `json:"microsoft_client_id"`
 	MicrosoftRedirect string `json:"microsoft_redirect"`
-	Relay             string `json:"relay"`
-	APNsEnvironment   string `json:"apns_environment"`
-	AppGroup          string `json:"app_group"`
+	// OAuthClientDocument is the https URL of the build's OAuth Client ID Metadata Document, the
+	// client id an own server without dynamic registration knows the app by; none in the open build.
+	OAuthClientDocument string `json:"oauth_client_document"`
+	Relay               string `json:"relay"`
+	APNsEnvironment     string `json:"apns_environment"`
+	AppGroup            string `json:"app_group"`
+	// PlusFeatures is the comma list of the features Plus holds (OUTWRIGHT_PLUS_FEATURES): "none"
+	// for none, and the full build's list when it lists none; unused in the open build.
+	PlusFeatures string `json:"plus_features"`
 	// Version is the app's version, which the engine answers with as its own.
 	Version string `json:"version"`
 }
@@ -52,6 +58,8 @@ func readBuild(raw []byte) (Build, error) {
 type Engine struct {
 	e      *compose.Engine
 	cancel context.CancelFunc
+	// root is the engine's own context, which Close ends.
+	root context.Context
 	// refreshes is RefreshAccount's context, which Interrupt ends.
 	refreshes context.Context
 	interrupt context.CancelFunc
@@ -100,6 +108,7 @@ func start(home string, build []byte, s *Services, syncing bool) (*Engine, error
 	// The build's relay, whichever the composition: push is offered with it.
 	o := composition(b, s.platform()).WithRelay(b.Relay, b.APNsEnvironment).OnPhone()
 	o.Version = b.Version
+	o.ClientDocument = b.OAuthClientDocument
 	if b.Plan != "" && b.Plan != o.Plan {
 		// The app was linked to another build's engine: never run as the wrong build.
 		cancel()
@@ -113,8 +122,8 @@ func start(home string, build []byte, s *Services, syncing bool) (*Engine, error
 		}
 		return nil, err
 	}
-	refreshes, interrupt := context.WithCancel(context.Background())
-	return &Engine{e: e, cancel: cancel, refreshes: refreshes, interrupt: interrupt}, nil
+	refreshes, interrupt := context.WithCancel(ctx)
+	return &Engine{e: e, root: ctx, cancel: cancel, refreshes: refreshes, interrupt: interrupt}, nil
 }
 
 // Pipe opens the owner's own connection to the engine.
@@ -122,7 +131,7 @@ func (e *Engine) Pipe() (*Pipe, error) {
 	if !e.started() {
 		return nil, errNoEngine
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(e.root)
 	return &Pipe{c: e.e.OwnerPipe(ctx), cancel: cancel}, nil
 }
 
@@ -156,7 +165,7 @@ func (e *Engine) Resume() error {
 	if !e.started() {
 		return errNoEngine
 	}
-	err := e.e.Resume(context.Background())
+	err := e.e.Resume(e.root)
 	if errors.Is(err, compose.ErrRunning) {
 		return errors.New(Running)
 	}

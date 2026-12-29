@@ -5,7 +5,6 @@ package transport
 
 import (
 	"context"
-	"time"
 )
 
 // Hold makes every command and settings request from now on wait for Release (an engine being
@@ -53,14 +52,11 @@ func (s *Server) waitReleased(ctx context.Context) error {
 // WaitRunning returns once no job is running (one waiting on the owner isn't), or with ctx's
 // error when it ends first.
 func (s *Server) WaitRunning(ctx context.Context) error {
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
 	for s.running() > 0 || s.inFlight() > 0 {
-		select {
-		case <-tick.C:
-		case <-ctx.Done():
-			return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		s.rest(ctx)
 	}
 	return nil
 }

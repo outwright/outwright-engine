@@ -21,6 +21,7 @@ const (
 
 // Read is the read commands: contacts.search, contacts.get, contacts.books and contacts.conflicts.
 func Read(d Deps) []commands.Spec {
+	limits := d.limits()
 	return []commands.Spec{
 		{
 			Command: protocol.Command{
@@ -31,7 +32,7 @@ func Read(d Deps) []commands.Spec {
 					{Name: "query", Kind: protocol.KindString, Positional: 1, Help: "What to look for: Anna, example.org, 070"},
 					{Name: "book", Kind: protocol.KindID, Of: protocol.OfBook, Help: "Only this address book's contacts, by name: Contacts"},
 					{Name: "account", Kind: protocol.KindID, Of: protocol.OfAccount, Help: "Only this account's contacts: you@example.org"},
-					{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(defaultLimit), Help: "At most this many contacts"},
+					{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(limits.SearchDefault), Help: "At most this many contacts"},
 				},
 				Trusted: contactTrusted,
 			},
@@ -99,7 +100,7 @@ func (d Deps) search(ctx context.Context, req commands.Request, _ commands.Sink)
 			}
 		}
 	}
-	cur.Limit = max(1, min(cur.Limit, maxLimit))
+	cur.Limit = max(1, min(cur.Limit, d.limits().SearchMax))
 	books, err := d.searchedBooks(ctx, cur.Book, cur.Account)
 	if err != nil {
 		return commands.Result{}, err

@@ -40,6 +40,9 @@ type Config struct {
 	HTTP *http.Client
 	// Now is the clock a written card's REV is stamped with; nil is time.Now.
 	Now func() time.Time
+	// Refused is told each queued change the server refused that is given up, with the server's
+	// refusal (a *SyncError over the DAV adapter's error); nil tells no one.
+	Refused func(err error)
 }
 
 // Syncer keeps one account's address books in step with its CardDAV server: the owner's queued
@@ -54,18 +57,17 @@ type Syncer struct {
 	now      func() time.Time
 	// googleCardDAVHost is Google's CardDAV host (googleCardDAVHost; a test's own server in tests).
 	googleCardDAVHost string
+	onRefused         func(err error)
 
 	mu      sync.Mutex
 	retired bool
-	// sortedFor is the contact addresses stored mail was last sorted against (none before the
-	// first sort, when there is nothing to sort for either).
-	sortedFor map[string]bool
+	sorted  sorting
 }
 
 // NewSyncer is a syncer for c.Account.
 func NewSyncer(c Config) *Syncer {
 	s := &Syncer{account: c.Account, store: c.Store, accounts: c.Accounts, lock: c.Lock, http: c.HTTP, now: c.Now,
-		googleCardDAVHost: googleCardDAVHost}
+		googleCardDAVHost: googleCardDAVHost, onRefused: c.Refused}
 	if s.lock == nil {
 		s.lock = &accounts.Lock{}
 	}
@@ -138,30 +140,43 @@ func (s *Syncer) RunChanges(ctx context.Context) error {
 // finish sorts stored mail again whatever step failed (the owner's own edits change the contacts
 // too), then is the first failure.
 func (s *Syncer) finish(ctx context.Context, failure error) error {
-	if err := s.resort(ctx); err != nil && failure == nil {
+	return s.sorted.finish(ctx, s.store, s.account.ID, failure)
+}
+
+// sorting is the contact addresses stored mail was last sorted against (none before the first
+// sort, when there is nothing to sort for either).
+type sorting struct {
+	mu        sync.Mutex
+	addresses map[string]bool
+}
+
+// finish sorts the account's stored mail again, then is failure, or the sort's own failure when
+// there was none.
+func (r *sorting) finish(ctx context.Context, st *store.Store, account model.AccountID, failure error) error {
+	if err := r.resort(ctx, st, account); err != nil && failure == nil {
 		return err
 	}
 	return failure
 }
 
 // resort moves stored mail from contacts to Focused when the account's contact addresses changed.
-func (s *Syncer) resort(ctx context.Context) error {
-	emails, err := s.store.ContactEmails(ctx, s.account.ID)
+func (r *sorting) resort(ctx context.Context, st *store.Store, account model.AccountID) error {
+	emails, err := st.ContactEmails(ctx, account)
 	if err != nil {
 		return storeErr(err)
 	}
-	s.mu.Lock()
-	same := maps.Equal(emails, s.sortedFor)
-	s.mu.Unlock()
+	r.mu.Lock()
+	same := maps.Equal(emails, r.addresses)
+	r.mu.Unlock()
 	if same {
 		return nil
 	}
-	if _, err := s.store.FocusContactsMail(ctx, s.account.ID); err != nil {
+	if _, err := st.FocusContactsMail(ctx, account); err != nil {
 		return storeErr(err)
 	}
-	s.mu.Lock()
-	s.sortedFor = emails
-	s.mu.Unlock()
+	r.mu.Lock()
+	r.addresses = emails
+	r.mu.Unlock()
 	return nil
 }
 
@@ -387,7 +402,7 @@ func (s *Syncer) client(ctx context.Context) (*dav.CardDAV, bool, error) {
 		return nil, false, credentialErr(err)
 	}
 	client := dav.Client{HTTP: s.http, User: a.User, Password: c.Password, Token: c.AccessToken, Hosts: accounts.DAVHosts(at, a),
-		TokenRefusedAs400: s.onGoogle()}
+		TokenRefusedAs400: s.onGoogle(), Renew: s.accounts.Renewal(a), Account: string(a.ID)}
 	return dav.NewCardDAV(client, at), true, nil
 }
 
@@ -441,4 +456,5 @@ var (
 	isGraphTrouble  = syncerr.IsGraphTrouble[syncOf]
 	isPassing       = syncerr.IsPassing[syncOf]
 	tryGap          = syncerr.TryGap[syncOf]
+	failureCode     = syncerr.CodeOf[syncOf]
 )

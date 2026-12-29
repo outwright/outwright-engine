@@ -99,34 +99,39 @@ func busy(t *testing.T, home string) {
 	})
 }
 
-func TestStopWithRefusesWhileAJobRunsAndNamesIt(t *testing.T) {
-	home := shortHome(t)
-	done := inProcess(t, home, "0.3.0")
-	busy(t, home)
-	err := client.StopWith(home, false, false)
-	var running *client.JobsRunningError
-	if !errors.Is(err, client.ErrJobsRunning) || !errors.As(err, &running) || len(running.Jobs) != 1 || running.Jobs[0].Command != "test.block" {
-		t.Fatalf("stop: %v", err)
+// A daemon with a job running is not stopped by the client without its force, nor replaced by a
+// newer one: the job is named, and the daemon keeps serving.
+func TestAJobKeepsADaemonFromStopping(t *testing.T) {
+	if !t.Run("stopping refuses while a job runs and names it, and stops at the force", func(t *testing.T) {
+		home := shortHome(t)
+		done := inProcess(t, home, "0.3.0")
+		busy(t, home)
+		err := client.StopWith(home, false, false)
+		var running *client.JobsRunningError
+		if !errors.Is(err, client.ErrJobsRunning) || !errors.As(err, &running) || len(running.Jobs) != 1 || running.Jobs[0].Command != "test.block" {
+			t.Fatalf("stop: %v", err)
+		}
+		stillServes(t, home)
+		if err := client.StopWith(home, true, false); err != nil {
+			t.Fatalf("force: %v", err)
+		}
+		wait.Recv(t, "the daemon to stop at the force", done)
+	}) {
+		return
 	}
-	stillServes(t, home)
-	if err := client.StopWith(home, true, false); err != nil {
-		t.Fatalf("force: %v", err)
-	}
-	wait.Recv(t, "the daemon to stop at the force", done)
-}
-
-func TestAStaleDaemonWithAJobIsNotReplaced(t *testing.T) {
-	home := shortHome(t)
-	done := inProcess(t, home, "0.2.0")
-	busy(t, home)
-	_, err := client.Dial(context.Background(), home, client.WithVersion("0.3.0"), client.WithDaemon("/nonexistent/outwrightd"))
-	if !errors.Is(err, client.ErrJobsRunning) {
-		t.Fatalf("dial: %v", err)
-	}
-	stillServes(t, home)
-	select {
-	case <-done:
-		t.Fatal("the stale daemon was stopped with its job")
-	default:
-	}
+	t.Run("a stale daemon with a job is not replaced by the newer one", func(t *testing.T) {
+		home := shortHome(t)
+		done := inProcess(t, home, "0.2.0")
+		busy(t, home)
+		_, err := client.Dial(context.Background(), home, client.WithVersion("0.3.0"), client.WithDaemon("/nonexistent/outwrightd"))
+		if !errors.Is(err, client.ErrJobsRunning) {
+			t.Fatalf("dial: %v", err)
+		}
+		stillServes(t, home)
+		select {
+		case <-done:
+			t.Fatal("the stale daemon was stopped with its job")
+		default:
+		}
+	})
 }

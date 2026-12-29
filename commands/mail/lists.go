@@ -131,7 +131,7 @@ func Lists(d Deps) []commands.Spec {
 				{Name: "filter", Kind: protocol.KindString, Choices: filterChoices, Default: "all",
 					Help: "Only unread, flagged or with attachments"},
 				{Name: "threads", Kind: protocol.KindIDs, CLIHidden: true},
-				{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(defaultListLimit),
+				{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(d.limits().ListDefault),
 					Help: "How many rows a page shows, up to 200"}},
 			listRowTrusted, d.list),
 		read("mail.thread", "List a thread", "List the messages of a conversation, oldest first.",
@@ -270,7 +270,7 @@ func (d Deps) list(ctx context.Context, req commands.Request, _ commands.Sink) (
 		}
 		from = mailservice.Page{Date: time.Unix(0, cur.Date), ID: model.MessageID(cur.ID)}
 	}
-	cur.Limit = max(1, min(cur.Limit, maxListLimit))
+	cur.Limit = max(1, min(cur.Limit, d.limits().ListMax))
 	folder, err := listFolder(cur.Folder)
 	if err != nil {
 		return commands.Result{}, err

@@ -399,7 +399,7 @@ func forgetFound(ctx context.Context, st *store.Store, account model.AccountID, 
 				edges[row.Folder] = time.Time{}
 				continue
 			}
-			edge = now.Add(-syncWindow(ctx, st))
+			edge = now.Add(-syncWindow(ctx, st, f.Account))
 			since, err := st.HeldSince(ctx, row.Folder)
 			if err != nil {
 				return nil, storeErr(err)

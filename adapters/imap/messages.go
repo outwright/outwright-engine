@@ -62,7 +62,7 @@ func (c *Client) fetchPreviewStarts(found map[uint32]MessageSummary) error {
 	for _, section := range sections {
 		uids := bySection[section]
 		slices.Sort(uids)
-		for _, chunk := range chunks(uids, fetchChunk) {
+		for _, chunk := range chunks(uids, c.timing.fetchChunkSize()) {
 			done, err := c.run(word("UID FETCH"), word(uidSetText(chunk)),
 				word("(UID BODY.PEEK["+section+"]<0."+strconv.Itoa(previewStart)+">)"))
 			var refused *Error
@@ -121,7 +121,7 @@ func (c *Client) Summaries(ctx context.Context, uids []uint32) ([]MessageSummary
 	var out []MessageSummary
 	err := c.perform(ctx, func() error {
 		found := map[uint32]MessageSummary{}
-		for _, chunk := range chunks(uids, fetchChunk) {
+		for _, chunk := range chunks(uids, c.timing.fetchChunkSize()) {
 			done, err := c.run(word("UID FETCH"), word(uidSetText(chunk)), word(c.summaryItemsFor()))
 			if err != nil {
 				return err
@@ -198,7 +198,7 @@ func (c *Client) Size(ctx context.Context, uid uint32) (int, bool, error) {
 func (c *Client) Sizes(ctx context.Context, uids []uint32) (map[uint32]int, error) {
 	found := map[uint32]int{}
 	err := c.perform(ctx, func() error {
-		for _, chunk := range chunks(uids, fetchChunk) {
+		for _, chunk := range chunks(uids, c.timing.fetchChunkSize()) {
 			done, err := c.run(word("UID FETCH"), word(uidSetText(chunk)), word("(UID RFC822.SIZE)"))
 			if err != nil {
 				return err
@@ -269,6 +269,36 @@ func (c *Client) BodyRange(ctx context.Context, uid uint32, offset, count int) (
 	return part, whole, err
 }
 
+// UIDsWithKeyword is the selected folder's messages with the keyword (RFC 9051 §6.4.4, KEYWORD);
+// a keyword that is not an atom finds none.
+func (c *Client) UIDsWithKeyword(ctx context.Context, keyword string) ([]uint32, error) {
+	if !isKeywordAtom(keyword) {
+		return nil, nil
+	}
+	var uids []uint32
+	err := c.perform(ctx, func() error {
+		var err error
+		uids, err = c.search(word("KEYWORD"), word(keyword))
+		return err
+	})
+	return uids, err
+}
+
+// isKeywordAtom is whether s is a keyword as an atom carries it: printable ASCII with none of
+// atom-specials (RFC 9051 §9) nor a backslash, at most 64 octets.
+func isKeywordAtom(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= ' ' || c >= 0x7f || strings.IndexByte(`(){%*"\]`, c) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // UIDsWithMessageID is the UIDs in the selected folder whose Message-ID is id (with or without
 // its angle brackets). SEARCH HEADER matches a substring, so each hit's own header is checked
 // too, in the same turn on the connection; of more than maxMessageIDHits hits only the newest
@@ -326,7 +356,7 @@ func (c *Client) EmailIDs(ctx context.Context, uids []uint32) (map[uint32]string
 		return out, nil
 	}
 	err := c.perform(ctx, func() error {
-		for _, chunk := range chunks(uids, fetchChunk) {
+		for _, chunk := range chunks(uids, c.timing.fetchChunkSize()) {
 			done, err := c.run(word("UID FETCH"), word(uidSetText(chunk)), word("(UID "+item+")"))
 			if err != nil {
 				return err
@@ -360,7 +390,7 @@ func (c *Client) SetFlags(ctx context.Context, flags []string, uids []uint32, ad
 		if add {
 			change = "+FLAGS.SILENT"
 		}
-		for _, chunk := range chunks(uids, storeChunk) {
+		for _, chunk := range chunks(uids, c.timing.storeChunkSize()) {
 			if _, err := c.run(word("UID STORE"), word(uidSetText(chunk)), word(change), word("("+strings.Join(valid, " ")+")")); err != nil {
 				return err
 			}
@@ -374,7 +404,7 @@ func (c *Client) SetFlags(ctx context.Context, flags []string, uids []uint32, ad
 func (c *Client) Flags(ctx context.Context, uids []uint32) (map[uint32][]string, error) {
 	found := map[uint32][]string{}
 	err := c.perform(ctx, func() error {
-		for _, chunk := range chunks(uids, storeChunk) {
+		for _, chunk := range chunks(uids, c.timing.storeChunkSize()) {
 			done, err := c.run(word("UID FETCH"), word(uidSetText(chunk)), word("(UID FLAGS)"))
 			if err != nil {
 				return err
@@ -400,7 +430,7 @@ func (c *Client) Flags(ctx context.Context, uids []uint32) (map[uint32][]string,
 func (c *Client) Move(ctx context.Context, uids []uint32, path string) (map[uint32]uint32, error) {
 	moved := map[uint32]uint32{}
 	err := c.perform(ctx, func() error {
-		for _, chunk := range chunks(uids, storeChunk) {
+		for _, chunk := range chunks(uids, c.timing.storeChunkSize()) {
 			set := uidSetText(chunk)
 			verb := "UID COPY"
 			if c.has("MOVE") {
@@ -464,6 +494,24 @@ func (c *Client) Append(ctx context.Context, msg []byte, path string, flags []st
 	return uid, known, err
 }
 
+// TrashGmail puts messages of the selected folder in Gmail's Trash by its label (UID STORE
+// +X-GM-LABELS (\Trash), Gmail's IMAP extensions), whether or not the Trash is shown to IMAP:
+// Gmail takes them out of every other label and deletes them for good after 30 days. Only on a
+// server offering X-GM-EXT-1.
+func (c *Client) TrashGmail(ctx context.Context, uids []uint32) error {
+	return c.perform(ctx, func() error {
+		if !c.has("X-GM-EXT-1") {
+			return &Error{Kind: KindExtensionMissing}
+		}
+		for _, chunk := range chunks(uids, c.timing.storeChunkSize()) {
+			if _, err := c.run(word("UID STORE"), word(uidSetText(chunk)), word("+X-GM-LABELS"), word(`(\Trash)`)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // Expunge removes the named messages of the selected folder that are marked \Deleted, and no
 // others. It needs UIDPLUS.
 func (c *Client) Expunge(ctx context.Context, uids []uint32) error {
@@ -471,7 +519,7 @@ func (c *Client) Expunge(ctx context.Context, uids []uint32) error {
 		if !c.has("UIDPLUS") {
 			return &Error{Kind: KindExtensionMissing}
 		}
-		for _, chunk := range chunks(uids, storeChunk) {
+		for _, chunk := range chunks(uids, c.timing.storeChunkSize()) {
 			if _, err := c.run(word("UID EXPUNGE"), word(uidSetText(chunk))); err != nil {
 				return err
 			}

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/outwright/outwright-engine/commands"
 	mailcmd "github.com/outwright/outwright-engine/commands/mail"
@@ -46,6 +47,23 @@ func TestComposeStartsAReplyAndKeepsNothing(t *testing.T) {
 	}
 	if got := f.search("folder:drafts").Messages; len(got) != 0 {
 		t.Errorf("a draft was kept: %d", len(got))
+	}
+	// A mailto link from another app starts a new message from it; its words are someone else's.
+	link := "mailto:anna@example.org?cc=bo@example.org&subject=Hi&body=Line%201%0D%0ALine%202%20%3Cb%3Ex%3C/b%3E"
+	m, res := answer[mailcmd.ComposeAnswer](f, "mail.compose", map[string]string{"mailto": link}, "")
+	if len(m.To) != 1 || m.To[0].Email != "anna@example.org" || len(m.Cc) != 1 || m.Cc[0].Email != "bo@example.org" || m.Subject != "Hi" {
+		t.Errorf("from a mailto link %+v", m)
+	}
+	if !strings.HasPrefix(m.Text, "Line 1\nLine 2 <b>x</b>") || strings.Contains(m.HTML, "<b>x</b>") || slices.Contains(res.Trusted, "text") || slices.Contains(res.Trusted, "html") {
+		t.Errorf("the link's body: text %q, html %q, trusted %v", m.Text, m.HTML, res.Trusted)
+	}
+	for _, refused := range []map[string]string{{"mailto": "https://example.org"}, {"mailto": link, "kind": "reply", "id": f.idOf("Plans")}} {
+		if _, err := f.run("mail.compose", refused, ""); code(err) != protocol.CodeResolveFailed || failedParam(err) != "mailto" {
+			t.Errorf("%v: %v", refused, err)
+		}
+	}
+	if got := f.search("folder:drafts").Messages; len(got) != 0 {
+		t.Errorf("a draft was kept from the link: %d", len(got))
 	}
 }
 
@@ -298,5 +316,83 @@ func TestComposeTrustsOnlyTheOwnersOwnText(t *testing.T) {
 		if strings.Contains(res.Answer, evil) {
 			t.Errorf("%v: the answer carries the text: %q", params, res.Answer)
 		}
+	}
+}
+
+// A send held for Undo answers its change, which mail.pending lists with its release time; it
+// waits in the queue until released, then goes.
+func TestWriteHoldAnswersThePendingChange(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	before := time.Now().Unix()
+	w := f.mustWrite(map[string]string{"to": "bo@example.org", "subject": "Wait", "send": "yes", "hold": "10"}, false)
+	after := time.Now().Unix()
+	p, _ := answer[mailcmd.PendingAnswer](f, "mail.pending", nil, "")
+	i := slices.IndexFunc(p.Pending, func(c mailcmd.PendingChange) bool { return c.Kind == string(model.ActionSend) })
+	if i < 0 || w.Pending == "" || p.Pending[i].ID != w.Pending {
+		t.Fatalf("answer %+v, pending %+v", w, p.Pending)
+	}
+	at, err := time.Parse(time.RFC3339, p.Pending[i].HoldUntil)
+	// Rounded up to the second: at most a second past the hold.
+	if err != nil || at.Unix() < before+10 || at.Unix() > after+11 {
+		t.Fatalf("held until %q (%v)", p.Pending[i].HoldUntil, err)
+	}
+	f.flush()
+	if n := len(f.smtp.Received()); n != 0 {
+		t.Fatalf("sent %d while held", n)
+	}
+	r, _ := answer[mailcmd.ReleasedAnswer](f, "mail.pending_release", nil, "")
+	if r.Released != 1 {
+		t.Fatalf("released %d", r.Released)
+	}
+	f.flush()
+	if n := len(f.smtp.Received()); n != 1 {
+		t.Fatalf("sent %d once released", n)
+	}
+}
+
+// A hold past a minute holds a minute; one below nothing holds nothing.
+func TestWriteHoldIsClamped(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	held := func(hold, subject string) string {
+		w := f.mustWrite(map[string]string{"to": "bo@example.org", "subject": subject, "send": "yes", "hold": hold}, false)
+		p, _ := answer[mailcmd.PendingAnswer](f, "mail.pending", nil, "")
+		for _, c := range p.Pending {
+			if c.ID == w.Pending {
+				return c.HoldUntil
+			}
+		}
+		t.Fatalf("%s: not pending", subject)
+		return ""
+	}
+	before := time.Now().Unix()
+	long := held("600", "Long")
+	after := time.Now().Unix()
+	at, err := time.Parse(time.RFC3339, long)
+	if err != nil || at.Unix() < before+60 || at.Unix() > after+61 {
+		t.Fatalf("600 held until %q", long)
+	}
+	if got := held("-5", "Negative"); got != "" {
+		t.Fatalf("-5 held until %q", got)
+	}
+}
+
+// An agent's send is never held, whatever it asks.
+func TestAnAgentsSendIsNotHeld(t *testing.T) {
+	f := newFixture(t)
+	f.connect()
+	spec, resolved, err := f.registry.Resolve("mail.write",
+		map[string]string{"to": "bo@example.org", "subject": "Agent", "send": "yes", "hold": "30"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spec.Run(ctx, commands.Request{Params: resolved, Account: resolved["account"],
+		Writer: model.Writer{Agent: true}}, nobody{}); err != nil {
+		t.Fatal(err)
+	}
+	f.flush()
+	if n := len(f.smtp.Received()); n != 1 {
+		t.Fatalf("sent %d", n)
 	}
 }

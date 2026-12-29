@@ -12,6 +12,7 @@ import (
 
 	"github.com/outwright/outwright-engine/adapters/jmap"
 	"github.com/outwright/outwright-engine/adapters/mime"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/store"
 )
@@ -25,6 +26,8 @@ import (
 // RunActions sends the queued changes in order, as Syncer's does. Nothing queued asks JMAP
 // nothing.
 func (s *JMAPSyncer) RunActions(ctx context.Context) error {
+	// The owner's queue takes no place among what is spaced.
+	ctx = retry.Unpaced(ctx)
 	return s.exclusive(queueTurn(ctx), func(ctx context.Context) error {
 		refusal, err := s.runQueue(ctx)
 		if err != nil {
@@ -36,6 +39,8 @@ func (s *JMAPSyncer) RunActions(ctx context.Context) error {
 
 // runQueue runs the account's queue over JMAP: the first refusal, or an error that ended the run.
 func (s *JMAPSyncer) runQueue(ctx context.Context) (refusal error, err error) {
+	// The queue is the owner's own: never spaced, whatever sync sends it.
+	ctx = retry.Unpaced(ctx)
 	a := s.Account()
 	pending, err := s.store.Pending(ctx, a.ID, 1)
 	if err != nil || len(pending) == 0 {
@@ -89,7 +94,7 @@ func (s *JMAPSyncer) matchQueued(ctx context.Context, c *jmap.Client) error {
 			if err != nil {
 				return s.err(err)
 			}
-			if err := s.refreshFolders(ctx, jmapFolders(boxes)); err != nil {
+			if err := s.refreshFolders(ctx, jmapFolders(boxes, s.reserved)); err != nil {
 				return err
 			}
 			_, _, ok, err = s.store.JMAPFolder(ctx, f)
@@ -109,8 +114,8 @@ func (s *JMAPSyncer) matchQueued(ctx context.Context, c *jmap.Client) error {
 }
 
 func (s *JMAPSyncer) host() *queueHost {
-	return &queueHost{store: s.store, accounts: s.accounts, protections: s.protections, journal: s.journal,
-		changes: s.changes, folders: s.folders}
+	return &queueHost{lock: s.lock, store: s.store, accounts: s.accounts, protections: s.protections, journal: s.journal,
+		changes: s.changes, held: s.held, folders: s.folders, smtpWaits: s.smtpWaits, sendHold: s.sendHold}
 }
 
 // jmapOps is serverOps over JMAP. A message is found by the Email id its row has, else the one it
@@ -197,7 +202,7 @@ func (o *jmapOps) transfer(p store.PendingAction, id model.MessageID, to model.F
 	r := o.r
 	dest, err := o.ensureFolder(to, 0)
 	if err != nil {
-		return false, err
+		return false, destinationFailed(err)
 	}
 	jmapID, ok, err := o.message(p, id)
 	if err != nil || !ok {
@@ -296,9 +301,21 @@ func (o *jmapOps) file(raw []byte, box string, keywords []string, received model
 	}
 	id, err := o.c.Import(o.r.ctx, blob, []string{box}, keywords, received.Date)
 	if err != nil {
-		return "", "", o.err(err)
+		return "", "", unrepeatable(o.err(err))
 	}
 	return id, blob, nil
+}
+
+// unrepeatable is err, a failure of a call not safe to send again as it was (an import, which a
+// gateway may answer 503 after its server took it), marked so: the next try looks for what it made.
+func unrepeatable(err error) error {
+	var se *SyncError
+	if !errors.As(err, &se) {
+		return err
+	}
+	marked := *se
+	marked.Unrepeatable = true
+	return &marked
 }
 
 // appendDraft imports the draft into Drafts, then destroys the copy saved before (the row's), and
@@ -493,7 +510,7 @@ func (o *jmapOps) listing() ([]jmapListed, error) {
 		if err != nil {
 			return nil, o.err(err)
 		}
-		o.listed = jmapFolders(boxes)
+		o.listed = jmapFolders(boxes, o.s.reserved)
 	}
 	return o.listed, nil
 }

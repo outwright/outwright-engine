@@ -33,6 +33,10 @@ const (
 	AnswerKeep = "keep"
 )
 
+// KindPresence is a question to the owner's own app: make this device's signing key, or sign
+// with it, with the owner's presence (protocol.md).
+const KindPresence = "presence"
+
 // AskOptionID is the one ACP permission option every ask carries, because ACP requires one; the
 // answer travels in _meta.
 const AskOptionID = "answered"

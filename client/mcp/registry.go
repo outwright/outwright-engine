@@ -269,7 +269,10 @@ func (c *Call) ArgsFor(command string) map[string]string {
 }
 
 // Paged is whether the call carries a cursor: a later page of the command its first page ran.
-func (c *Call) Paged() bool { return c.cursor != (pageCursor{Call: c.cursor.Call}) }
+func (c *Call) Paged() bool {
+	p := c.cursor
+	return p.Daemon != "" || p.Skip != 0 || p.Field != "" || p.Off != 0
+}
 
 var errNotUsed = errors.New("mcp: a tool ran a command it does not use")
 

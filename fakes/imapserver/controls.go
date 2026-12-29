@@ -5,8 +5,11 @@ package imapserver
 
 import (
 	"strings"
+	"testing"
+	"time"
 
 	"github.com/outwright/outwright-engine/fakes"
+	"github.com/outwright/outwright-engine/fakes/wait"
 )
 
 // Message is a stored message as a test reads it back.
@@ -54,6 +57,48 @@ func (s *Server) Deliver(message []byte, path string, flags ...string) uint32 {
 	s.tellIdlers(k)
 	s.tellNotified(k)
 	return uid
+}
+
+// DeliverAt is Deliver with the message's internal date (its arrival) given apart from its Date
+// header.
+func (s *Server) DeliverAt(message []byte, path string, arrived time.Time, flags ...string) uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := key(path)
+	if s.folders[k] == nil {
+		s.addFolder(k, "")
+	}
+	set := map[string]bool{}
+	for _, flag := range flags {
+		set[flag] = true
+	}
+	uid, ok := s.store(message, set, arrived, k)
+	if !ok {
+		return 0
+	}
+	s.tellIdlers(k)
+	s.tellNotified(k)
+	return uid
+}
+
+// CopyMessage copies the message uid of from into to as another client's COPY or MOVE does,
+// keeping its internal date (RFC 3501 › 6.4.7), and returns its UID there; 0 when there is none.
+func (s *Server) CopyMessage(from, to string, uid uint32) uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f := s.folders[key(from)]
+	if f == nil {
+		return 0
+	}
+	for _, m := range f.messages {
+		if m.uid == uid {
+			copied, _ := s.storeAs(m.data, map[string]bool{}, m.internalDate, key(to), m.emailID)
+			s.tellIdlers(key(to))
+			s.tellNotified(key(to))
+			return copied
+		}
+	}
+	return 0
 }
 
 // tellIdlers tells the sessions idling in the folder its size at once, as a server does when mail
@@ -129,9 +174,12 @@ func (s *Server) capabilityList(sess *session) string {
 	list = append(list, s.extensionCapabilities()...)
 	if len(s.oauthTokens) > 0 {
 		list = append(list, "AUTH=XOAUTH2")
-		if s.offersSASLIR {
-			list = append(list, "SASL-IR")
-		}
+	}
+	if s.offersBearer {
+		list = append(list, "AUTH=OAUTHBEARER")
+	}
+	if (len(s.oauthTokens) > 0 || s.offersBearer) && s.offersSASLIR {
+		list = append(list, "SASL-IR")
 	}
 	return strings.Join(list, " ")
 }
@@ -172,6 +220,21 @@ func (s *Server) ReportSizesAs(n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sizeAs = n
+}
+
+// ReportPartSizesAs makes BODYSTRUCTURE answer n as every part's size, as a server that lies about
+// them.
+func (s *Server) ReportPartSizesAs(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.partSizeAs = n
+}
+
+// FetchedBytes is how many bytes the FETCH answers sent so far came to.
+func (s *Server) FetchedBytes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fetchedBytes
 }
 
 // IgnoreRanges makes FETCH answer the whole message for BODY.PEEK[]<offset.count>.
@@ -241,8 +304,9 @@ func (s *Server) IdlingSessions() int {
 }
 
 // WaitUntilIdling returns once a session is idling (a test's signal to deliver), or the server
-// has stopped.
-func (s *Server) WaitUntilIdling() {
+// has stopped. A server that never idles fails t when wait.Limit passes.
+func (s *Server) WaitUntilIdling(t testing.TB) {
+	t.Helper()
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
@@ -257,7 +321,7 @@ func (s *Server) WaitUntilIdling() {
 	w := make(chan struct{})
 	s.idleWaiters = append(s.idleWaiters, w)
 	s.mu.Unlock()
-	<-w
+	wait.Recv(t, "the engine to start idling", w)
 }
 
 // LoginAttempts is how many LOGIN commands came.
@@ -267,7 +331,7 @@ func (s *Server) LoginAttempts() int {
 	return s.loginAttempts
 }
 
-// TokenAttempts is every XOAUTH2 sign-in the server received, in order.
+// TokenAttempts is every XOAUTH2 and OAUTHBEARER sign-in the server received, in order.
 func (s *Server) TokenAttempts() []fakes.TokenAttempt {
 	s.mu.Lock()
 	defer s.mu.Unlock()

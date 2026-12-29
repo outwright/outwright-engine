@@ -27,6 +27,17 @@ type pageCursor struct {
 	// in its text field, or the index in its list field.
 	Field string `json:"f,omitempty"`
 	Off   int    `json:"o,omitempty"`
+	// budget is the most characters one answer of this call carries; zero is answerBudget. It is
+	// the server's, never in a cursor.
+	budget int
+}
+
+// limit is the most characters one answer of the call carries.
+func (p pageCursor) limit() int {
+	if p.budget > 0 {
+		return p.budget
+	}
+	return answerBudget
 }
 
 const cursorPrefix = "mcp1."

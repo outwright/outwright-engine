@@ -39,9 +39,9 @@ func resyncPoint(f model.Folder, remembered uint64, known *[2]uint32) *imap.QRes
 	return &imap.QResyncPoint{UIDValidity: f.UIDValidity, ModSeq: remembered, Known: known}
 }
 
-// indexPage is how many held messages a reconcile reads and compares with the server at a time:
-// a page is one command of the IMAP adapter's.
-var indexPage = imap.UIDPage
+// defaultIndexPage is how many held messages a reconcile reads and compares with the server at a
+// time: a page is one command of the IMAP adapter's.
+const defaultIndexPage = imap.UIDPage
 
 // heldSpan is the lowest to the highest uid the folder holds; nil when it holds none.
 func heldSpan(ctx context.Context, st *store.Store, folder model.FolderID) (*[2]uint32, error) {
@@ -58,9 +58,9 @@ func heldSpan(ctx context.Context, st *store.Store, folder model.FolderID) (*[2]
 // eachHeldPage hands each, a page at a time lowest first, the folder's held messages with uids lo
 // to hi. Each page starts past the last one's highest uid, so what each removes does not move the
 // next.
-func eachHeldPage(ctx context.Context, st *store.Store, folder model.FolderID, lo, hi uint32, each func(map[uint32]model.MessageID) error) error {
+func eachHeldPage(ctx context.Context, st *store.Store, folder model.FolderID, lo, hi uint32, size int, each func(map[uint32]model.MessageID) error) error {
 	for lo > 0 && lo <= hi {
-		page, err := st.FolderIndexRange(ctx, folder, lo, hi, indexPage)
+		page, err := st.FolderIndexRange(ctx, folder, lo, hi, size)
 		if err != nil {
 			return storeErr(err)
 		}
@@ -71,7 +71,7 @@ func eachHeldPage(ctx context.Context, st *store.Store, folder model.FolderID, l
 			return err
 		}
 		last := slices.Max(slices.Collect(maps.Keys(page)))
-		if len(page) < indexPage || last >= hi {
+		if len(page) < size || last >= hi {
 			return nil
 		}
 		lo = last + 1
@@ -79,9 +79,17 @@ func eachHeldPage(ctx context.Context, st *store.Store, folder model.FolderID, l
 	return nil
 }
 
+// indexPageRows is how many held messages a reconcile of this syncer's compares at a time.
+func (s *Syncer) indexPageRows() int {
+	if s.indexPageSize > 0 {
+		return s.indexPageSize
+	}
+	return defaultIndexPage
+}
+
 // heldPages is eachHeldPage, each page's size told to the test's indexRead.
 func (s *Syncer) heldPages(ctx context.Context, folder model.FolderID, lo, hi uint32, each func(map[uint32]model.MessageID) error) error {
-	return eachHeldPage(ctx, s.store, folder, lo, hi, func(page map[uint32]model.MessageID) error {
+	return eachHeldPage(ctx, s.store, folder, lo, hi, s.indexPageRows(), func(page map[uint32]model.MessageID) error {
 		if s.indexRead != nil {
 			s.indexRead(len(page))
 		}
@@ -91,9 +99,9 @@ func (s *Syncer) heldPages(ctx context.Context, folder model.FolderID, lo, hi ui
 
 // heldIDs is the ids of every message the folder holds numbered, in uid order, read a page at a
 // time.
-func heldIDs(ctx context.Context, st *store.Store, folder model.FolderID) ([]model.MessageID, error) {
+func heldIDs(ctx context.Context, st *store.Store, folder model.FolderID, size int) ([]model.MessageID, error) {
 	var out []model.MessageID
-	err := eachHeldPage(ctx, st, folder, 1, math.MaxUint32, func(page map[uint32]model.MessageID) error {
+	err := eachHeldPage(ctx, st, folder, 1, math.MaxUint32, size, func(page map[uint32]model.MessageID) error {
 		out = append(out, idsOf(page)...)
 		return nil
 	})

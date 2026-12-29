@@ -42,10 +42,12 @@ type Service interface {
 	Address(ctx context.Context, account model.AccountID) *url.URL
 	IsAddressActive(ctx context.Context, account model.AccountID) bool
 	AddressDropped(ctx context.Context, account model.AccountID) bool
+	CoversFolders(ctx context.Context, account model.AccountID) bool
 	SetDeviceToken(ctx context.Context, token []byte)
 	SetIncluded(ctx context.Context, included bool) (changed bool, err error)
 	Enable(ctx context.Context, a model.Account) error
 	Disable(ctx context.Context, account model.AccountID) error
+	Want(ctx context.Context, a model.Account, on bool)
 	RenewAll(ctx context.Context) pushsvc.Renewed
 	IssueAddress(ctx context.Context, a model.Account, joining *url.URL) (*url.URL, error)
 	RemoveAddress(ctx context.Context, account model.AccountID) error
@@ -66,7 +68,13 @@ type Deps struct {
 	Push      Service
 	Accounts  Accounts
 	Transfers *transfer.Transfers
+	// Budgets are the times push.received gives the service; zero is today's.
+	Budgets Budgets
 }
+
+// Budgets are a push's time when the extension names none (Standard, 20 s) and the most it is
+// given (Max, a minute).
+type Budgets struct{ Standard, Max time.Duration }
 
 // RenewAnswer is push.renew's payload.
 type RenewAnswer struct {
@@ -95,6 +103,8 @@ type AccountStatus struct {
 	Address        string `json:"address"`
 	AddressActive  bool   `json:"address_active"`
 	AddressDropped bool   `json:"address_dropped"`
+	// Folders is whether push wakes the phone for the alerting folders too, not the Inbox alone.
+	Folders bool `json:"folders"`
 }
 
 // SwitchAnswer is push.enable's and push.disable's payload.
@@ -120,7 +130,15 @@ type ReceivedAnswer struct {
 
 // Commands is the push commands on d.
 func Commands(d Deps) []commands.Spec {
+	if d.Budgets.Standard <= 0 {
+		d.Budgets.Standard = standardBudget
+	}
+	if d.Budgets.Max <= 0 {
+		d.Budgets.Max = maxBudget
+	}
 	account := protocol.Param{Name: "account", Kind: protocol.KindID, Required: true}
+	// wait no: the owner's wish is answered at once and its result comes by the push broadcast.
+	waiting := protocol.Param{Name: "wait", Kind: protocol.KindBool, Default: protocol.BoolYes, CLIHidden: true}
 	spec := func(name, title, summary string, class protocol.Class, run commands.Handler, params ...protocol.Param) commands.Spec {
 		return commands.Spec{
 			Command: protocol.Command{Name: name, Title: title, Group: group, Summary: summary, Class: class,
@@ -135,8 +153,8 @@ func Commands(d Deps) []commands.Spec {
 			protocol.Param{Name: "token", Kind: protocol.KindString, Required: true}),
 		spec("push.included", "Push included", "Whether push is included for the owner, as the app's offering has it.",
 			protocol.ClassChange, d.included, protocol.Param{Name: "included", Kind: protocol.KindBool, Required: true}),
-		spec("push.enable", "Switch push on", "Switch push on for an account.", protocol.ClassChange, d.enable, account),
-		spec("push.disable", "Switch push off", "Switch push off for an account.", protocol.ClassChange, d.disable, account),
+		spec("push.enable", "Switch push on", "Switch push on for an account.", protocol.ClassChange, d.enable, account, waiting),
+		spec("push.disable", "Switch push off", "Switch push off for an account.", protocol.ClassChange, d.disable, account, waiting),
 		spec("push.renew", "Renew push", "Check push with the relay and move every subscription on.", protocol.ClassChange, d.renew),
 		spec("push.address", "Push address", "Hand out an account's push address, or join one a sender posts to.",
 			protocol.ClassChange, d.address, account, protocol.Param{Name: "join", Kind: protocol.KindString}),
@@ -144,7 +162,7 @@ func Commands(d Deps) []commands.Spec {
 			d.addressRemove, account),
 		spec("push.received", "Push received", "Fetch the pushed account's new mail, for the notification extension.",
 			protocol.ClassChange, d.received, protocol.Param{Name: "payload", Kind: protocol.KindString, Required: true},
-			protocol.Param{Name: "budget_ms", Kind: protocol.KindInt, Default: strconv.Itoa(int(standardBudget / time.Millisecond))}),
+			protocol.Param{Name: "budget_ms", Kind: protocol.KindInt, Default: strconv.Itoa(int(d.Budgets.Standard / time.Millisecond))}),
 		spec("push.shown", "Push shown", "Note what the notification extension showed for a push, and why, in the journal.",
 			protocol.ClassChange, d.shown, protocol.Param{Name: "payload", Kind: protocol.KindString, Required: true},
 			protocol.Param{Name: "why", Kind: protocol.KindString, Required: true, Choices: shownWhys},
@@ -214,6 +232,7 @@ func (d Deps) status(ctx context.Context, req commands.Request, _ commands.Sink)
 			st.Enabled = d.Push.IsEnabled(ctx, a.ID)
 			st.Guide, st.Address = text(d.Push.SetupGuide(ctx, a)), text(d.Push.Address(ctx, a.ID))
 			st.AddressActive, st.AddressDropped = d.Push.IsAddressActive(ctx, a.ID), d.Push.AddressDropped(ctx, a.ID)
+			st.Folders = st.Enabled && d.Push.CoversFolders(ctx, a.ID)
 		}
 		out.Accounts = append(out.Accounts, st)
 	}
@@ -278,6 +297,10 @@ func (d Deps) enable(ctx context.Context, req commands.Request, _ commands.Sink)
 	if err != nil {
 		return commands.Result{}, err
 	}
+	if req.Params["wait"] == protocol.BoolNo {
+		d.Push.Want(ctx, a, true)
+		return commands.Result{Payload: SwitchAnswer{Account: string(a.ID), Enabled: true}, Answer: "Push is on its way."}, nil
+	}
 	if err := d.Push.Enable(ctx, a); err != nil {
 		return commands.Result{}, failed(err)
 	}
@@ -289,6 +312,14 @@ func (d Deps) disable(ctx context.Context, req commands.Request, _ commands.Sink
 		return commands.Result{}, err
 	}
 	id := model.AccountID(req.Params["account"])
+	if req.Params["wait"] == protocol.BoolNo {
+		a, err := d.account(ctx, string(id))
+		if err != nil {
+			return commands.Result{}, err
+		}
+		d.Push.Want(ctx, a, false)
+		return commands.Result{Payload: SwitchAnswer{Account: string(id), Enabled: false}, Answer: "Push is going off."}, nil
+	}
 	if err := d.Push.Disable(ctx, id); err != nil {
 		return commands.Result{}, failed(err)
 	}
@@ -362,13 +393,13 @@ func (d Deps) received(ctx context.Context, req commands.Request, _ commands.Sin
 	if err := d.offered(); err != nil {
 		return commands.Result{}, err
 	}
-	budget := standardBudget
+	budget := d.Budgets.Standard
 	if text := req.Params["budget_ms"]; text != "" {
 		ms, err := strconv.Atoi(text)
 		if err != nil || ms <= 0 {
 			return commands.Result{}, commands.Fail(protocol.CodeResolveFailed, "the time left is not a length of time")
 		}
-		budget = time.Duration(min(ms, int(maxBudget/time.Millisecond))) * time.Millisecond
+		budget = time.Duration(min(ms, int(d.Budgets.Max/time.Millisecond))) * time.Millisecond
 	}
 	got := pushsvc.Received{Why: pushsvc.WhyUnknownSubscription}
 	raw := req.Params["payload"]

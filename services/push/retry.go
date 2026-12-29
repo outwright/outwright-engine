@@ -43,7 +43,7 @@ func (s *Service) due(ctx context.Context, account model.AccountID) bool {
 // failed keeps what renewal's try for the account ended with. A failure a wait can mend doubles
 // the wait before the next try; a server that did not prove itself is that twice, and the third
 // time in a row is kept as refused, as is every failure no wait mends (true: push for it is off
-// for good). What can be mended in the try itself (a refused App Attest key, a device the relay
+// for good). What can be mended in the try itself (a device the relay
 // lost) was mended there; what reaches here and is not known to pass is never tried again blind.
 func (s *Service) failed(ctx context.Context, account model.AccountID, err error) (refused bool) {
 	s.noteFailure(account, err)
@@ -73,18 +73,19 @@ func (s *Service) failed(ctx context.Context, account model.AccountID, err error
 }
 
 // mendedByWaiting is whether a wait may mend err: the mail server or the relay unreachable, busy,
-// not answering or answering garbled (a 5xx or a 408 included), the store failing, or App Attest
-// unable to answer now (Apple's server unavailable, no answer in time, the keychain locked
-// before the first unlock), or the relay no longer having the device or subscription (401, 404).
+// not answering or answering garbled (a 5xx or a 408 included), the store failing, the relay no
+// longer having the device or subscription (401, 404), or the relay refusing the app (403,
+// a fault of ours, put right at the relay: push is kept for then).
 func mendedByWaiting(err error) bool {
 	switch {
-	case attestCode(err) != "":
-		reason := attestReason(err)
-		return reason == "server_unavailable" || reason == "timeout" || reason == keychainLocked
-	case errors.Is(err, relay.ErrAttest):
-		return false
+	case errors.Is(err, relay.ErrRefused):
+		return true
+	case lasting(err):
+		// A sign-in refused or not to be made is the owner's to mend (their edit or sign-in forgets
+		// the wait) or the server's; a device the relay does not know, the next run's.
+		return true
 	case errors.Is(err, ErrMailServer), errors.Is(err, ErrStorage), errors.Is(err, relay.ErrRateLimited),
-		errors.Is(err, relay.ErrTransport), errors.Is(err, relay.ErrTimeout), errors.Is(err, relay.ErrMalformed):
+		errors.Is(err, relay.ErrTransport), errors.Is(err, relay.ErrTimeout), errors.Is(err, relay.ErrMalformed), errors.Is(err, relay.ErrNotSent):
 		return true
 	}
 	status := httpStatus(err)
@@ -92,12 +93,9 @@ func mendedByWaiting(err error) bool {
 	return status >= 500 || status == 408 || isGoneAtRelay(err)
 }
 
-// keychainLocked is the attester's reason for a keychain locked before the first unlock
-// (errSecInteractionNotAllowed): it opens once the phone is unlocked.
-const keychainLocked = "keychain_-25308"
-
 // noteFailure logs and journals a failure renewal met for the account, by its code (renewCode).
 func (s *Service) noteFailure(account model.AccountID, err error) {
+	s.reportFault(err)
 	code := renewCode(err)
 	s.cfg.Log.Warn("push", "account", string(account), "failed", code, "error", errorText(err))
 	if s.cfg.Journal != nil {

@@ -4,14 +4,17 @@
 package imap
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/lineconn"
 	"github.com/outwright/outwright-engine/adapters/retry"
+	"github.com/outwright/outwright-engine/adapters/wiretime"
 )
 
 // Writing commands and reading what comes back.
@@ -62,6 +65,8 @@ type completion struct {
 	hasCode  bool
 	text     string
 	untagged []response
+	// verb is the verb of the command it ends (verbOf), which a refusal names.
+	verb string
 }
 
 func (c *Client) nextTag() string {
@@ -92,24 +97,33 @@ func pieces(tag string, args []argument) [][]byte {
 type collected struct {
 	untagged []response
 	bytes    int
+	// challenge is the text of the last continuation request read.
+	challenge string
 }
 
 // execute runs a command and returns how it ended, NO and BAD included. A NO asking to wait
 // (askedToWait) is waited out and the command sent again, up to retry.Tries times, until another
-// answer or the call's end; past that the server's NO is the caller's.
+// answer or the call's end; past that the server's NO is the caller's. Each send is timed
+// (wiretime).
 func (c *Client) execute(args ...argument) (*completion, error) {
 	for try := 0; ; try++ {
 		if err := c.awaitPause(); err != nil {
 			return nil, err
 		}
 		done, err := c.executeOnce(args...)
-		if err != nil || !c.askedToWait(done, args) || try >= retry.Tries {
+		if err != nil || !c.askedToWait(done, args) {
+			return done, err
+		}
+		if try >= retry.Tries {
+			code, _ := waitCode(done)
+			c.timing.waits.GaveUp(c.noteContext(), "imap", c.pauseName, commandName(args), code)
 			return done, err
 		}
 	}
 }
 
-func (c *Client) executeOnce(args ...argument) (*completion, error) {
+func (c *Client) executeOnce(args ...argument) (done *completion, err error) {
+	defer c.timed(args, time.Now(), &done, &err)
 	tag := c.nextTag()
 	var col collected
 	ps := pieces(tag, args)
@@ -123,6 +137,39 @@ func (c *Client) executeOnce(args ...argument) (*completion, error) {
 		}
 	}
 	return nil, ErrProtocolViolation
+}
+
+// timed tells wiretime of the command args, sent from started: by its verb alone, failed unless
+// the server answered OK. The completion is marked with the verb.
+func (c *Client) timed(args []argument, started time.Time, done **completion, err *error) {
+	if *done != nil {
+		(*done).verb = verbOf(args)
+	}
+	if !wiretime.On() {
+		return
+	}
+	wiretime.Observe(wiretime.Request{Protocol: "imap", Op: verbOf(args), Server: c.server, Started: started,
+		Took: time.Since(started), Failed: *err != nil || *done == nil || (*done).status != statusOK})
+}
+
+// verbOf is a command's verb: its first word, and the second after UID (UID FETCH), whether the
+// command gives them as one argument or two.
+func verbOf(args []argument) string {
+	var words []string
+	for _, a := range args {
+		if a.kind != argWord || len(words) >= 2 {
+			break
+		}
+		words = append(words, strings.Fields(a.text)...)
+	}
+	if len(words) == 0 {
+		return "OTHER"
+	}
+	verb := wiretime.Verb(words[0])
+	if verb == "UID" && len(words) > 1 {
+		return verb + " " + wiretime.Verb(words[1])
+	}
+	return verb
 }
 
 // waitCodes are the response codes of a NO that asks to wait (RFC 5530): the server did not run
@@ -146,11 +193,20 @@ func (c *Client) askedToWait(done *completion, args []argument) bool {
 	}
 	code, ok := waitCode(done)
 	if !ok {
-		c.timing.waits.Answered(c.server)
+		c.timing.waits.Answered(c.pauseName)
 		return false
 	}
-	c.timing.waits.Busy("imap", c.server, commandName(args), code, 0)
+	c.timing.waits.BusyIn(c.noteContext(), "imap", c.pauseName, commandName(args), code, 0)
 	return true
+}
+
+// noteContext is the call's context naming the connection's account, for a note of its server's
+// ask to wait.
+func (c *Client) noteContext() context.Context {
+	if retry.AccountOf(c.ctx) != "" || c.account == "" {
+		return c.ctx
+	}
+	return retry.WithAccount(c.ctx, c.account)
 }
 
 // awaitPause waits out the server's pause before a command is sent; KindCancelled, nothing sent,
@@ -162,7 +218,7 @@ func (c *Client) awaitPause() error {
 	c.pauseMu.Lock()
 	c.pausing = true
 	c.pauseMu.Unlock()
-	waited := c.timing.waits.Wait(c.ctx, c.server)
+	waited := c.timing.waits.Wait(c.ctx, c.pauseName)
 	// The ctx is read under the lock that cutUnlessPausing reads pausing under: a ctx that ended
 	// while pausing was set (so the connection was not cut) ends the call here, nothing sent.
 	// One that ended keeps pausing set for the rest of the call, so a cut that comes late is not
@@ -223,6 +279,7 @@ func (c *Client) executeEach(each func(r response, n int) (cut bool), limit stre
 
 // executeEachOnce is executeEach sent once; handed is whether each was given an answer.
 func (c *Client) executeEachOnce(each func(r response, n int) (cut bool), limit streamLimit, args ...argument) (done *completion, handed bool, err error) {
+	defer c.timed(args, time.Now(), &done, &err)
 	tag := c.nextTag()
 	for _, p := range pieces(tag, args) {
 		if err := c.write(p); err != nil {
@@ -285,13 +342,14 @@ func (c *Client) responses(tag string, continuation bool, col *collected) (*comp
 		}
 		switch {
 		case r.kind == respContinuation && continuation:
+			col.challenge = r.text
 			return nil, nil
 		case r.kind == respStatus && r.tag == tag:
 			return &completion{status: r.status, code: r.code, hasCode: r.hasCode, text: clampText(r.text), untagged: col.untagged}, nil
 		case r.kind == respStatus && r.tag != "", r.kind == respContinuation:
 			return nil, ErrProtocolViolation
 		}
-		if len(col.untagged) >= maxUntagged {
+		if len(col.untagged) >= c.timing.untaggedLimit() {
 			return nil, ErrProtocolViolation
 		}
 		col.untagged = append(col.untagged, r)
@@ -315,7 +373,7 @@ func (c *Client) read(budget time.Duration) (response, int, error) {
 	} else {
 		budget = c.timing.response
 	}
-	r, n, err := readResponse(c.conn, perRead, budget, c.timing.literalBytesPerSecond)
+	r, n, err := readResponseWith(c.conn, perRead, budget, c.timing.literalBytesPerSecond, c.timing.readLimits)
 	if err != nil {
 		return response{}, 0, err
 	}

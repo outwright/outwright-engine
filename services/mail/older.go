@@ -57,7 +57,7 @@ func (s *Syncer) older(ctx context.Context, id model.FolderID, atLeast int, c *i
 		return false, storeErr(err)
 	}
 	if end.IsZero() {
-		end = s.now().Add(-syncWindow(ctx, s.store))
+		end = s.now().Add(-syncWindow(ctx, s.store, folder.Account))
 	}
 	before, err := c.UIDsBetween(ctx, nil, end)
 	if err != nil {

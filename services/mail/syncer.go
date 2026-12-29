@@ -7,11 +7,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/imap"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/accounts"
 	"github.com/outwright/outwright-engine/store"
@@ -35,15 +37,32 @@ const (
 	logoutWait = 2 * time.Second
 )
 
-// syncWindow is how far back a folder's mail is kept in step: the owner's sync window
-// (store.SettingSyncWindowDays), 90 days unless set; the default when the store cannot say.
-func syncWindow(ctx context.Context, st *store.Store) time.Duration {
-	return days(syncWindowDays(ctx, st))
+// batchRows is how many summaries one turn of a sync fetches.
+func (s *Syncer) batchRows() int {
+	if s.batchSize > 0 {
+		return s.batchSize
+	}
+	return batch
 }
 
-// syncWindowDays is the sync window in days.
-func syncWindowDays(ctx context.Context, st *store.Store) int {
-	n, err := st.SyncWindowDays(ctx)
+// batchPieceRows is how many of a batch are fetched before the owner's waiting changes go.
+func (s *Syncer) batchPieceRows() int {
+	if s.pieceSize > 0 {
+		return s.pieceSize
+	}
+	return batchPiece
+}
+
+// syncWindow is how far back the account's folders are kept in step: its sync window
+// (store.SettingSyncWindowDays, the account's own, L184), 90 days unless set; the default when the
+// store cannot say.
+func syncWindow(ctx context.Context, st *store.Store, account model.AccountID) time.Duration {
+	return days(syncWindowDays(ctx, st, account))
+}
+
+// syncWindowDays is the account's sync window in days.
+func syncWindowDays(ctx context.Context, st *store.Store, account model.AccountID) int {
+	n, err := st.SyncWindowDays(ctx, account)
 	if err != nil {
 		return store.DefaultSyncWindowDays
 	}
@@ -52,10 +71,13 @@ func syncWindowDays(ctx context.Context, st *store.Store) int {
 
 func days(n int) time.Duration { return time.Duration(n) * 24 * time.Hour }
 
-// Journal is where each send's outcome is noted, by code ("" for a message the server took), and
-// whether the send is tried again (false for one refused for good, back in Drafts).
+// Journal is where each send's outcome is noted, by code ("" for a message the server took) and
+// its failure's class (FailureRefused for one refused for good, back in Drafts), and each queued
+// change given up and undone (NoteSync of AreaMail, by its code and class): the message's, never
+// a failure of the account's sync.
 type Journal interface {
-	NoteSend(account model.AccountID, code string, retryable bool)
+	NoteSend(account model.AccountID, code string, class model.FailureClass)
+	NoteSync(account model.AccountID, kind, code string, class model.FailureClass)
 }
 
 // Config is what a Syncer works with.
@@ -81,12 +103,57 @@ type Config struct {
 	// Protections are the build's, asked when a body is kept and a draft is saved or sent; nil
 	// is none.
 	Protections *Protections
+	// Blocks is told each sync's new mail, to move a blocked sender's to Junk; nil moves none.
+	Blocks *Blocks
+	// Reserved are the names of folders at the top of the mailbox never listed (CoordinatorConfig's).
+	Reserved []string
+	// batch and batchPiece, when set (by tests), are how many summaries one turn fetches and how
+	// many go before the owner's waiting changes are let through; zero is batch and batchPiece.
+	batch, batchPiece int
+	// indexPage, when set (by tests), is how many held messages a reconcile compares with the
+	// server at a time; zero is the IMAP adapter's page.
+	indexPage int
+	// jmapWindow, when set (by tests), is the most messages a JMAP folder's window is asked for and
+	// a round of messages matched to their Emails holds; zero is maxJMAPWindow.
+	jmapWindow int
+	// beforeRows, when set (by tests), runs in a JMAP syncer between numbering the rows it fetched
+	// and writing them, with the account it syncs.
+	beforeRows func(model.Account)
+	// jmapWatchRetry and jmapWatchRetryMax, when set (by tests), are the first wait before a JMAP
+	// event source is opened again and the longest; zero is the usual second and five minutes.
+	jmapWatchRetry, jmapWatchRetryMax time.Duration
+	// renumberPage and maxRenumberPages, when set (by tests), are how many messages a page of a
+	// folder's renumbering holds and how many pages a folder may take; zero is the usual.
+	renumberPage, maxRenumberPages int
+	// reportTries, when set (by tests), is how many counted tries a report Graph keeps failing for
+	// a passing reason holds its move back; zero is reportTries' day of them.
+	reportTries int
+	// graphPages, when set (by tests), is how many pages of one listing the Graph client follows;
+	// zero is the adapter's maxPages.
+	graphPages int
+	// outsideWindow, when set (by tests), is how many held messages dated before the window one
+	// Graph sync of a folder refreshes by id; zero is maxOutsideWindow.
+	outsideWindow int
 	// aheadClock times fetching ahead's sets on the network and its groups of writes; nil is
 	// time.Now (a test's clock, CoordinatorConfig.AheadClock).
 	aheadClock func() time.Time
 	// idleTimer starts an IMAP IDLE's timers (imap.Client.TimeIdlesWith); nil is time.AfterFunc
 	// (a test's hand-fired timers, CoordinatorConfig.idleTimer).
 	idleTimer func(d time.Duration, f func()) (stop func() bool)
+	// Held is told the release time of each held send a run of the queue left waiting (Undo
+	// send), so the queue runs again then; nil tells nobody.
+	Held func(until time.Time)
+	// smtpWaits are the SMTP servers' pauses (a 421 or 451 waited out); nil is retry.Shared (a
+	// test's own, on its clock).
+	smtpWaits *retry.Waits
+	// waits are the IMAP servers' pauses; nil is retry.Shared (a test's own, on its clock).
+	waits *retry.Waits
+	// sendHold is the account's sending held for the owner, kept across its syncers (the
+	// coordinator's); nil is the syncer's own.
+	sendHold *sendHold
+	// log is where what the syncer does on its own (the JMAP event source) is logged; nil logs
+	// nowhere.
+	log *slog.Logger
 }
 
 // Change is what one step did to a folder's mail in the store.
@@ -126,14 +193,31 @@ type Syncer struct {
 	lock     *accounts.Lock
 	now      func() time.Time
 	// aheadNow times fetching ahead (Config.aheadClock).
-	aheadNow    func() time.Time
-	idleTimeout time.Duration
+	aheadNow func() time.Time
+	// batchSize and pieceSize are Config's batch and batchPiece.
+	batchSize, pieceSize int
+	// indexPageSize is Config's indexPage.
+	indexPageSize int
+	// renumberSize and renumberPages are Config's renumberPage and maxRenumberPages.
+	renumberSize, renumberPages int
+	idleTimeout                 time.Duration
 	// idleTimer starts the IDLE's timers on each connection (Config.idleTimer); nil is time.AfterFunc.
 	idleTimer   func(d time.Duration, f func()) (stop func() bool)
 	journal     Journal
 	changes     func(Change)
+	held        func(time.Time)
 	folders     func(added, changed, removed []model.FolderID)
 	protections *Protections
+	// smtpWaits are the SMTP servers' pauses (Config.smtpWaits).
+	smtpWaits *retry.Waits
+	// waits are the IMAP servers' pauses (Config.waits).
+	waits *retry.Waits
+	// sendHold is the account's sending held for the owner (Config.sendHold).
+	sendHold *sendHold
+	// blocks is told the new mail of each sync (Config.Blocks).
+	blocks *Blocks
+	// reserved are the folder names at the top of the mailbox never listed.
+	reserved []string
 
 	mu      sync.Mutex
 	account model.Account
@@ -215,9 +299,10 @@ func (s *Syncer) takeKeptAtSync() []model.MessageID {
 func NewSyncer(c Config) *Syncer {
 	s := &Syncer{
 		store: c.Store, accounts: c.Accounts, lock: c.Lock, now: c.Now, idleTimeout: c.IdleTimeout,
-		journal: c.Journal, changes: c.Changes, folders: c.FoldersChanged, account: c.Account, protections: c.Protections,
-		synced: map[model.FolderID]imap.FolderStatus{}, whole: map[model.FolderID]wholeFolder{}, budget: c.Budget,
-		aheadNow: c.aheadClock, idleTimer: c.idleTimer,
+		journal: c.Journal, changes: c.Changes, held: c.Held, folders: c.FoldersChanged, account: c.Account, protections: c.Protections,
+		blocks: c.Blocks, synced: map[model.FolderID]imap.FolderStatus{}, whole: map[model.FolderID]wholeFolder{}, budget: c.Budget,
+		reserved:  c.Reserved,
+		batchSize: c.batch, pieceSize: c.batchPiece, indexPageSize: c.indexPage, renumberSize: c.renumberPage, renumberPages: c.maxRenumberPages, aheadNow: c.aheadClock, idleTimer: c.idleTimer, smtpWaits: c.smtpWaits, waits: c.waits, sendHold: ownSendHold(c.sendHold),
 	}
 	if s.budget.Total == 0 {
 		s.budget = DaemonBudget
@@ -288,7 +373,7 @@ func (s *Syncer) dropFolderFrom(ctx context.Context, folder model.FolderID, was,
 
 // dropFolderIf tells what drop dropped of the folder, as it was held before.
 func (s *Syncer) dropFolderIf(ctx context.Context, folder model.FolderID, uidValidity uint32, drop func() (bool, error)) (bool, error) {
-	gone, err := heldIDs(ctx, s.store, folder)
+	gone, err := heldIDs(ctx, s.store, folder, s.indexPageRows())
 	if err != nil {
 		return false, err
 	}
@@ -636,6 +721,22 @@ func (s *Syncer) unchangedSince(ctx context.Context, folder model.FolderID, stat
 	return err == nil && held == w.held
 }
 
+// grownSince is whether the folder only grew since a sync held all of it: the same UIDVALIDITY, a
+// window no wider, nothing removed by this sync (removed) and the store holding as many of it, so
+// only uids from the UIDNEXT then (from) can be new. A server that gives no UIDNEXT tells nothing.
+func (s *Syncer) grownSince(ctx context.Context, folder model.FolderID, status imap.FolderStatus, windowStart time.Time,
+	removed int) (from uint32, grown bool) {
+	s.mu.Lock()
+	w, ok := s.whole[folder]
+	s.mu.Unlock()
+	if !ok || removed > 0 || status.UIDNext == 0 || w.uidNext == 0 || w.uidValidity != status.UIDValidity ||
+		windowStart.Before(w.windowStart) {
+		return 0, false
+	}
+	held, err := s.store.FolderNumbered(ctx, folder)
+	return w.uidNext, err == nil && held == w.held
+}
+
 // changedSinceSync is whether the folder is not as its last sync found it (a sync this syncer
 // never ran tells nothing).
 func (s *Syncer) changedSinceSync(folder model.FolderID, status imap.FolderStatus) bool {
@@ -717,7 +818,9 @@ func closedErr() error { return &SyncError{Kind: KindIMAP, Err: &imap.Error{Kind
 // giveUp's wait ends first.
 func logOut(c *imap.Client, giveUp func(cut func()) (stop func() bool)) {
 	stop := giveUp(func() { _ = c.Close() })
-	c.LogoutAwaitingClose(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), logoutWait)
+	defer cancel()
+	c.LogoutAwaitingClose(ctx)
 	stop()
 }
 
@@ -736,18 +839,19 @@ func (s *Syncer) connect(ctx context.Context, opened int) (*imap.Client, error) 
 	if err != nil {
 		return nil, credentialErr(err)
 	}
-	c, err := imap.Connect(ctx, at, s.accounts.TLS)
+	// Its server's asks to wait are logged with the account.
+	c, err := imap.Connect(retry.WithAccount(ctx, string(a.ID)), at, s.accounts.TLS)
 	if err != nil {
 		return nil, imapErr(err)
+	}
+	if s.waits != nil {
+		c.WaitOn(s.waits)
 	}
 	if s.idleTimer != nil {
 		c.TimeIdlesWith(s.idleTimer)
 	}
 	err = signInRenewing(ctx, s.accounts, a, cred, func(cred accounts.Credential) error {
-		if cred.AccessToken.IsZero() {
-			return c.Login(ctx, a.User, cred.Password)
-		}
-		return c.AuthenticateXOAuth2(ctx, a.User, cred.AccessToken)
+		return accounts.SignInIMAP(ctx, c, a, cred)
 	}, imapRefused)
 	if err != nil {
 		logOut(c, afterLogoutWait)
@@ -848,6 +952,12 @@ func (s *Syncer) inHeldTurn(ctx context.Context, r Role, body func(context.Conte
 // to ctx's waits (connwait.go).
 func (s *Syncer) leased(ctx context.Context, r Role, folder string, at turnPlace, again func() bool, body func(context.Context, *Lease) error) error {
 	ctx = model.TurnOf(ctx)
+	if retry.IsPaced(ctx) {
+		var err error
+		if ctx, err = s.pace(ctx, at); err != nil {
+			return err
+		}
+	}
 	turn := at == awaitsTurn
 	s.mu.Lock()
 	opened := s.generation
@@ -886,6 +996,23 @@ func (s *Syncer) leased(ctx context.Context, r Role, folder string, at turnPlace
 	}
 }
 
+// pace waits for the place of work nobody waits for (retry.Paced) on a server that asked to wait,
+// before it has a connection or the account's turn, and answers the ctx the work runs on, its
+// commands unpaced: none waits for its place with the turn held, the owner's work behind it. Work
+// that holds the turn already (at) waits for none.
+func (s *Syncer) pace(ctx context.Context, at turnPlace) (context.Context, error) {
+	if e, ok := accounts.Endpoint(s.Account().IMAP); ok && at != holdsTurn {
+		waits := s.waits
+		if waits == nil {
+			waits = retry.Shared
+		}
+		if err := waits.Pace(ctx, imap.ServerName(e)); err != nil {
+			return ctx, &SyncError{Kind: KindCancelled, Err: err}
+		}
+	}
+	return retry.Unpaced(ctx), nil
+}
+
 func breaks(err error) bool {
 	var se *SyncError
 	return errors.As(err, &se) && se.breaksConnection()
@@ -895,7 +1022,7 @@ func breaks(err error) bool {
 // any other the account has (a SELECT of another folder would pull the rug from under it; two
 // queues run at once could send a message twice).
 func (s *Syncer) exclusive(ctx context.Context, body func(context.Context) error) error {
-	ctx = model.TurnOf(ctx)
+	ctx = model.WithMailbox(model.TurnOf(ctx), s.Account())
 	started := time.Now()
 	if err := takeTurn(ctx, s.lock); err != nil {
 		return &SyncError{Kind: KindCancelled, Err: err}

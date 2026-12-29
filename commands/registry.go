@@ -94,8 +94,7 @@ type Result struct {
 	Answer  string
 	Next    string
 	// Private is values in the answer or payload for the submitting client alone, such as a
-	// passphrase made for the owner to write down: every other watcher of the job, and its
-	// replay, has them hidden.
+	// download token: every other watcher of the job, and its replay, has them hidden.
 	Private []string
 	// Trusted names fields of this answer that are ours beside the command's own Trusted, for an
 	// answer whose text is the owner's only some of the time (a fresh message's).

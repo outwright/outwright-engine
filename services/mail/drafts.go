@@ -104,7 +104,16 @@ func (r *runner) send(draftID model.MessageID, p store.PendingAction) (bool, err
 			r.stopped = true
 			return false, nil
 		}
+		// The addresses taken already (an earlier transaction's, a run before) are never sent to again.
+		sub.Recipients = slices.DeleteFunc(slices.Clone(sub.Recipients), func(a string) bool { return taken[strings.ToLower(a)] })
 		refusal, err := submit(sub)
+		if delivered := smtp.DeliveredTo(err); len(delivered) > 0 {
+			// Taken before the send failed: recorded as a whole submission is, so a send tried again
+			// goes only to the rest.
+			if err := st.AddSubmitted(context.WithoutCancel(r.ctx), draftID, delivered); err != nil {
+				return false, storeErr(err)
+			}
+		}
 		if errors.Is(err, errSendWaits) {
 			r.waiting = true
 			return false, nil

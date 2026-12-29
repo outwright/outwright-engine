@@ -160,11 +160,19 @@ func (h *NoiseHandshake) Split() (*NoiseTransport, error) {
 		return nil, ErrMalformed
 	}
 	h.spent = true
+	binding := append([]byte(nil), h.state.hash...)
 	first, second := h.state.split()
+	var t *NoiseTransport
+	var err error
 	if h.initiator {
-		return newTransport(first, second)
+		t, err = newTransport(first, second)
+	} else {
+		t, err = newTransport(second, first)
 	}
-	return newTransport(second, first)
+	if t != nil {
+		t.binding = binding
+	}
+	return t, err
 }
 
 // NoiseTransport is the two directions of an established Noise session. Each message is a
@@ -173,6 +181,9 @@ func (h *NoiseHandshake) Split() (*NoiseTransport, error) {
 // later Seal and Open fails. Seal and Open may run at once, each on its own goroutine; two Seals
 // (or two Opens) may not.
 type NoiseTransport struct {
+	// binding is the handshake's hash once it was done: the same on both sides of one session and on
+	// no other, what the confirmation code's exchange is bound to.
+	binding        []byte
 	send, receive  noiseCipher
 	sendCounter    uint64
 	receiveCounter uint64

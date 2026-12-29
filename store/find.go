@@ -107,16 +107,59 @@ func asciiWord(word string) (string, bool) {
 	return string(b), len(b) > 0
 }
 
-// wordDocs is how many messages hold the word, as the vocabulary tells: a word of ASCII letters
-// and digits is its term's count (0 when no message holds it); for any other, unknownDocs.
+// withoutShortTerm is whether word's last term, as the index's tokenizer splits it, is short (at
+// most shortest characters), and word without it: to:a ends in the short term a, and leaves to,
+// whose matches are few, to be read first. A word of other characters than ASCII is one term.
+func withoutShortTerm(word string, shortest int) (rest string, short bool) {
+	for i := range len(word) {
+		if word[i] >= utf8.RuneSelf {
+			return "", utf8.RuneCountInString(word) <= shortest
+		}
+	}
+	alnum := func(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+	end := len(word)
+	for end > 0 && !alnum(word[end-1]) {
+		end--
+	}
+	if end == 0 {
+		return "", len(word) <= shortest
+	}
+	start := end
+	for start > 0 && alnum(word[start-1]) {
+		start--
+	}
+	if end-start > shortest {
+		return "", false
+	}
+	rest = word[:start]
+	for rest != "" && !alnum(rest[len(rest)-1]) {
+		rest = rest[:len(rest)-1]
+	}
+	return rest, true
+}
+
+// wordDocs is how many messages hold the word at most, as the vocabulary tells: a word of ASCII is
+// its terms as the tokenizer splits it (to:owner2 is to and owner2), and as many messages hold it
+// as hold its rarest term (0 when no message holds one); for any other word, unknownDocs.
 func (s *Store) wordDocs(ctx context.Context, q execer, word string) (int, error) {
-	term, ok := asciiWord(word)
-	if !ok {
+	for i := range len(word) {
+		if word[i] >= utf8.RuneSelf {
+			return unknownDocs, nil
+		}
+	}
+	terms := strings.FieldsFunc(strings.ToLower(word), func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') })
+	if len(terms) == 0 {
 		return unknownDocs, nil
 	}
-	var n int
-	err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(doc), 0) FROM message_vocab WHERE term = ?`, term).Scan(&n)
-	return n, err
+	docs := unknownDocs
+	for _, term := range terms {
+		var n int
+		if err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(doc), 0) FROM message_vocab WHERE term = ?`, term).Scan(&n); err != nil {
+			return 0, err
+		}
+		docs = min(docs, n)
+	}
+	return docs, nil
 }
 
 // prefixTerms are the terms of the vocabulary starting with token, with the messages holding
@@ -140,22 +183,30 @@ func prefixTerms(ctx context.Context, q execer, token string, most int) (terms [
 }
 
 // ftsWords is text as an FTS5 expression of its words, every one quoted, the last a prefix, with
-// how many messages hold them all at most and how many terms a check of one message seeks. A last word of ASCII is expanded into the terms it starts when they are no
+// how many messages hold them all at most and how many terms a check of one message seeks; whole,
+// the last is a word like the others. A last word of ASCII is expanded into the terms it starts when they are no
 // more than maxVocabTerms, so a check seeks each of them rather than reading every match of the
 // prefix; with more, terms is 0. false when text has no words.
-func (s *Store) ftsWords(ctx context.Context, q execer, text string) (expr string, docs, terms int, ok bool, err error) {
+func (s *Store) ftsWords(ctx context.Context, q execer, text string, whole bool) (expr string, docs, terms int, ok bool, err error) {
 	words := queryWords(text)
 	if len(words) == 0 {
 		return "", 0, 0, false, nil
 	}
 	docs = unknownDocs
 	parts := make([]string, len(words))
-	for i, w := range words[:len(words)-1] {
+	exact := words[:len(words)-1]
+	if whole {
+		exact = words
+	}
+	for i, w := range exact {
 		n, err := s.wordDocs(ctx, q, w)
 		if err != nil {
 			return "", 0, 0, false, err
 		}
 		docs, terms, parts[i] = min(docs, n), terms+1, `"`+w+`"`
+	}
+	if whole {
+		return strings.Join(parts, " AND "), docs, terms, true, nil
 	}
 	last := words[len(words)-1]
 	parts[len(parts)-1] = `"` + last + `"*`
@@ -188,33 +239,43 @@ func (s *Store) ftsWords(ctx context.Context, q execer, text string) (expr strin
 type searchPart struct {
 	text, columns string
 	fields        []WordField
+	// whole is a last word that is no prefix: what is left of one whose short last term was left
+	// out (withoutShortTerm), its terms whole as written.
+	whole bool
 }
 
 // searchParts are q's values matched by words.
 func searchParts(q MailSearch) []searchPart {
 	var parts []searchPart
 	if strings.TrimSpace(q.Text) != "" {
-		parts = append(parts, searchPart{q.Text, "", []WordField{WordSubject, WordText}})
+		parts = append(parts, searchPart{text: q.Text, fields: []WordField{WordSubject, WordText}})
 	}
 	for _, v := range q.Subject[:min(len(q.Subject), maxSearchTerms)] {
-		parts = append(parts, searchPart{v, "subject", []WordField{WordSubject}})
+		parts = append(parts, searchPart{text: v, columns: "subject", fields: []WordField{WordSubject}})
 	}
 	for _, v := range q.From[:min(len(q.From), maxSearchTerms)] {
 		if !wholeAddress(strings.TrimSpace(v)) {
 			// The sender's whole address is a condition of its own (filters); the sender is
 			// never encrypted.
-			parts = append(parts, searchPart{v, "{sender_name sender_address}", nil})
+			parts = append(parts, searchPart{text: v, columns: "{sender_name sender_address}"})
 		}
 	}
 	return parts
 }
 
-// queryWords are text's words as a search takes them: split at spaces, quotes dropped, at most
-// maxQueryWords.
+// termRune is whether r is part of a term to the index's tokenizer (unicode61): a letter, a digit
+// or a mark; anything else separates terms.
+func termRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.IsMark(r) }
+
+// queryWords are text's words as a search takes them: split at spaces, quotes and NULs dropped, words of
+// no term left out, at most maxQueryWords.
 func queryWords(text string) []string {
 	var words []string
 	for _, w := range strings.FieldsFunc(truncate(text, maxQueryText), unicode.IsSpace) {
-		if w = strings.ReplaceAll(w, `"`, ""); w != "" {
+		// A word of no letter or digit is no term to the index's tokenizer: it matches nothing,
+		// and found nothing walks every message; it is left out, as a space is.
+		// A quote would end the word's FTS5 string, and FTS5 ends it at a NUL too.
+		if w = strings.NewReplacer(`"`, "", "\x00", "").Replace(w); strings.IndexFunc(w, termRune) >= 0 {
 			words = append(words, w)
 		}
 		if len(words) == maxQueryWords {
@@ -246,7 +307,8 @@ func ownWords(q MailSearch, shortest int) (expr string, short bool) {
 			e = p.columns + " : " + e
 		}
 		exprs = append(exprs, e)
-		short = short || utf8.RuneCountInString(words[len(words)-1]) <= shortest
+		_, last := withoutShortTerm(words[len(words)-1], shortest)
+		short = short || last
 	}
 	return strings.Join(exprs, " AND "), short
 }
@@ -263,8 +325,13 @@ func (s *Store) textMatch(ctx context.Context, q MailSearch, withoutShort bool) 
 		kept := parts[:0]
 		for _, p := range parts {
 			words := queryWords(p.text)
-			if len(words) > 0 && utf8.RuneCountInString(words[len(words)-1]) <= s.searchShort {
-				words = words[:len(words)-1]
+			if len(words) > 0 {
+				if rest, short := withoutShortTerm(words[len(words)-1], s.searchShort); short {
+					words = words[:len(words)-1]
+					if rest != "" {
+						words, p.whole = append(words, rest), true
+					}
+				}
 			}
 			if len(words) > 0 {
 				p.text = strings.Join(words, " ")
@@ -280,7 +347,7 @@ func (s *Store) textMatch(ctx context.Context, q MailSearch, withoutShort bool) 
 	var exprs []string
 	checkable := true
 	for _, p := range parts {
-		expr, docs, terms, ok, err := s.ftsWords(ctx, s.db, p.text)
+		expr, docs, terms, ok, err := s.ftsWords(ctx, s.readDB(ctx), p.text, p.whole)
 		if err != nil {
 			return textMatch{}, false, err
 		}
@@ -323,7 +390,7 @@ func (s *Store) findMail(ctx context.Context, q MailSearch, before Cursor, limit
 	if limit == 0 {
 		return nil, nil
 	}
-	people, err := fillDone(ctx, s.db, fillPeople)
+	people, err := fillDone(ctx, s.readDB(ctx), fillPeople)
 	if err != nil {
 		return nil, err
 	}
@@ -331,7 +398,7 @@ func (s *Store) findMail(ctx context.Context, q MailSearch, before Cursor, limit
 	if len(q.Folders) == 0 {
 		// A mail in two folders is found once, unless the search is in folders of the owner's
 		// choice, where the copy there is the one.
-		copies, err := fillDone(ctx, s.db, fillCopies)
+		copies, err := fillDone(ctx, s.readDB(ctx), fillCopies)
 		if err != nil {
 			return nil, err
 		}
@@ -342,7 +409,7 @@ func (s *Store) findMail(ctx context.Context, q MailSearch, before Cursor, limit
 		}
 	}
 	var held int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM message`).Scan(&held); err != nil {
+	if err := s.readDB(ctx).QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM message`).Scan(&held); err != nil {
 		return nil, err
 	}
 	var sources []mailSource
@@ -370,27 +437,30 @@ func (s *Store) findMail(ctx context.Context, q MailSearch, before Cursor, limit
 	if expr, short := ownWords(q, s.searchShort); short {
 		// A short last word: the mail's own words first; when they fill no page in a few, the
 		// other words' matches checked by the mail's own words; the vocabulary only without them.
-		// The mail kept encrypted is checked by its fingerprints beside its own words.
+		// Other words few messages hold are read first, never the walk. The mail kept encrypted is
+		// checked by its fingerprints beside its own words.
 		var sealed *sealedMatch
 		if s.seal != nil {
 			sealed = sealedWords(s.seal, searchParts(q))
 		}
 		own := s.withSealed(ctx, s.ownWordSource(ctx, expr), sealed)
-		ids, complete, err := s.findIn(ctx, q, append(slices.Clone(sources), own), held, filters, filterArgs, before, limit, ownPages*limit)
-		if err != nil {
-			return nil, err
-		}
-		if complete {
-			return s.foundRows(ctx, ids)
-		}
 		others, words, err := s.textMatch(ctx, q, true)
 		if err != nil {
 			return nil, err
 		}
-		if words {
-			if others.none {
-				return nil, nil
+		if words && others.none {
+			return nil, nil
+		}
+		if !words || others.docs > s.searchRare {
+			ids, complete, err := s.findIn(ctx, q, append(slices.Clone(sources), own), held, filters, filterArgs, before, limit, ownPages*limit)
+			if err != nil {
+				return nil, err
 			}
+			if complete {
+				return s.foundRows(ctx, ids)
+			}
+		}
+		if words {
 			ids, _, err := s.findIn(ctx, q, append(sources, s.wordSource(ctx, others, held, limit), own), held, filters, filterArgs, before, limit, 0)
 			if err != nil {
 				return nil, err
@@ -513,14 +583,14 @@ func (s *Store) wordSource(ctx context.Context, m textMatch, held int64, limit i
 	src := mailSource{
 		rare: m.docs <= s.searchRare || m.docs == unknownDocs,
 		matches: func(n int) ([]int64, error) {
-			return idColumn(ctx, s.db, `SELECT id FROM (`+m.set+`) LIMIT ?`, append(slices.Clone(m.args), n)...)
+			return idColumn(ctx, s.readDB(ctx), `SELECT id FROM (`+m.set+`) LIMIT ?`, append(slices.Clone(m.args), n)...)
 		},
 		share: 1,
 	}
 	if m.terms > 0 && checkCheaper(m, held, limit) {
 		src.share, src.path = share(m, held), pathCheck
 		src.check = func(candidates []int64) ([]int64, error) {
-			return idColumn(ctx, s.db, `SELECT id FROM (`+m.set+`) WHERE id IN (`+placeholders(len(candidates))+`)`,
+			return idColumn(ctx, s.readDB(ctx), `SELECT id FROM (`+m.set+`) WHERE id IN (`+placeholders(len(candidates))+`)`,
 				append(slices.Clone(m.args), int64s(candidates)...)...)
 		}
 		return s.withSealed(ctx, src, m.sealed)
@@ -537,7 +607,7 @@ func (s *Store) wordSource(ctx context.Context, m textMatch, held int64, limit i
 	}
 	src.rare, src.path = true, pathSet
 	src.matches = func(n int) ([]int64, error) {
-		matches, err := idColumn(ctx, s.db, `SELECT id FROM (`+m.set+`) LIMIT ?`, append(slices.Clone(m.args), n)...)
+		matches, err := idColumn(ctx, s.readDB(ctx), `SELECT id FROM (`+m.set+`) LIMIT ?`, append(slices.Clone(m.args), n)...)
 		if err == nil && len(matches) < n {
 			keep(matches)
 		}
@@ -545,7 +615,7 @@ func (s *Store) wordSource(ctx context.Context, m textMatch, held int64, limit i
 	}
 	src.check = func(candidates []int64) ([]int64, error) {
 		if set == nil {
-			matches, err := idColumn(ctx, s.db, m.set, m.args...)
+			matches, err := idColumn(ctx, s.readDB(ctx), m.set, m.args...)
 			if err != nil {
 				return nil, err
 			}
@@ -625,7 +695,7 @@ func scratchSearch(ctx context.Context, conn *sql.Conn) error {
 // so a check costs the group's words, whatever the vocabulary holds.
 func (s *Store) ownWordSource(ctx context.Context, expr string) mailSource {
 	return mailSource{share: 1, path: pathOwn, check: func(ids []int64) ([]int64, error) {
-		conn, err := s.db.Conn(ctx)
+		conn, err := s.readDB(ctx).Conn(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -673,7 +743,7 @@ func (s *Store) recipientSource(ctx context.Context, value string) (src mailSour
 		addresses = []string{personKey(v)}
 	} else {
 		like := "%" + likeEscaped(v) + "%"
-		rows, err := s.db.QueryContext(ctx, `SELECT address FROM person WHERE address LIKE ?1 ESCAPE '\'
+		rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT address FROM person WHERE address LIKE ?1 ESCAPE '\'
 			UNION SELECT address FROM person_name WHERE name LIKE ?1 ESCAPE '\' LIMIT ?2`, like, maxRecipientPeople+1)
 		if err != nil {
 			return mailSource{}, false, err
@@ -697,11 +767,11 @@ func (s *Store) recipientSource(ctx context.Context, value string) (src mailSour
 	// Loose: a person's mail is every message naming them, not only those naming them as v does.
 	src = mailSource{rare: len(addresses) <= maxRecipientPeople, loose: true, share: 1, path: pathCheck}
 	src.matches = func(n int) ([]int64, error) {
-		return idColumn(ctx, s.db, `SELECT DISTINCT message FROM person_message WHERE address IN (`+placeholders(len(addresses))+`)
+		return idColumn(ctx, s.readDB(ctx), `SELECT DISTINCT message FROM person_message WHERE address IN (`+placeholders(len(addresses))+`)
 			AND role & 2 != 0 LIMIT ?`, append(anys(addresses), n)...)
 	}
 	src.check = func(ids []int64) ([]int64, error) {
-		rows, err := s.db.QueryContext(ctx, `SELECT id, to_json, cc_json FROM message WHERE id IN (`+placeholders(len(ids))+`)`, int64s(ids)...)
+		rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT id, to_json, cc_json FROM message WHERE id IN (`+placeholders(len(ids))+`)`, int64s(ids)...)
 		if err != nil {
 			return nil, err
 		}
@@ -794,7 +864,7 @@ func (s *Store) findAmongMatches(ctx context.Context, q MailSearch, matches []in
 	if c, a := cursorCondition(before); c != "" {
 		conditions, args = append(conditions, c), append(args, a...)
 	}
-	return idColumn(ctx, s.db, `SELECT m.id FROM message m WHERE `+strings.Join(conditions, " AND ")+`
+	return idColumn(ctx, s.readDB(ctx), `SELECT m.id FROM message m WHERE `+strings.Join(conditions, " AND ")+`
 		ORDER BY m.date DESC, m.id DESC LIMIT ?`, append(args, limit)...)
 }
 
@@ -815,7 +885,7 @@ func scopeConditions(q MailSearch) ([]string, []any) {
 		}
 	}
 	// Junk is never searched, nor an account being removed.
-	sql = append(sql, "m.folder NOT IN (SELECT id FROM folder WHERE kind = 'junk')", "m.account NOT IN "+leavingAccounts)
+	sql = append(sql, "m.folder NOT IN (SELECT id FROM folder WHERE kind = 'junk')", "m.account NOT IN "+hiddenAccounts)
 	return sql, args
 }
 
@@ -855,8 +925,8 @@ func (s *Store) scopeFolders(ctx context.Context, q MailSearch) ([]int64, error)
 		conditions = append(conditions, "kind = 'inbox'")
 	}
 	// Junk is never searched, nor an account being removed.
-	conditions = append(conditions, "kind != 'junk'", "account NOT IN "+leavingAccounts)
-	return idColumn(ctx, s.db, `SELECT id FROM folder WHERE `+strings.Join(conditions, " AND ")+` ORDER BY id LIMIT ?`,
+	conditions = append(conditions, "kind != 'junk'", "account NOT IN "+hiddenAccounts)
+	return idColumn(ctx, s.readDB(ctx), `SELECT id FROM folder WHERE `+strings.Join(conditions, " AND ")+` ORDER BY id LIMIT ?`,
 		append(args, maxFolders)...)
 }
 
@@ -905,7 +975,7 @@ func (s *Store) findWalking(ctx context.Context, q MailSearch, filters []string,
 			c = " AND " + c
 		}
 		args := append(append(append([]any{st.folder}, a...), filterArgs...), st.size)
-		rows, err := s.db.QueryContext(ctx, `SELECT m.id, m.date FROM message m WHERE m.folder = ?`+c+where+`
+		rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT m.id, m.date FROM message m WHERE m.folder = ?`+c+where+`
 			ORDER BY m.date DESC, m.id DESC LIMIT ?`, args...)
 		if err != nil {
 			return err
@@ -1006,7 +1076,7 @@ func (s *Store) foundRows(ctx context.Context, ids []int64) ([]model.MessageRow,
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+messageColumns+`, 1 FROM message m WHERE m.id IN (`+placeholders(len(ids))+`)
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT `+messageColumns+`, 1 FROM message m WHERE m.id IN (`+placeholders(len(ids))+`)
 		ORDER BY m.date DESC, m.id DESC`, int64s(ids)...)
 	if err != nil {
 		return nil, err
@@ -1028,7 +1098,7 @@ func (s *Store) foundRows(ctx context.Context, ids []int64) ([]model.MessageRow,
 		for _, t := range list {
 			args = append(args, t)
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT thread, COUNT(DISTINCT CASE WHEN email_id = '' THEN 'row:' || id ELSE email_id END)
+		rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT thread, COUNT(DISTINCT CASE WHEN email_id = '' THEN 'row:' || id ELSE email_id END)
 			FROM message WHERE account = ? AND thread IN (`+placeholders(len(list))+`) GROUP BY thread`, args...)
 		if err != nil {
 			return nil, err

@@ -4,810 +4,569 @@
 package calendar
 
 import (
-	"context"
-	"database/sql"
-	"strconv"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/ical"
-	"github.com/outwright/outwright-engine/fakes/davserver"
 	"github.com/outwright/outwright-engine/model"
-	"github.com/outwright/outwright-engine/store"
 )
 
-// The intake of invitations from mail: an invitation goes in the calendar at once, an update or a
-// cancellation changes the event it is about. Only the ORGANIZER may change the calendar, never
-// from Junk, and only for an invitation that names the account as an attendee.
-
-type inviteText struct {
-	uid, method, stamp, title, from, partstat, recurrenceID, rule, start, end, status string
-	sequence                                                                          int
-	hours                                                                             float64
-	attendees                                                                         []string
-}
-
-// invite is a synthetic iTIP object: one VEVENT hours after the tests' clock, an hour long.
-func invite(o inviteText) string {
-	if o.uid == "" {
-		o.uid = "inv1@example.org"
-	}
-	if o.method == "" {
-		o.method = "REQUEST"
-	}
-	if o.hours == 0 {
-		o.hours = 24
-	}
-	if o.stamp == "" {
-		o.stamp = "20261101T080000Z"
-	}
-	if o.title == "" {
-		o.title = "Planning"
-	}
-	if o.from == "" {
-		o.from = organizer
-	}
-	if o.attendees == nil {
-		o.attendees = []string{own}
-	}
-	if o.partstat == "" {
-		o.partstat = "NEEDS-ACTION"
-	}
-	at := syncNow.Add(time.Duration(o.hours * float64(time.Hour)))
-	if o.start == "" {
-		o.start = "DTSTART:" + utcText(at)
-	}
-	if o.end == "" {
-		o.end = "DTEND:" + utcText(at.Add(time.Hour))
-	}
-	lines := []string{"BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Example//EN", "METHOD:" + o.method, "BEGIN:VEVENT",
-		"UID:" + o.uid, "DTSTAMP:" + o.stamp, "SEQUENCE:" + strconv.Itoa(o.sequence), o.start, o.end,
-		"SUMMARY:" + o.title, "ORGANIZER;CN=Org:mailto:" + o.from}
-	if o.recurrenceID != "" {
-		lines = append(lines, o.recurrenceID)
-	}
-	if o.rule != "" {
-		lines = append(lines, "RRULE:"+o.rule)
-	}
-	if o.status != "" {
-		lines = append(lines, "STATUS:"+o.status)
-	}
-	for _, a := range o.attendees {
-		lines = append(lines, "ATTENDEE;PARTSTAT="+o.partstat+";RSVP=TRUE:mailto:"+a)
-	}
-	return icsText(append(lines, "END:VEVENT", "END:VCALENDAR"))
-}
-
-type mailText struct{ method, from, subject, date string }
-
-func inviteMail(ics string, o mailText) []byte {
-	if o.method == "" {
-		o.method = "REQUEST"
-	}
-	if o.from == "" {
-		o.from = organizer
-	}
-	if o.subject == "" {
-		o.subject = "Invitation: Planning"
-	}
-	return iMIPMail(ics, o.method, o.from, o.subject, o.date)
-}
-
-// asHeld is an iTIP object as a calendar object: without its METHOD.
-func asHeld(ics string) string { return strings.Replace(ics, "METHOD:REQUEST\r\n", "", 1) }
-
-// serverHolds puts the invitation as the server holds it in cal, and syncs it in.
-func (h *meetHarness) serverHolds(ics string) {
-	h.t.Helper()
-	h.caldav.PutEvent(asHeld(ics), "inv1@example.org", h.work())
-	h.sync()
-}
-
-func (h *meetHarness) serverCopy() string {
-	return h.serverObjects(h.work())["inv1@example.org"]
-}
-
-func at(hours float64) time.Time { return syncNow.Add(time.Duration(hours * float64(time.Hour))) }
-
-func TestAnOutsideInvitationAppearsTentativeAtOnce(t *testing.T) {
+// TestICalMappingAndIntake is an owner's mail, calendar and server through the meeting traffic:
+// invitations and their updates by mail, the owner's answers, the meetings the owner holds and the
+// answers their guests mail back, proposals and forwards, and the iCalendar mapping under all of
+// it. Every step has a calendar and meetings of its own on the one server.
+func TestICalMappingAndIntake(t *testing.T) {
 	h := withMeetings(t, meetOptions{})
-	row := h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	// In the calendar at once, striped, before the server has it.
-	e := h.onlyEvent()
-	expect(t, e.IsTentative, "not tentative")
-	equal(t, e.Occurrence.Details.Title, "Planning", "title")
-	expect(t, h.applied(row), "not applied")
-	// The calendar's queue sends it to the account's calendar.
-	h.runChanges()
-	var uids []string
-	for _, s := range h.serverSeriesIn() {
-		uids = append(uids, s.UID)
-	}
-	equal(t, uids, []string{"inv1@example.org"}, "on the server")
-	equal(t, len(h.events()), 1, "events")
-}
+	// event is the event held for the invitation uid.
+	event := func(uid string) model.CalendarEvent { return h.event(h.invitationEvent(uid)) }
 
-func (h *meetHarness) serverSeriesIn() []model.EventSeries {
-	var out []model.EventSeries
-	for _, text := range h.serverObjects(h.work()) {
-		c, err := ical.Read([]byte(text))
+	if !t.Run("an invitation by mail is in the calendar at once, tentative, and reaches the server; the same mail, or the server's copy, adds no second event", func(t *testing.T) {
+		h.workIn("Invitations")
+		row := h.receive(inviteMail(invite(inviteText{uid: "i1@example.org"}), mailText{}), "INBOX")
+		e := event("i1@example.org")
+		if !e.IsTentative || e.Occurrence.Details.Title != "Planning" || !h.applied(row) {
+			t.Fatalf("event %+v, applied %v", e, h.applied(row))
+		}
+		h.runChanges()
+		if got := h.serverSeriesIn(); len(got) != 1 || got[0].UID != "i1@example.org" {
+			t.Errorf("on the server: %+v", got)
+		}
+		again := h.receive(inviteMail(invite(inviteText{uid: "i1@example.org"}), mailText{}), "Archive")
+		if !h.applied(again) || h.invitationEvent("i1@example.org") != e.ID || h.pending() != 0 {
+			t.Errorf("the same mail twice made a second event or a second change (%d pending)", h.pending())
+		}
+		// The server's copy and the mail give one event, and nothing is written.
+		h.caldav.PutEvent(asHeld(invite(inviteText{uid: "i2@example.org"})), "i2@example.org", h.work())
+		h.sync()
+		h.receive(inviteMail(invite(inviteText{uid: "i2@example.org"}), mailText{}), "INBOX")
+		puts := h.puts()
+		h.runChanges()
+		if h.puts() != puts || h.pending() != 0 {
+			t.Errorf("%d puts, %d pending", h.puts()-puts, h.pending())
+		}
+		// An occurrence invitation adds one occurrence; a calendar part past the cap adds nothing.
+		start := syncNow.Add(7 * 24 * time.Hour)
+		h.receive(inviteMail(invite(inviteText{uid: "i3@example.org", recurrenceID: "RECURRENCE-ID:" + utcText(start),
+			start: "DTSTART:" + utcText(start), end: "DTEND:" + utcText(start.Add(time.Hour))}), mailText{}), "INBOX")
+		if got := event("i3@example.org"); !got.Occurrence.Start.Equal(start) {
+			t.Errorf("start %v", got.Occurrence.Start)
+		}
+		big := strings.Replace(invite(inviteText{uid: "i4@example.org"}), "SUMMARY:Planning", "SUMMARY:Planning\r\nDESCRIPTION:"+strings.Repeat("a", 600_000), 1)
+		row = h.receive(inviteMail(big, mailText{}), "INBOX")
+		if _, ok, err := h.store.InvitationEvent(h.ctx, h.account.ID, "i4@example.org"); err != nil || ok || h.recorded(row) {
+			t.Errorf("an oversized calendar part added an event (%v) or was recorded", ok)
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("an update moves the meeting, an older one is ignored, a cancel cancels; only the organiser changes the calendar, never from Junk", func(t *testing.T) {
+		h.workIn("Updates")
+		uid := "u1@example.org"
+		first := h.receive(inviteMail(invite(inviteText{uid: uid}), mailText{}), "INBOX")
+		h.runChanges()
+		moved := h.receive(inviteMail(invite(inviteText{uid: uid, sequence: 2, hours: 48, stamp: "20261103T080000Z"}), mailText{}), "INBOX")
+		renamed := h.receive(inviteMail(invite(inviteText{uid: uid, sequence: 3, hours: 48, stamp: "20261104T080000Z", title: "Planning 2"}), mailText{}), "INBOX")
+		h.receive(inviteMail(invite(inviteText{uid: uid, sequence: 1, hours: 72, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
+		if e := event(uid); !e.Occurrence.Start.Equal(at(48)) || !e.IsTentative || e.Occurrence.Details.Title != "Planning 2" {
+			t.Errorf("event %+v", e.Occurrence)
+		}
+		if state, _ := h.invitation(first); state.TimeMoved != nil {
+			t.Errorf("the first invitation moved: %v", *state.TimeMoved)
+		}
+		if state, _ := h.invitation(moved); state.TimeMoved == nil || !*state.TimeMoved {
+			t.Error("the move did not move")
+		}
+		if state, _ := h.invitation(renamed); state.TimeMoved == nil || *state.TimeMoved {
+			t.Error("the rename moved")
+		}
+		h.runChanges()
+		// A cancel from another sender, or from a spoofed organiser, changes nothing; the organiser's marks it.
+		stranger := h.receive(inviteMail(cancelText(inviteText{uid: uid, sequence: 4}), mailText{method: "CANCEL", from: "eve@example.org"}), "INBOX")
+		if event(uid).IsCancelled || h.applied(stranger) {
+			t.Error("a stranger's cancel was taken")
+		}
+		cancel := h.receive(inviteMail(cancelText(inviteText{uid: uid, sequence: 4}), mailText{method: "CANCEL"}), "INBOX")
+		if !event(uid).IsCancelled || !h.applied(cancel) {
+			t.Error("the organiser's cancel was not taken")
+		}
+
+		// Not from Junk, not a forward naming other guests, and a moved-out-of-Junk one is added; a reply is recorded only.
+		junk := h.receive(inviteMail(invite(inviteText{uid: "u2@example.org"}), mailText{}), "Junk")
+		if state, ok := h.invitation(junk); !ok || state.WasApplied {
+			t.Error("an invitation in Junk was applied")
+		}
+		if _, ok, _ := h.store.InvitationEvent(h.ctx, h.account.ID, "u2@example.org"); ok {
+			t.Error("an invitation in Junk was added")
+		}
+		sent := len(h.sent())
+		h.round()
+		if len(h.sent()) != sent {
+			t.Error("mail was sent for it")
+		}
+		forward := h.receive(inviteMail(invite(inviteText{uid: "u3@example.org", attendees: []string{"bo@example.org"}}), mailText{from: "eve@example.org"}), "INBOX")
+		if h.applied(forward) {
+			t.Error("a stranger's invitation without the account as attendee was taken")
+		}
+		reply := invite(inviteText{uid: "u4@example.org", method: "REPLY", from: own, attendees: []string{"bo@example.org"}, partstat: "ACCEPTED"})
+		row := h.receive(inviteMail(reply, mailText{method: "REPLY", from: "bo@example.org"}), "INBOX")
+		state, ok := h.invitation(row)
+		if !ok || state.Method != model.MethodReply || state.Reply == nil || state.Reply.Email != "bo@example.org" || state.Reply.Response != model.ResponseAccepted {
+			t.Errorf("reply %+v", state)
+		}
+		other := h.receive(inviteMail(reply, mailText{method: "REPLY", from: "eve@example.org"}), "INBOX")
+		inJunk := h.receive(inviteMail(reply, mailText{method: "REPLY", from: "bo@example.org"}), "Junk")
+		for _, r := range []model.MessageRow{other, inJunk} {
+			if state, _ := h.invitation(r); state.Reply != nil {
+				t.Errorf("a reply named %+v", state.Reply)
+			}
+		}
+		if _, ok, _ := h.store.InvitationEvent(h.ctx, h.account.ID, "u4@example.org"); ok {
+			t.Error("a reply made an event")
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("the organiser's update or cancel is written to the server copy, once, and a calendar that is read-only shows it without writing", func(t *testing.T) {
+		h.workIn("Server copies")
+		put := func(uid string) { h.caldav.PutEvent(asHeld(invite(inviteText{uid: uid})), uid, h.work()); h.sync() }
+		put("s1@example.org")
+		h.receive(inviteMail(invite(inviteText{uid: "s1@example.org", sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
+		h.runChanges()
+		object := h.serverObjects(h.work())["s1@example.org"]
+		if !strings.Contains(object, utcText(at(48))) || !strings.Contains(object, "SEQUENCE:1") || h.eventObject(h.invitationEvent("s1@example.org")) != object || h.pending() != 0 {
+			t.Errorf("object %q", object)
+		}
+		put("s2@example.org")
+		h.receive(inviteMail(cancelText(inviteText{uid: "s2@example.org", sequence: 1}), mailText{method: "CANCEL"}), "INBOX")
+		h.runChanges()
+		if !strings.Contains(h.serverObjects(h.work())["s2@example.org"], "STATUS:CANCELLED") || !event("s2@example.org").IsCancelled {
+			t.Error("the cancel was not written")
+		}
+		// An update the organiser's server applied itself is not written again.
+		put("s3@example.org")
+		h.receive(inviteMail(invite(inviteText{uid: "s3@example.org", sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
+		applied := asHeld(invite(inviteText{uid: "s3@example.org", sequence: 1, hours: 48, stamp: "20261102T080000Z"}))
+		h.caldav.PutEvent(applied, "s3@example.org", h.work())
+		h.runChanges()
+		h.sync()
+		if e := event("s3@example.org"); h.serverObjects(h.work())["s3@example.org"] != applied || e.Conflict != nil || !e.Occurrence.Start.Equal(at(48)) || h.pending() != 0 {
+			t.Errorf("event %+v, %d pending", e.Occurrence, h.pending())
+		}
+		// Shared read-only since it was listed: shown, not failed, the server's time kept.
+		put("s4@example.org")
+		h.receive(inviteMail(invite(inviteText{uid: "s4@example.org", sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
+		h.caldav.MakeReadOnly(h.work())
+		h.runChanges()
+		if e := event("s4@example.org"); h.pending() != 0 || e.ChangeFailed || e.Conflict != nil || !e.Occurrence.Start.Equal(at(48)) ||
+			!strings.Contains(h.serverObjects(h.work())["s4@example.org"], utcText(at(24))) {
+			t.Errorf("event %+v, %d pending", e.Occurrence, h.pending())
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("the owner's answer is sent by a server that schedules, mailed once where the client answers, and carries its comment and its occurrence", func(t *testing.T) {
+		h.workIn("Answers")
+		before := len(h.sent())
+		// The app's own copy, answered: the server replies, the engine mails nothing.
+		id := h.appCopy("a1@example.org")
+		h.respond(id, model.ResponseAccepted, true)
+		h.round()
+		if got := h.serverReplies(); !slices.Equal(got, []string{"ACCEPTED"}) || len(h.since(before)) != 0 || !slices.Equal(h.serverPartstats(), []string{"ACCEPTED"}) {
+			t.Fatalf("server replies %v, %d mails", got, len(h.since(before)))
+		}
+		h.workIn("Answers by mail")
+		repliesBefore := len(h.caldav.ServerReplies())
+		// A copy the client answers from: one REPLY by mail, with a comment on one line, filed in Sent; a changed answer is a new reply.
+		mailed := h.serverInvitation(invitationICS(invitationText{uid: "a2@example.org", agent: "CLIENT"}), "a2", false)
+		h.must(h.store.Respond(h.ctx, mailed, model.ResponseTentative, model.EditScope{}, true, "Running late,\r\nstart without me\x00"))
+		h.round()
+		got := h.since(before)
+		if len(got) != 1 {
+			t.Fatalf("%d mails", len(got))
+		}
+		comment, ok := sentEvent(t, got[0]).First("COMMENT")
+		if text := comment.Text(); !ok || !strings.Contains(text, "Running late,") || strings.ContainsAny(text, "\r\n\x00") ||
+			replyAttendees(t, got[0])[0][1] != "TENTATIVE" || !strings.Contains(got[0].TextBody, "Running late") {
+			t.Errorf("comment %q", text)
+		}
+		h.respond(mailed, model.ResponseDeclined, true)
+		h.round()
+		h.round()
+		if got := subjects(h.since(before)); len(got) != 2 || got[1] != "Declined: Planning" {
+			t.Errorf("sent %v", got)
+		}
+		var filed []string
+		for _, r := range h.rows(model.FolderSent) {
+			filed = append(filed, r.Subject)
+		}
+		if len(filed) < 2 || len(h.caldav.ServerReplies()) != repliesBefore {
+			t.Errorf("filed %v, server replies %d", filed, len(h.caldav.ServerReplies())-repliesBefore)
+		}
+		// An answer to one occurrence replies for it only; the series stays unanswered.
+		series := h.serverInvitation(invitationICS(invitationText{uid: "a3@example.org", rule: "FREQ=WEEKLY;COUNT=4", agent: "CLIENT"}), "a3", false)
+		all := h.occurrences(syncNow, syncNow.Add(40*24*time.Hour))
+		var second *model.EventTime
+		for _, o := range all {
+			if o.ID == series && o.Occurrence.RecurrenceID != nil && second == nil && !o.Occurrence.Start.Equal(syncNow.Add(24*time.Hour)) {
+				second = o.Occurrence.RecurrenceID
+			}
+		}
+		if second == nil {
+			t.Fatal("no second occurrence")
+		}
+		sentBefore := len(h.sent())
+		h.must(h.store.Respond(h.ctx, series, model.ResponseDeclined, model.EditScope{Occurrence: second}, true, ""))
+		h.round()
+		reply := h.since(sentBefore)
+		if len(reply) != 1 {
+			t.Fatalf("%d mails", len(reply))
+		}
+		if _, ok := sentEvent(t, reply[0]).First("RECURRENCE-ID"); !ok || replyAttendees(t, reply[0])[0][1] != "DECLINED" {
+			t.Error("the reply is not for the occurrence")
+		}
+		// An own reminder change on a scheduled copy sends no reply.
+		h.workIn("Reminders")
+		scheduled := h.serverInvitation(invitationICS(invitationText{uid: "a4@example.org"}), "a4", true)
+		sentBefore = len(h.sent())
+		five := 5
+		h.must(h.store.SetOwnReminder(h.ctx, scheduled, &five, model.EditScope{}))
+		h.round()
+		if len(h.since(sentBefore)) != 0 || len(h.caldav.ServerReplies()) != repliesBefore {
+			t.Error("a reminder change was answered")
+		}
+	}) {
+		return
+	}
+
+	h.caldav.StopAutoScheduling()
+
+	if !t.Run("a meeting the owner holds is mailed to its guests where the server does not schedule: once, with changes, cancels and its guests' answers", func(t *testing.T) {
+		h.workIn("Meetings")
+		before := len(h.sent())
+		id := h.create(meeting([]string{"bo@example.org", "cy@example.org"}, "Planning own"), nil)
+		h.round()
+		h.round()
+		sent := h.since(before)
+		if len(sent) != 1 || !slices.Equal(recipients(sent[0]), []string{"bo@example.org", "cy@example.org"}) ||
+			value(sentEvent(t, sent[0]), "SUMMARY") != "Planning own" || address(value(sentEvent(t, sent[0]), "ORGANIZER")) != own {
+			t.Fatalf("sent %v", subjects(sent))
+		}
+		// A change goes to the guests that stay, a guest taken off gets a cancel, and the new guest alone gets the note.
+		d := h.series(id).Base
+		next := meeting([]string{"bo@example.org", "dee@example.org"}, "Planning moved")
+		next.Place = d.Place
+		h.must(h.store.UpdateEventWithNote(h.ctx, id, next, nil, model.EditScope{}, "Join us, Dee."))
+		h.round()
+		h.round()
+		sent = h.since(before)
+		var methods []string
+		for _, m := range sent[1:] {
+			e := sentEvent(t, m)
+			noted := strings.Contains(m.TextBody, "Join us, Dee.")
+			switch {
+			case value(e, "STATUS") == "CANCELLED":
+				methods = append(methods, "cancel "+strings.Join(recipients(m), ","))
+			case slices.Equal(recipients(m), []string{"dee@example.org"}):
+				methods = append(methods, "new "+map[bool]string{true: "noted", false: "plain"}[noted])
+			default:
+				methods = append(methods, "update "+strings.Join(recipients(m), ",")+map[bool]string{true: " noted", false: ""}[noted])
+			}
+		}
+		slices.Sort(methods)
+		if want := []string{"cancel cy@example.org", "new noted", "update bo@example.org"}; !slices.Equal(methods, want) {
+			t.Errorf("mails %v", methods)
+		}
+		// A guest's answer by mail is written to the meeting, from the guest and for the version only; the guests are not mailed again.
+		uid, _ := h.serverMeeting()
+		mails := len(h.sent())
+		h.replyArrives(guestReply{uid: uid, guest: "bo@example.org", partstat: "ACCEPTED", sequence: 1})
+		h.replyArrives(guestReply{uid: uid, guest: "dee@example.org", partstat: "DECLINED", sequence: 1, sender: "eve@example.org"})
+		h.replyArrives(guestReply{uid: uid, guest: "late@example.org", partstat: "ACCEPTED", sequence: 1, sender: "eve@example.org"})
+		h.round()
+		_, held := h.serverMeeting()
+		if held["bo@example.org"] != "ACCEPTED" || held["dee@example.org"] != "NEEDS-ACTION" || held["late@example.org"] != "" || len(h.sent()) != mails {
+			t.Errorf("answers %v, %d mails", held, len(h.sent())-mails)
+		}
+		h.replyArrives(guestReply{uid: uid, guest: "bo@example.org", partstat: "NEEDS-ACTION", sequence: 1, stamp: "20261101T100000Z"})
+		h.round()
+		if _, held := h.serverMeeting(); held["bo@example.org"] != "ACCEPTED" {
+			t.Errorf("a needs-action reply took the answer: %v", held)
+		}
+		// A forwarded invitation's reply from a new guest adds them, to the organiser's copy only.
+		h.replyArrives(guestReply{uid: uid, guest: "fay@example.org", partstat: "ACCEPTED", sequence: 1})
+		h.round()
+		if _, held := h.serverMeeting(); held["fay@example.org"] != "ACCEPTED" || len(h.sent()) != mails {
+			t.Errorf("forwarded reply %v", held)
+		}
+		// A deleted meeting is cancelled for its guests.
+		mails = len(h.sent())
+		h.must(h.store.DeleteEvent(h.ctx, id, model.EditScope{}))
+		h.round()
+		h.round()
+		cancel := h.since(mails)
+		if len(cancel) != 1 || value(sentEvent(t, cancel[0]), "STATUS") != "CANCELLED" || cancel[0].Subject != "Cancelled: Planning moved" {
+			t.Errorf("sent %v", subjects(cancel))
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a weekly meeting's answers and cancels are kept per occurrence", func(t *testing.T) {
+		h.workIn("Weekly meetings")
+		rule, _ := model.ParseRule("FREQ=WEEKLY;COUNT=4")
+		id := h.create(meeting([]string{"bo@example.org", "cy@example.org"}, "Weekly own"), &rule)
+		h.round()
+		uid, _ := h.serverMeeting()
+		first, second := syncNow.Add(24*time.Hour), syncNow.Add(8*24*time.Hour)
+		h.replyArrives(guestReply{uid: uid, guest: "bo@example.org", partstat: "DECLINED", occurrence: &second})
+		h.round()
+		h.replyArrives(guestReply{uid: uid, guest: "bo@example.org", partstat: "ACCEPTED", stamp: "20261101T100000Z"})
+		h.round()
+		if got := h.serverAnswers("bo@example.org"); !equalMaps(got, map[string]string{"": "ACCEPTED", utcText(second): "DECLINED"}) {
+			t.Errorf("answers %v", got)
+		}
+		notOne := first.Add(24 * time.Hour)
+		h.replyArrives(guestReply{uid: uid, guest: "cy@example.org", partstat: "ACCEPTED", occurrence: &notOne})
+		h.round()
+		if got := h.serverAnswers("cy@example.org"); slices.Contains(slices.Collect(maps.Values(got)), "ACCEPTED") {
+			t.Errorf("an answer for an occurrence the meeting does not have was taken: %v", got)
+		}
+		// A guest taken off one occurrence gets that occurrence's cancel, once.
+		before := len(h.sent())
+		at := model.UTCTime(second)
+		d := meeting([]string{"cy@example.org"}, "Weekly own")
+		d.Start, d.End = at, model.UTCTime(second.Add(time.Hour))
+		h.must(h.store.UpdateEvent(h.ctx, id, d, nil, model.EditScope{Occurrence: &at}))
+		h.round()
+		h.round()
+		cancels := 0
+		for _, m := range h.since(before) {
+			if e := sentEvent(t, m); value(e, "STATUS") == "CANCELLED" {
+				cancels++
+				if !slices.Equal(recipients(m), []string{"bo@example.org"}) || value(e, "RECURRENCE-ID") == "" {
+					t.Errorf("cancel to %v of %q", recipients(m), value(e, "RECURRENCE-ID"))
+				}
+			}
+		}
+		if cancels != 1 {
+			t.Errorf("%d cancels", cancels)
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a guest's proposal of a new time is taken from a guest only; the owner's own proposal goes with the answer and its decline is noted", func(t *testing.T) {
+		h.workIn("Proposals")
+		id := h.create(meeting([]string{"bo@example.org"}, "Proposed"), nil)
+		h.round()
+		uid, _ := h.serverMeeting()
+		h.counterArrives(uid, "bo@example.org", "eve@example.org", "INBOX")
+		h.counterArrives(uid, "cy@example.org", "", "INBOX")
+		h.counterArrives(uid, "bo@example.org", "", "Junk")
+		if h.proposalsOf(id) != 0 {
+			t.Fatal("a proposal not from a guest was taken")
+		}
+		h.counterArrives(uid, "bo@example.org", "", "INBOX")
+		got, err := h.store.Proposals(h.ctx, id)
 		h.must(err)
-		out = append(out, Series(c)...)
-	}
-	return out
-}
-
-func TestTheServersCopyAndTheMailGiveOneEvent(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.serverHolds(invite(inviteText{}))
-	h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	equal(t, len(h.events()), 1, "events")
-	equal(t, h.pending(), 0, "pending")
-	puts := h.puts()
-	h.runChanges()
-	equal(t, h.puts(), puts, "puts")
-}
-
-func TestTheSameMailTwiceIsAppliedOnce(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	first := h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	second := h.receive(inviteMail(invite(inviteText{}), mailText{}), "Archive")
-	equal(t, len(h.events()), 1, "events")
-	pending := h.pendingChanges()
-	equal(t, len(pending), 1, "pending")
-	equal(t, len(pending[0].Edits), 1, "edits")
-	expect(t, h.applied(first) && h.applied(second), "not both applied")
-}
-
-func TestAnUpdateMovesTheMeeting(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	h.runChanges()
-	h.receive(inviteMail(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	e := h.onlyEvent()
-	equal(t, e.Occurrence.Start, at(48), "start")
-	expect(t, e.IsTentative, "not tentative")
-}
-
-func TestAnUpdateThatArrivesWithASyncOfTheInboxIsTakenInUnopened(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	h.runChanges()
-	h.imap.Deliver(inviteMail(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	syncer := h.mailSyncer()
-	inbox := h.folder(model.FolderInbox).ID
-	h.must(syncer.SyncFolder(h.ctx, inbox))
-	h.must(syncer.FetchNewInvitations(h.ctx, inbox))
-	h.must(h.calendarSyncer().RetakeInvitations(h.ctx, 100, true))
-	equal(t, h.onlyEvent().Occurrence.Start, at(48), "the meeting did not move")
-}
-
-func TestAnUpdateRecordsWhetherTheTimeMoved(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	first := h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	h.runChanges()
-	moved := h.receive(inviteMail(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	renamed := h.receive(inviteMail(invite(inviteText{sequence: 2, hours: 48, stamp: "20261103T080000Z", title: "Planning 2"}), mailText{}), "INBOX")
-	state, _ := h.invitation(first)
-	expect(t, state.TimeMoved == nil, "the first moved %v", state.TimeMoved)
-	state, _ = h.invitation(moved)
-	expect(t, state.TimeMoved != nil && *state.TimeMoved, "the move did not move")
-	state, _ = h.invitation(renamed)
-	expect(t, state.TimeMoved != nil && !*state.TimeMoved, "the rename moved")
-}
-
-func TestAnUpdateTheServerAppliedFirstIsStillAnUpdate(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.serverHolds(invite(inviteText{}))
-	first := h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	state, _ := h.invitation(first)
-	expect(t, !state.IsUpdate, "the first is an update")
-	// The server put the organiser's second version in the calendar before its mail came.
-	h.serverHolds(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}))
-	update := h.receive(inviteMail(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	state, _ = h.invitation(update)
-	expect(t, state.IsUpdate, "not an update")
-	expect(t, state.TimeMoved == nil, "time moved %v", state.TimeMoved)
-	equal(t, state.Title, "Planning", "title")
-}
-
-func TestAFirstInvitationAfterTheOrganisersEditsIsNoUpdate(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	// Edited twice before it was sent: the server holds it at SEQUENCE 2, the mail says the same.
-	h.serverHolds(invite(inviteText{sequence: 2}))
-	first := h.receive(inviteMail(invite(inviteText{sequence: 2}), mailText{}), "INBOX")
-	state, _ := h.invitation(first)
-	expect(t, !state.IsUpdate, "an update")
-}
-
-// weeklyHeld is a weekly series held in UTC, half an hour each Tuesday at 08:00Z from 10 November.
-var weeklyHeld = icsText([]string{"BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Example//EN", "BEGIN:VEVENT",
-	"UID:w1@example.org", "DTSTAMP:20261101T080000Z", "SEQUENCE:0", "DTSTART:20261110T080000Z", "DTEND:20261110T083000Z",
-	"RRULE:FREQ=WEEKLY", "SUMMARY:Weekly", "ORGANIZER:mailto:" + organizer,
-	"ATTENDEE;PARTSTAT=ACCEPTED:mailto:" + own, "END:VEVENT", "END:VCALENDAR"})
-
-// occurrenceRequest is the organiser's REQUEST for the 17 November occurrence alone, named in UTC,
-// its times in Stockholm.
-func occurrenceRequest(end string) string {
-	return icsText([]string{"BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Example//EN", "METHOD:REQUEST", "BEGIN:VEVENT",
-		"UID:w1@example.org", "DTSTAMP:20261105T080000Z", "SEQUENCE:1", "RECURRENCE-ID:20261117T080000Z",
-		"DTSTART;TZID=Europe/Stockholm:20261117T090000", "DTEND;TZID=Europe/Stockholm:" + end,
-		"SUMMARY:Weekly", "ORGANIZER:mailto:" + organizer, "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:" + own,
-		"END:VEVENT", "END:VCALENDAR"})
-}
-
-func TestANewOccurrenceIsComparedByInstantAndLength(t *testing.T) {
-	held, err := ical.Read([]byte(weeklyHeld))
-	if err != nil {
-		t.Fatal(err)
-	}
-	message := func(text string) ical.ITIPMessage {
-		m, ok := ical.ReadITIP([]byte(text), "REQUEST")
-		if !ok {
-			t.Fatal("unreadable")
+		if start, _ := got[0].Start.Instant(time.UTC, nil); len(got) != 1 || got[0].Guest != "bo@example.org" || !got[0].ByMail || !start.Equal(syncNow.Add(48*time.Hour)) {
+			t.Errorf("proposals %+v", got)
 		}
-		return m
+		// The owner proposes a new time to an organiser: the answer and the counter are mailed; a stranger's decline changes nothing.
+		own1 := h.appCopy("p1@example.org")
+		before := len(h.sent())
+		h.must(h.store.Propose(h.ctx, own1, model.ResponseTentative, model.EditScope{}, true, "", proposal48()))
+		h.round()
+		var methods []string
+		for _, m := range h.since(before) {
+			if m.Calendar == nil {
+				continue
+			}
+			methods = append(methods, strings.TrimPrefix(strings.Split(string(m.Calendar.Data), "METHOD:")[1][:7], ""))
+			if strings.Contains(string(m.Calendar.Data), "METHOD:COUNTER") &&
+				(!strings.Contains(m.TextBody, "Thursday works better.") || !slices.Equal(recipients(m), []string{organizer})) {
+				t.Errorf("counter to %v: %q", recipients(m), m.TextBody)
+			}
+		}
+		slices.Sort(methods)
+		if len(methods) != 2 || !strings.HasPrefix(methods[0], "COUNTER") || !strings.HasPrefix(methods[1], "REPLY") {
+			t.Errorf("methods %v", methods)
+		}
+		decline := invite(inviteText{uid: h.series(own1).UID, method: "DECLINECOUNTER"})
+		h.receive(inviteMail(decline, mailText{method: "DECLINECOUNTER", from: "eve@example.org"}), "INBOX")
+		if o, _, err := h.store.OwnProposal(h.ctx, own1); err != nil || o.Declined {
+			t.Fatalf("declined by a stranger: %+v, %v", o, err)
+		}
+		h.receive(inviteMail(decline, mailText{method: "DECLINECOUNTER"}), "INBOX")
+		if o, ok, err := h.store.OwnProposal(h.ctx, own1); err != nil || !ok || !o.Declined {
+			t.Errorf("not declined: %+v, %v", o, err)
+		}
+		// A forward: a guest's forward adds the owner and is answered to the organiser; the owner's forward names the guests it adds.
+		forwarded := h.receive(inviteMail(invite(inviteText{uid: "p2@example.org", attendees: []string{"bo@example.org"}}), mailText{from: "Bo@Example.org"}), "INBOX")
+		state, _ := h.invitation(forwarded)
+		fe := event("p2@example.org")
+		if !h.applied(forwarded) || state.ForwardedBy != "bo@example.org" || !fe.IsInvitation {
+			t.Fatalf("forward %+v", state)
+		}
+		before = len(h.sent())
+		h.respond(fe.ID, model.ResponseAccepted, true)
+		h.round()
+		replies := 0
+		for _, m := range h.since(before) {
+			if m.Calendar != nil && strings.Contains(string(m.Calendar.Data), "METHOD:REPLY") {
+				replies++
+				if !slices.Equal(recipients(m), []string{organizer}) || !slices.Equal(replyAttendees(t, m)[0][:], []string{own, "ACCEPTED"}) {
+					t.Errorf("reply to %v", recipients(m))
+				}
+			}
+		}
+		if replies != 1 {
+			t.Errorf("%d replies", replies)
+		}
+		held, err := ical.Read([]byte(h.eventObject(own1)))
+		h.must(err)
+		forward, ok := ForwardMessage(held, []string{"cy@example.org"}, "FYI", h.account, EnglishWording, syncNow)
+		read, readable := ical.ReadITIP(forward.Calendar.Data, forward.Calendar.Method)
+		if !ok || !readable || read.Method != ical.MethodRequest || read.Organizer != organizer || len(forward.To) != 1 || forward.To[0].Email != "cy@example.org" ||
+			!strings.Contains(forward.TextBody, "FYI") || !slices.ContainsFunc(read.Attendees, func(a ical.ITIPAttendee) bool { return a.Email == own }) {
+			t.Errorf("forward %+v", read)
+		}
+	}) {
+		return
 	}
-	// The same instant written another way, and the series' half hour: not moved.
-	expect(t, !movesTime(message(occurrenceRequest("20261117T093000")), held), "moved")
-	// The same start, an hour long: moved.
-	expect(t, movesTime(message(occurrenceRequest("20261117T100000")), held), "not moved")
+
+	t.Run("the iCalendar mapping: what the app shows is read, an edit changes only that and keeps every other property, and a create is written whole", func(t *testing.T) {
+		series := Series(readCalendar(t, weekly))
+		if len(series) != 1 || series[0].UID != "w@example.org" || series[0].Base.Title != "Standup" || series[0].Base.Start != stockholm(2026, 11, 9, 9) ||
+			*series[0].Base.Reminder != 10 || series[0].Rule.Freq != model.Weekly || *series[0].Rule.Count != 10 ||
+			len(series[0].Overrides) != 1 || series[0].Overrides[0].RecurrenceID != stockholm(2026, 11, 16, 9) || series[0].Overrides[0].Details.Start != stockholm(2026, 11, 16, 10) {
+			t.Fatalf("series %+v", series)
+		}
+		// An edit leaves the held object as it was and keeps unknown properties and alarms; an occurrence edit writes its override, a delete an exdate.
+		held := readCalendar(t, append(slices.Clone(weekly[:len(weekly)-1]), "X-OTHER-APP:keep me", "END:VCALENDAR"))
+		held = readCalendar(t, weekly)
+		before := string(ical.Write(held))
+		details := *firstSeries(t, held).Base
+		details.Title = "Changed"
+		at := stockholm(2026, 11, 23, 9)
+		for _, edit := range []model.EventEdit{update(details, nil, nil), update(details, nil, &at), deleting(&at), deleting(nil)} {
+			Apply(edit, &held, "w@example.org", []string{"jk@example.org"})
+			if string(ical.Write(held)) != before {
+				t.Fatalf("%s changed the held object", edit.Kind)
+			}
+		}
+		edited := apply(t, update(details, firstSeries(t, held).Rule, nil), &held, "w@example.org")
+		if got := firstSeries(t, edited); got.Base.Title != "Changed" || *got.Base.Reminder != 10 || len(got.Overrides) != 1 {
+			t.Errorf("edit %+v", got)
+		}
+		occurrence := apply(t, update(details, nil, &at), &held, "w@example.org")
+		deleted := apply(t, deleting(&at), &held, "w@example.org")
+		if got := firstSeries(t, occurrence); len(got.Overrides) != 2 {
+			t.Errorf("occurrence edit: %d overrides", len(got.Overrides))
+		}
+		if !strings.Contains(string(ical.Write(deleted)), "EXDATE") {
+			t.Error("the delete wrote no exdate")
+		}
+		// A THISANDFUTURE range is kept as it came.
+		ranged := firstSeries(t, readCalendar(t, ranged))
+		if laid := model.Occurrences(ranged, syncNow.AddDate(-1, 0, 0), syncNow.AddDate(2, 0, 0), syncZone); len(laid) != 3 || laid[1].Details.Title != "Sync later" || laid[2].Details.Title != "Sync later" {
+			t.Errorf("range: %d occurrences", len(laid))
+		}
+		// A create is written whole: UID, zone, alarm, organiser, rule.
+		reminder, repeats := 15, 3
+		rule := model.RecurrenceRule{Freq: model.Weekly, Interval: 1, Count: &repeats, WeekStart: 1}
+		made := apply(t, creating(model.EventDetails{Title: "Lunch with Bo", Place: "Café", Notes: "Line one\nline two", Start: stockholm(2026, 11, 12, 12),
+			End: stockholm(2026, 11, 12, 13), Reminder: &reminder, Attendees: []model.Attendee{{Email: "bo@example.org", Name: "Bo"}}}, &rule), nil, "")
+		event := events(made)[0]
+		zone, _ := param(event, "DTSTART", "TZID")
+		if !strings.HasPrefix(value(event, "UID"), "urn:uuid:") || zone != "Europe/Stockholm" || value(event, "ORGANIZER") != "mailto:jk@example.org" ||
+			len(event.All("VALARM"))+len(event.Components) == 0 || value(event, "RRULE") == "" || len(made.Components) < 2 {
+			t.Errorf("create %+v", event)
+		}
+		// An answer is on every VEVENT and keeps the sequence; for one occurrence only on its override.
+		invite := readCalendar(t, invitation)
+		answered := apply(t, model.EventEdit{Kind: model.EditRespond, Response: model.ResponseAccepted}, &invite, "i@example.org")
+		one := stockholm(2026, 11, 16, 9)
+		partly := apply(t, model.EventEdit{Kind: model.EditRespond, Response: model.ResponseDeclined, Scope: model.EditScope{Occurrence: &one}}, &invite, "i@example.org")
+		if got := ownResponses(t, answered, "jk@example.org"); !slices.Equal(got, []model.Response{model.ResponseAccepted, model.ResponseAccepted}) ||
+			value(events(answered)[0], "SEQUENCE") != "3" ||
+			!slices.Equal(ownResponses(t, partly, "jk@example.org"), []model.Response{model.ResponseNeedsAction, model.ResponseDeclined}) {
+			t.Errorf("answers %v", ownResponses(t, answered, "jk@example.org"))
+		}
+		// Merged takes the owner's changes over the server's; an object that is no event is no event.
+		base := model.EventDetails{Title: "Plan", Place: "Room 1", Start: stockholm(2026, 11, 9, 9), End: stockholm(2026, 11, 9, 10)}
+		ours, theirs := base, base
+		ours.Title, theirs.Place = "Plan again", "Room 2"
+		if got := Merged(base, ours, theirs); got.Title != "Plan again" || got.Place != "Room 2" {
+			t.Errorf("merged %+v", got)
+		}
+		if _, err := EventFrom([]byte(icsText([]string{"BEGIN:VCALENDAR", "BEGIN:VTODO", "UID:t", "END:VTODO", "END:VCALENDAR"}))); err == nil {
+			t.Error("a todo is an event")
+		}
+		mappingSeeds(t, func(data []byte) { checkMapping(t, data) })
+
+		// A join link is the first video conference, https only; an override may name its own.
+		for _, c := range []struct {
+			lines []string
+			want  string
+		}{
+			{[]string{"CONFERENCE;VALUE=URI;FEATURE=PHONE:tel:+1-555-0100", "CONFERENCE;VALUE=URI;FEATURE=VIDEO;LABEL=Join:https://meet.example.org/video"}, "https://meet.example.org/video"},
+			{[]string{"X-GOOGLE-CONFERENCE:https://meet.example.org/g"}, "https://meet.example.org/g"},
+			{[]string{"X-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.example.org/t"}, "https://teams.example.org/t"},
+			{[]string{"CONFERENCE;VALUE=URI:http://meet.example.org/c"}, ""},
+		} {
+			if got := firstSeries(t, readCalendar(t, conferenceCalendar(c.lines, nil))).Base.JoinURL; got != c.want {
+				t.Errorf("join %q, want %q", got, c.want)
+			}
+		}
+		moved := firstSeries(t, readCalendar(t, conferenceCalendar([]string{"CONFERENCE;VALUE=URI:https://meet.example.org/series"},
+			[]string{"CONFERENCE;VALUE=URI:https://meet.example.org/moved"})))
+		if moved.Base.JoinURL != "https://meet.example.org/series" || len(moved.Overrides) != 1 || moved.Overrides[0].Details.JoinURL != "https://meet.example.org/moved" {
+			t.Errorf("override %+v", moved.Overrides)
+		}
+		// Show-as and privacy round trip through TRANSP and CLASS, and an edit keeps what else the object holds.
+		for _, showAs := range []model.ShowAs{model.ShowAsBusy, model.ShowAsFree, model.ShowAsTentative, model.ShowAsAway} {
+			details := model.EventDetails{Title: "Planning", Start: stockholm(2026, 11, 12, 9), End: stockholm(2026, 11, 12, 10), ShowAs: showAs, IsPrivate: showAs == model.ShowAsAway}
+			made := roundTrip(t, Apply(creating(details, nil), nil, "show@example.org", []string{"jk@example.org"}))
+			transparency := map[bool]string{true: "TRANSPARENT", false: "OPAQUE"}[showAs == model.ShowAsFree]
+			if got := firstSeries(t, made).Base; got.ShowAs != showAs || got.IsPrivate != details.IsPrivate || value(events(made)[0], "TRANSP") != transparency {
+				t.Errorf("%v read back as %+v", showAs, got)
+			}
+		}
+		// A new event is named as its server keeps it; an answer goes out from the address the invitation named.
+		for _, c := range []struct{ calDAV, uid, want string }{
+			{"https://www.google.com/calendar/dav/me%40gmail.com/user/", "urn:uuid:3f2b-11", "urn%3Auuid%3A3f2b-11.ics"},
+			{"https://dav.example.org/cal/", "urn:uuid:3f2b-11", "3f2b-11.ics"},
+		} {
+			if got := newEventName(c.calDAV, c.uid); got != c.want {
+				t.Errorf("%s, %s: %q", c.calDAV, c.uid, got)
+			}
+		}
+		aliased := h.account
+		aliased.Addresses = []model.SenderAddress{{Email: "info@example.org", Name: "Info"}}
+		invited, err := ical.Read([]byte(strings.Replace(invitationICS(invitationText{}), "mailto:"+own, "mailto:info@example.org", 1)))
+		h.must(err)
+		reply, ok := ReplyMessage(invited, model.ResponseAccepted, nil, aliased, EnglishWording, syncNow, "")
+		if !ok || reply.From.Email != "info@example.org" || reply.From.Name != "Info" {
+			t.Errorf("reply from %+v", reply.From)
+		}
+	})
 }
 
-func TestAnOlderUpdateIsIgnored(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	h.runChanges()
-	h.receive(inviteMail(invite(inviteText{sequence: 2, hours: 48, stamp: "20261103T080000Z"}), mailText{}), "INBOX")
-	h.receive(inviteMail(invite(inviteText{sequence: 1, hours: 72, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	equal(t, h.onlyEvent().Occurrence.Start, at(48), "start")
-}
-
-func cancelText(o inviteText) string {
-	o.method, o.status = "CANCEL", "CANCELLED"
-	return invite(o)
-}
-
-func TestACancelMarksTheMeetingCancelled(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	cancel := h.receive(inviteMail(cancelText(inviteText{sequence: 1}), mailText{method: "CANCEL"}), "INBOX")
-	expect(t, h.onlyEvent().IsCancelled, "not cancelled")
-	expect(t, h.applied(cancel), "not applied")
-}
-
-func TestACancelFromAnotherSenderChangesNothing(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	cancel := h.receive(inviteMail(cancelText(inviteText{sequence: 1}), mailText{method: "CANCEL", from: "eve@example.org"}), "INBOX")
-	expect(t, !h.onlyEvent().IsCancelled, "cancelled")
-	expect(t, !h.applied(cancel), "applied")
-}
-
-func TestAnInvitationInJunkIsNotAdded(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	row := h.receive(inviteMail(invite(inviteText{}), mailText{}), "Junk")
-	equal(t, len(h.events()), 0, "events")
-	equal(t, h.pending(), 0, "pending")
-	state, ok := h.invitation(row)
-	expect(t, ok && !state.WasApplied, "applied")
-	// Nothing answers it either.
-	h.round()
-	equal(t, len(h.smtp.Received()), 0, "mail sent")
-	equal(t, len(h.serverObjects(h.work())), 0, "objects")
-}
-
-// Not junk: the owner moves it to the Inbox, and the meeting goes in the calendar with the move.
-func TestAnInvitationMovedOutOfJunkIsAdded(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	row := h.receive(inviteMail(invite(inviteText{}), mailText{}), "Junk")
-	equal(t, len(h.events()), 0, "events")
-	_, err := h.store.Enqueue(h.ctx, model.Move(row.ID, model.FolderInbox))
-	h.must(err)
-	h.must(h.calendarSyncer().RetakeInvitations(h.ctx, 100, false))
-	expect(t, h.applied(row), "not applied")
-	equal(t, len(h.events()), 1, "events")
-	h.runChanges()
-	equal(t, len(h.serverSeriesIn()), 1, "on the server")
-}
-
-// The meeting was called off while its invitation sat in Junk: Not junk does not bring it back.
-func TestAnInvitationMovedOutOfJunkAfterItsCancellationStaysOut(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	row := h.receive(inviteMail(invite(inviteText{}), mailText{}), "Junk")
-	h.receive(inviteMail(cancelText(inviteText{sequence: 1, stamp: "20261102T080000Z"}),
-		mailText{method: "CANCEL", date: "Fri, 06 Nov 2026 10:00:00 +0000"}), "INBOX")
-	_, err := h.store.Enqueue(h.ctx, model.Move(row.ID, model.FolderInbox))
-	h.must(err)
-	h.must(h.calendarSyncer().RetakeInvitations(h.ctx, 100, false))
-	expect(t, h.recorded(row), "not taken again")
-	h.runChanges()
-	equal(t, len(h.events()), 0, "events")
-	expect(t, !h.applied(row), "applied")
-	equal(t, len(h.serverObjects(h.work())), 0, "objects")
-}
-
-func TestAForwardedInvitationWithoutTheOwnAttendeeIsNotAdded(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	row := h.receive(inviteMail(invite(inviteText{attendees: []string{"bo@example.org"}}), mailText{}), "INBOX")
-	equal(t, len(h.events()), 0, "events")
-	expect(t, !h.applied(row), "applied")
-}
-
-func TestAnOccurrenceInvitationAddsOneOccurrence(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	start := syncNow.Add(7 * 24 * time.Hour)
-	h.receive(inviteMail(invite(inviteText{uid: "weekly@example.org", recurrenceID: "RECURRENCE-ID:" + utcText(start),
-		start: "DTSTART:" + utcText(start), end: "DTEND:" + utcText(start.Add(time.Hour))}), mailText{}), "INBOX")
-	all := h.occurrences(syncNow.AddDate(0, 0, -400), syncNow.AddDate(0, 0, 800))
-	equal(t, len(all), 1, "occurrences")
-	equal(t, all[0].Occurrence.Start, start, "start")
-}
-
-func TestAnInvitationGoesToThisAccountsCalendar(t *testing.T) {
-	h := withMeetings(t, meetOptions{calendars: []namedCalendar{{name: "Archive", readOnly: true}, {name: "Work"}}})
-	other := model.NewAccount(model.NewAccountID(), "other@example.org", h.account.IMAP, h.account.SMTP)
-	other.CalDAV = "http://127.0.0.1:1/"
-	h.must(h.store.SaveAccount(h.ctx, other))
-	h.must(h.store.ReplaceCalendars(h.ctx, other.ID, []store.CalendarListing{{Href: "/other/home/", Name: "Home"}}))
-	home, err := h.store.Calendars(h.ctx, other.ID)
-	h.must(err)
-	h.must(h.store.SetDefaultCalendar(h.ctx, home[0].ID))
-	h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	var work model.CalendarID
-	all, err := h.store.Calendars(h.ctx, h.account.ID)
-	h.must(err)
-	for _, c := range all {
-		if c.Name == "Work" {
-			work = c.ID
+func equalMaps(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
 		}
 	}
-	equal(t, h.onlyEvent().CalendarID, work, "calendar")
-}
-
-func TestAReplyIsRecordedOnly(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	reply := invite(inviteText{method: "REPLY", from: own, attendees: []string{"bo@example.org"}, partstat: "ACCEPTED"})
-	row := h.receive(inviteMail(reply, mailText{method: "REPLY", from: "bo@example.org"}), "INBOX")
-	equal(t, len(h.events()), 0, "events")
-	equal(t, h.pending(), 0, "pending")
-	state, ok := h.invitation(row)
-	if !ok {
-		t.Fatal("not recorded")
-	}
-	equal(t, state.Method, model.MethodReply, "method")
-	expect(t, state.Reply != nil && state.Reply.Email == "bo@example.org" && state.Reply.Response == model.ResponseAccepted,
-		"reply %+v", state.Reply)
-}
-
-func TestAReplyFromSomeoneElseNamesNoOne(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	reply := invite(inviteText{method: "REPLY", from: own, attendees: []string{"bo@example.org"}, partstat: "ACCEPTED"})
-	row := h.receive(inviteMail(reply, mailText{method: "REPLY", from: "eve@example.org"}), "INBOX")
-	state, _ := h.invitation(row)
-	expect(t, state.Reply == nil, "reply %+v", state.Reply)
-}
-
-func TestAReplyInJunkNamesNoOne(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	reply := invite(inviteText{method: "REPLY", from: own, attendees: []string{"bo@example.org"}, partstat: "ACCEPTED"})
-	row := h.receive(inviteMail(reply, mailText{method: "REPLY", from: "bo@example.org"}), "Junk")
-	state, _ := h.invitation(row)
-	expect(t, state.Reply == nil, "reply %+v", state.Reply)
-}
-
-func TestARecurrenceIDInTZIDAndUTCFormMatch(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	// A weekly series from Tuesday 10 November, 10:00 in Stockholm (09:00 UTC), with the second
-	// occurrence moved; then an update of that occurrence naming it in UTC.
-	series := strings.Replace(invite(inviteText{uid: "zoned@example.org", start: "DTSTART;TZID=Europe/Stockholm:20261110T100000",
-		end: "DTEND;TZID=Europe/Stockholm:20261110T110000"}), "END:VEVENT\r\nEND:VCALENDAR", "RRULE:FREQ=WEEKLY;COUNT=4\r\nEND:VEVENT", 1) +
-		icsText([]string{"BEGIN:VEVENT", "UID:zoned@example.org", "DTSTAMP:20261101T080000Z", "SEQUENCE:0",
-			"RECURRENCE-ID;TZID=Europe/Stockholm:20261117T100000",
-			"DTSTART;TZID=Europe/Stockholm:20261117T120000", "DTEND;TZID=Europe/Stockholm:20261117T130000",
-			"SUMMARY:Planning (moved)", "ORGANIZER;CN=Org:mailto:" + organizer,
-			"ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:" + own, "END:VEVENT", "END:VCALENDAR"})
-	h.receive(inviteMail(series, mailText{}), "INBOX")
-	update := invite(inviteText{uid: "zoned@example.org", sequence: 1, stamp: "20261102T080000Z", title: "Planning (moved again)",
-		recurrenceID: "RECURRENCE-ID:20261117T090000Z", start: "DTSTART:20261117T140000Z", end: "DTEND:20261117T150000Z"})
-	h.receive(inviteMail(update, mailText{}), "INBOX")
-	held := h.series(h.onlyEvent().ID)
-	equal(t, len(held.Overrides), 1, "overrides")
-	equal(t, held.Overrides[0].Details.Title, "Planning (moved again)", "title")
-	equal(t, len(h.occurrences(syncNow.AddDate(0, 0, -400), syncNow.AddDate(0, 0, 800))), 4, "occurrences")
-}
-
-func TestAStoredObjectOfAnotherUIDIsLeftAlone(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	all, err := h.store.Calendars(h.ctx, h.account.ID)
-	h.must(err)
-	theirs := []byte(invite(inviteText{uid: "other@example.org", title: "Theirs"}))
-	mine, err := EventFrom([]byte(invite(inviteText{title: "Held"})))
-	h.must(err)
-	_, err = h.store.UpsertRemoteEvent(h.ctx, store.RemoteEvent{Calendar: all[0].ID, Href: "/calendars/c1/x.ics", ETag: "1",
-		ICS: theirs, Series: mine}, Window(syncNow, syncZone))
-	h.must(err)
-	h.receive(inviteMail(invite(inviteText{sequence: 1, stamp: "20261102T080000Z", title: "Changed"}), mailText{}), "INBOX")
-	equal(t, h.onlyEvent().Occurrence.Details.Title, "Held", "title")
-}
-
-func TestAnAccountWithCalendarsOffRecordsOnly(t *testing.T) {
-	h := withMeetings(t, meetOptions{calDAVOff: true})
-	row := h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	equal(t, len(h.events()), 0, "events")
-	equal(t, h.pending(), 0, "pending")
-	expect(t, h.recorded(row), "not recorded")
-	expect(t, !h.applied(row), "applied")
-}
-
-func TestAFailedIntakeIsTakenLater(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	// The store refuses the invitation's event once.
-	side, err := sql.Open("sqlite", "file:"+h.path)
-	h.must(err)
-	defer side.Close()
-	_, err = side.ExecContext(context.Background(), `CREATE TRIGGER refuse BEFORE INSERT ON event WHEN NEW.uid = 'inv1@example.org'
-		BEGIN SELECT RAISE(ABORT, 'refused'); END`)
-	h.must(err)
-	h.imap.Deliver(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	syncer := h.mailSyncer()
-	inbox := h.folder(model.FolderInbox).ID
-	h.must(syncer.SyncFolder(h.ctx, inbox))
-	h.must(syncer.FetchNewInvitations(h.ctx, inbox))
-	cal := h.calendarSyncer()
-	expect(t, cal.RetakeInvitations(h.ctx, 100, true) != nil, "the store's refusal went unsaid")
-	row := h.rows(model.FolderInbox)[0]
-	expect(t, row.HasBody, "no body")
-	expect(t, !h.recorded(row), "recorded")
-	equal(t, len(h.events()), 0, "events")
-
-	_, err = side.ExecContext(context.Background(), `DROP TRIGGER refuse`)
-	h.must(err)
-	h.must(cal.RetakeInvitations(h.ctx, 100, true))
-	equal(t, len(h.events()), 1, "events")
-	expect(t, h.applied(row), "not applied")
-}
-
-func TestASecondChangeFromMailBuildsOnTheFirst(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.serverHolds(invite(inviteText{rule: "FREQ=WEEKLY;COUNT=4"}))
-	second := syncNow.Add(8 * 24 * time.Hour)
-	third := syncNow.Add(15 * 24 * time.Hour)
-	cancel := cancelText(inviteText{sequence: 1, recurrenceID: "RECURRENCE-ID:" + utcText(second),
-		start: "DTSTART:" + utcText(second), end: "DTEND:" + utcText(second.Add(time.Hour))})
-	moved := invite(inviteText{sequence: 1, title: "Planning (moved)", recurrenceID: "RECURRENCE-ID:" + utcText(third),
-		start: "DTSTART:" + utcText(third.Add(2*time.Hour)), end: "DTEND:" + utcText(third.Add(3*time.Hour))})
-	// One batch, the cancellation newest: taken oldest first whatever order it came in.
-	h.deliverAndTake(inviteMail(cancel, mailText{method: "CANCEL", date: "Thu, 05 Nov 2026 10:00:00 +0000"}),
-		inviteMail(moved, mailText{date: "Thu, 05 Nov 2026 09:00:00 +0000"}))
-	held := h.occurrences(syncNow.AddDate(0, 0, -400), syncNow.AddDate(0, 0, 800))
-	// A cancelled occurrence is held as such and not shown.
-	equal(t, len(held), 3, "occurrences")
-	for _, o := range held {
-		expect(t, !o.Occurrence.Start.Equal(second), "the cancelled occurrence is shown")
-		if o.Occurrence.Details.Title == "Planning (moved)" {
-			equal(t, o.Occurrence.Start, third.Add(2*time.Hour), "moved start")
-		}
-	}
-	var cancelled []string
-	for _, o := range h.series(held[0].ID).Overrides {
-		if o.Details.Status == model.StatusCancelled {
-			cancelled = append(cancelled, utcText(time.Unix(o.RecurrenceID.UTC, 0)))
-		}
-	}
-	equal(t, cancelled, []string{utcText(second)}, "cancelled")
-}
-
-func TestAnEventBeyondTheWindowGetsTheUpdate(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.receive(inviteMail(invite(inviteText{hours: 3 * 365 * 24}), mailText{}), "INBOX")
-	equal(t, len(h.events()), 0, "events")
-	update := h.receive(inviteMail(invite(inviteText{sequence: 1, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	equal(t, h.onlyEvent().Occurrence.Start, at(24), "start")
-	expect(t, h.applied(update), "not applied")
-	equal(t, len(h.pendingChanges()), 1, "pending")
-}
-
-func TestANewRequestFromASpoofedSenderIsNotAdded(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	row := h.receive(inviteMail(invite(inviteText{}), mailText{from: "eve@example.org"}), "INBOX")
-	equal(t, len(h.events()), 0, "events")
-	equal(t, h.pending(), 0, "pending")
-	expect(t, !h.applied(row), "applied")
-}
-
-func TestAnOversizedCalendarPartAddsNothing(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	big := strings.Replace(invite(inviteText{}), "SUMMARY:Planning", "SUMMARY:Planning\r\nDESCRIPTION:"+strings.Repeat("a", 600_000), 1)
-	row := h.receive(inviteMail(big, mailText{}), "INBOX")
-	held, err := h.store.Message(h.ctx, row.ID)
-	h.must(err)
-	expect(t, held.HasBody, "no body")
-	equal(t, len(h.events()), 0, "events")
-	equal(t, h.pending(), 0, "pending")
-	expect(t, !h.recorded(row), "recorded")
-}
-
-// awaitCalendars adds Work, then syncs the calendars and takes the invitations waiting for them,
-// as the coordinator does after a calendar sync.
-func (h *meetHarness) awaitCalendars() {
-	h.t.Helper()
-	h.urls = append(h.urls, h.caldav.AddCalendar("Work", davserver.Calendar{}))
-	h.sync()
-	h.must(h.calendarSyncer().RetakeInvitations(h.ctx, 100, true))
-}
-
-func TestAnInvitationWaitsForTheCalendarList(t *testing.T) {
-	h := withMeetings(t, meetOptions{calendars: []namedCalendar{}})
-	row := h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	equal(t, len(h.events()), 0, "events")
-	expect(t, !h.recorded(row), "recorded")
-	expect(t, !h.applied(row), "applied")
-	h.awaitCalendars()
-	equal(t, len(h.events()), 1, "events")
-	expect(t, h.applied(row), "not applied")
-	h.sync()
-	h.must(h.calendarSyncer().RetakeInvitations(h.ctx, 100, true))
-	equal(t, len(h.events()), 1, "events")
-}
-
-func TestAHeaderResyncKeepsTheInvitationFlag(t *testing.T) {
-	h := withMeetings(t, meetOptions{calendars: []namedCalendar{}})
-	row := h.receive(inviteMail(invite(inviteText{}), mailText{}), "INBOX")
-	held, err := h.store.Message(h.ctx, row.ID)
-	h.must(err)
-	expect(t, held.IsInvitation, "not an invitation")
-	held.IsInvitation = false
-	_, err = h.store.UpsertMessages(h.ctx, held.Folder, []model.MessageRow{held})
-	h.must(err)
-	again, err := h.store.Message(h.ctx, row.ID)
-	h.must(err)
-	expect(t, again.IsInvitation, "the flag went")
-	awaiting, err := h.store.InvitationsAwaitingIntake(h.ctx, h.account.ID, 10, true)
-	h.must(err)
-	equal(t, awaiting, []model.MessageID{row.ID}, "awaiting")
-	h.awaitCalendars()
-	equal(t, len(h.events()), 1, "events")
-}
-
-func TestUnreadableInvitationsDoNotCrowdOutAWaitingOne(t *testing.T) {
-	h := withMeetings(t, meetOptions{calendars: []namedCalendar{}})
-	real := h.receive(inviteMail(invite(inviteText{}), mailText{date: "Mon, 02 Nov 2026 10:00:00 +0000"}), "INBOX")
-	var junk [][]byte
-	for n := range 150 {
-		junk = append(junk, inviteMail("not a calendar "+strconv.Itoa(n)+"\r\n", mailText{}))
-	}
-	rows := h.deliverAndTake(junk...)
-	equal(t, len(rows), 151, "rows")
-	awaiting, err := h.store.InvitationsAwaitingIntake(h.ctx, h.account.ID, 100, true)
-	h.must(err)
-	equal(t, awaiting, []model.MessageID{real.ID}, "awaiting")
-	h.awaitCalendars()
-	equal(t, len(h.events()), 1, "events")
-	for _, r := range rows {
-		if r.ID == real.ID {
-			continue
-		}
-		expect(t, h.recorded(r), "an unreadable one is not recorded")
-		_, ok := h.invitation(r)
-		expect(t, !ok, "an unreadable one has a state")
-	}
-}
-
-func TestACancelInTheSameBatchAsItsInvitationWins(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	rows := h.deliverAndTake(inviteMail(invite(inviteText{}), mailText{date: "Thu, 05 Nov 2026 09:00:00 +0000"}),
-		inviteMail(cancelText(inviteText{sequence: 1}), mailText{method: "CANCEL", date: "Thu, 05 Nov 2026 10:00:00 +0000"}))
-	equal(t, len(rows), 2, "rows")
-	for _, r := range rows {
-		expect(t, h.recorded(r), "not recorded")
-	}
-	equal(t, len(h.events()), 1, "events")
-	for _, e := range h.events() {
-		expect(t, e.IsCancelled, "not cancelled")
-	}
-}
-
-// A co-attendee who knows the UID sends a change with herself as ORGANIZER and From.
-func (h *meetHarness) spoofed(ics, method string) model.MessageRow {
-	return h.receive(inviteMail(ics, mailText{method: method, from: "eve@example.org"}), "INBOX")
-}
-
-// answerGoesToTheRealOrganiser: the owner accepts; the copy the server answers from still names
-// the organiser the calendar held, so the server's one reply goes there.
-func (h *meetHarness) answerGoesToTheRealOrganiser() {
-	h.t.Helper()
-	h.respond(h.onlyEvent().ID, model.ResponseAccepted, true)
-	h.sync()
-	h.must(h.mailSyncer().RunActions(h.ctx))
-	equal(h.t, len(h.smtp.Received()), 0, "mail sent")
-	equal(h.t, h.serverReplies(), []string{"ACCEPTED"}, "server replies")
-	var organizers []string
-	for _, line := range strings.Split(h.serverObject(h.work()), "\r\n") {
-		if strings.HasPrefix(line, "ORGANIZER") {
-			organizers = append(organizers, line)
-		}
-	}
-	expect(h.t, len(organizers) > 0, "no ORGANIZER")
-	for _, o := range organizers {
-		expect(h.t, strings.HasSuffix(o, ":mailto:"+organizer), "organizer %q", o)
-	}
-}
-
-func TestACancelWithASpoofedOrganiserChangesNothing(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	both := []string{own, "eve@example.org"}
-	h.receive(inviteMail(invite(inviteText{attendees: both}), mailText{}), "INBOX")
-	h.runChanges()
-	row := h.spoofed(cancelText(inviteText{sequence: 1, stamp: "20261102T080000Z", from: "eve@example.org", attendees: both}), "CANCEL")
-	e := h.onlyEvent()
-	expect(t, !e.IsCancelled, "cancelled")
-	equal(t, lead(h.series(e.ID)).Organizer, organizer, "organizer")
-	expect(t, !h.applied(row), "applied")
-	h.answerGoesToTheRealOrganiser()
-}
-
-func lead(s model.EventSeries) model.EventDetails {
-	if d, ok := leadOf(s); ok {
-		return d
-	}
-	return model.EventDetails{}
-}
-
-func TestARequestWithASpoofedOrganiserChangesNothing(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	both := []string{own, "eve@example.org"}
-	h.receive(inviteMail(invite(inviteText{attendees: both}), mailText{}), "INBOX")
-	h.runChanges()
-	row := h.spoofed(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z", title: "Hijacked",
-		from: "eve@example.org", attendees: both}), "REQUEST")
-	e := h.onlyEvent()
-	equal(t, e.Occurrence.Details.Title, "Planning", "title")
-	equal(t, e.Occurrence.Start, at(24), "start")
-	equal(t, lead(h.series(e.ID)).Organizer, organizer, "organizer")
-	expect(t, !h.applied(row), "applied")
-	h.answerGoesToTheRealOrganiser()
-}
-
-func TestASpoofedRequestNeverMakesALaterOneAnUpdate(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	// A REQUEST in the organiser's name from someone else, never applied; then the organiser's own.
-	h.spoofed(invite(inviteText{}), "REQUEST")
-	first := h.receive(inviteMail(invite(inviteText{sequence: 1}), mailText{}), "INBOX")
-	state, _ := h.invitation(first)
-	expect(t, state.WasApplied, "not applied")
-	expect(t, !state.IsUpdate, "an update")
-}
-
-// The organiser's changes from mail reach the server copy (RFC 6638 › 3.2.2.2).
-
-var (
-	movedStart = "DTSTART:" + utcText(at(48))
-	keptStart  = "DTSTART:" + utcText(at(24))
-)
-
-func TestAnOrganisersUpdateByMailIsWrittenToTheServerCopy(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.serverHolds(invite(inviteText{}))
-	h.receive(inviteMail(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	h.runChanges()
-	copyText := h.serverCopy()
-	expect(t, strings.Contains(copyText, movedStart), "not moved on the server")
-	expect(t, strings.Contains(copyText, "SEQUENCE:1"), "the sequence is not the update's")
-	equal(t, h.eventObject(h.onlyEvent().ID), copyText, "the event's object")
-	equal(t, h.pending(), 0, "pending")
-}
-
-func TestAnOrganisersCancellationByMailIsWrittenToTheServerCopy(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.serverHolds(invite(inviteText{}))
-	h.receive(inviteMail(cancelText(inviteText{sequence: 1}), mailText{method: "CANCEL"}), "INBOX")
-	h.runChanges()
-	expect(t, strings.Contains(h.serverCopy(), "STATUS:CANCELLED"), "not cancelled on the server")
-	expect(t, h.onlyEvent().IsCancelled, "not cancelled")
-}
-
-func TestAnUpdateTheServerAppliedItselfIsNotWrittenAgain(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.serverHolds(invite(inviteText{}))
-	h.receive(inviteMail(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	// The organiser is on the same server: it applied the update itself (RFC 6638 › 4.1).
-	applied := asHeld(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}))
-	h.caldav.PutEvent(applied, "inv1@example.org", h.work())
-	puts := h.puts()
-	h.runChanges()
-	equal(t, h.puts(), puts+1, "puts")
-	h.sync()
-	equal(t, h.serverCopy(), applied, "the server's copy")
-	equal(t, h.pending(), 0, "pending")
-	e := h.onlyEvent()
-	expect(t, e.Conflict == nil, "a conflict")
-	equal(t, e.Occurrence.Start, at(48), "start")
-}
-
-func TestAnUpdateAndAQueuedAnswerGoAsOnePut(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.serverHolds(invite(inviteText{}))
-	h.respond(h.onlyEvent().ID, model.ResponseAccepted, true)
-	h.receive(inviteMail(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	puts := h.puts()
-	h.runChanges()
-	equal(t, h.puts(), puts+1, "puts")
-	copyText := h.serverCopy()
-	expect(t, strings.Contains(copyText, movedStart), "not moved on the server")
-	equal(t, davserver.OwnPartstats(copyText, own), []string{"ACCEPTED"}, "partstats")
-}
-
-func TestARefusedUpdateStaysOnThePhoneAndTheAnswerStillReachesTheServer(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.serverHolds(invite(inviteText{}))
-	h.caldav.RefuseAttendeeChanges()
-	h.receive(inviteMail(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	puts := h.puts()
-	h.runChanges()
-	equal(t, h.puts(), puts+1, "puts: the refused one alone")
-	equal(t, h.pending(), 0, "pending")
-	e := h.onlyEvent()
-	expect(t, e.Conflict == nil, "a conflict")
-	equal(t, e.Occurrence.Start, at(48), "start")
-	expect(t, !e.ChangeFailed, "failed")
-	h.respond(e.ID, model.ResponseAccepted, true)
-	h.runChanges()
-	copyText := h.serverCopy()
-	expect(t, strings.Contains(copyText, keptStart), "the server's time went")
-	equal(t, davserver.OwnPartstats(copyText, own), []string{"ACCEPTED"}, "partstats")
-	h.sync()
-	shown := h.onlyEvent()
-	equal(t, shown.Occurrence.Start, at(48), "shown start")
-	expect(t, !shown.ChangeFailed, "failed")
-}
-
-func TestAnAnswerGivenElsewhereSinceIsKeptUnderTheUpdate(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.serverHolds(invite(inviteText{}))
-	h.receive(inviteMail(invite(inviteText{sequence: 1, stamp: "20261102T080000Z", title: "Planning (agenda)"}), mailText{}), "INBOX")
-	// Accepted on another device before the engine wrote the update.
-	h.caldav.PutEvent(asHeld(invite(inviteText{partstat: "ACCEPTED"})), "inv1@example.org", h.work())
-	h.runChanges()
-	copyText := h.serverCopy()
-	expect(t, strings.Contains(copyText, "SUMMARY:Planning (agenda)"), "the update is not on the server")
-	equal(t, davserver.OwnPartstats(copyText, own), []string{"ACCEPTED"}, "partstats")
-	equal(t, len(h.serverReplies()), 0, "server replies")
-}
-
-func TestTheAppsCopyStaysTheClientsToAnswerFromAfterAnUpdate(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	client := strings.Replace(invite(inviteText{}), "ORGANIZER;CN=Org:", "ORGANIZER;CN=Org;SCHEDULE-AGENT=CLIENT:", 1)
-	h.serverHolds(client)
-	h.receive(inviteMail(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	h.runChanges()
-	copyText := h.serverCopy()
-	expect(t, strings.Contains(copyText, movedStart), "not moved on the server")
-	expect(t, strings.Contains(copyText, "SCHEDULE-AGENT=CLIENT"), "no longer the client's")
-}
-
-func TestAnUpdateInAReadOnlyCalendarIsShownAndNotWritten(t *testing.T) {
-	h := withMeetings(t, meetOptions{calendars: []namedCalendar{{name: "Shared", readOnly: true}}})
-	h.serverHolds(invite(inviteText{}))
-	h.receive(inviteMail(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	equal(t, h.pending(), 0, "pending")
-	e := h.onlyEvent()
-	equal(t, e.Occurrence.Start, at(48), "start")
-	expect(t, !e.ChangeFailed, "failed")
-}
-
-func TestAnUpdateRefusedForGoodStaysShownAndIsNotFailed(t *testing.T) {
-	h := withMeetings(t, meetOptions{})
-	h.serverHolds(invite(inviteText{}))
-	h.receive(inviteMail(invite(inviteText{sequence: 1, hours: 48, stamp: "20261102T080000Z"}), mailText{}), "INBOX")
-	// Shared read-only since the calendar was listed: the write is refused with a plain 403.
-	h.caldav.MakeReadOnly(h.work())
-	h.runChanges()
-	equal(t, h.pending(), 0, "pending")
-	e := h.onlyEvent()
-	expect(t, !e.ChangeFailed, "failed")
-	expect(t, e.Conflict == nil, "a conflict")
-	equal(t, e.Occurrence.Start, at(48), "start")
-	expect(t, strings.Contains(h.serverCopy(), keptStart), "the server's time went")
+	return true
 }

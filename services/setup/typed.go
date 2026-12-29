@@ -38,6 +38,17 @@ func typedPassphrase(typed string) (adapter.Passphrase, error) {
 	return p, nil
 }
 
+// CheckTyped is nil for a passphrase the owner typed that is strong enough to lock secrets with,
+// the check a setup file's passphrase gets: ErrNotAPassphrase for none, ErrWeakPassphrase for one
+// too easy to guess. Another copy of secrets (the OpenPGP keys) asks the same.
+func CheckTyped(typed string) error {
+	pass, err := typedPassphrase(typed)
+	if err != nil {
+		return err
+	}
+	return pass.CheckStrength()
+}
+
 // SuggestedWords is at most limit words of the passphrase's list that begin with prefix (case does
 // not matter), in the list's order, never a hyphenated one: what a screen suggests while a
 // passphrase is typed. An empty prefix suggests none.
@@ -59,29 +70,18 @@ func SuggestedWords(prefix string, limit int) []string {
 	return found
 }
 
-// ExportTyped is a setup file sealed with the passphrase the owner typed (ErrWeakPassphrase when it
-// is too easy to guess), or with a new one when typed is "": generated is then its words joined by hyphens, for the owner to write down, and ""
-// otherwise. items is what went into it.
-func (e *Exchange) ExportTyped(ctx context.Context, typed string) (file []byte, generated string, items []Item, err error) {
-	var pass adapter.Passphrase
-	if typed == "" {
-		if pass, err = adapter.GeneratePassphrase(); err != nil {
-			return nil, "", nil, err
-		}
-		generated = pass.Display()
-	} else {
-		if pass, err = typedPassphrase(typed); err != nil {
-			return nil, "", nil, err
-		}
-		if err = pass.CheckStrength(); err != nil {
-			return nil, "", nil, err
-		}
-	}
-	file, items, err = e.Export(ctx, pass)
+// ExportTyped is a setup file sealed with the passphrase the owner typed: ErrNotAPassphrase for
+// none (a passphrase is never made for the owner), ErrWeakPassphrase when it is too easy to guess.
+// items is what went into it.
+func (e *Exchange) ExportTyped(ctx context.Context, typed string) (file []byte, items []Item, err error) {
+	pass, err := typedPassphrase(typed)
 	if err != nil {
-		return nil, "", nil, err
+		return nil, nil, err
 	}
-	return file, generated, items, nil
+	if err = pass.CheckStrength(); err != nil {
+		return nil, nil, err
+	}
+	return e.Export(ctx, pass)
 }
 
 // ImportHandover opens file with the passphrase and brings everything in it here asking nothing:
@@ -100,7 +100,7 @@ func (e *Exchange) ImportHandover(ctx context.Context, file []byte, typed string
 		return Report{}, err
 	}
 	p := e.Preview(ctx, b)
-	return e.restore(context.WithoutCancel(ctx), p, nil, nil, true), nil
+	return e.restore(context.WithoutCancel(ctx), p, nil, nil, Choices{Handover: true, File: true}), nil
 }
 
 // ImportTyped opens file with the passphrase the owner typed and brings it here as Run does. A
@@ -116,4 +116,11 @@ func (e *Exchange) ImportTyped(ctx context.Context, file []byte, typed string, a
 		return Report{}, err
 	}
 	return e.Run(ctx, b, a)
+}
+
+// PassphraseStrength is how far a passphrase being typed has got toward a setup file's floor, in
+// percent from 0 to 100, and whether it is there: 100 exactly when a file made with it would take it.
+func PassphraseStrength(text string) (share int, enough bool) {
+	share = adapter.StrengthShare(text)
+	return share, share >= 100
 }

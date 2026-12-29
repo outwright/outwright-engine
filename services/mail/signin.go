@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 
-	"github.com/outwright/outwright-engine/adapters/graph"
 	"github.com/outwright/outwright-engine/adapters/imap"
 	"github.com/outwright/outwright-engine/adapters/smtp"
 	"github.com/outwright/outwright-engine/model"
@@ -54,9 +53,6 @@ func invalidate(svc *accounts.Service, a model.Account, token model.Secret) bool
 
 // imapRefused is an IMAP sign-in the server refused.
 func imapRefused(err error) bool { return errors.Is(err, imap.ErrAuthenticationFailed) }
-
-// graphRefused is a Graph call the server refused the account's token for, after its one renewal.
-func graphRefused(err error) bool { return errors.Is(err, graph.ErrUnauthorized) }
 
 // smtpRefused is an SMTP sign-in the server refused.
 func smtpRefused(err error) bool {

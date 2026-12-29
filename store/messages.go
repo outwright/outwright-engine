@@ -185,6 +185,9 @@ func (s *Store) upsertInGroups(ctx context.Context, op string, folder model.Fold
 		if err != nil {
 			return err
 		}
+		if err := stillMailbox(ctx, tx, account); err != nil {
+			return err
+		}
 		for i := from; i < to; i++ {
 			id, err := one(tx, account, i, joins)
 			if err != nil {
@@ -204,6 +207,29 @@ func (s *Store) upsertInGroups(ctx context.Context, op string, folder model.Fold
 		s.grew(slices.Max(ids))
 	}
 	return ids, nil
+}
+
+// stillMailbox refuses, in the transaction that writes, work (ctx, model.WithMailbox) on a mailbox
+// the account no longer signs in to: ChangeAccount drops the old mailbox's mail and changes the
+// account in a transaction of its own, so a write that checks here either comes before it (and is
+// dropped with the rest) or is refused.
+func stillMailbox(ctx context.Context, tx execer, account string) error {
+	want, ok := model.MailboxOf(ctx)
+	if !ok {
+		return nil
+	}
+	var data string
+	err := tx.QueryRowContext(ctx, `SELECT data FROM account WHERE id = ?`, account).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNoSuchFolder
+	}
+	if err != nil {
+		return err
+	}
+	if now, ok := decodeAccount(data); !ok || !model.SameMailbox(now, want) {
+		return ErrNoSuchFolder
+	}
+	return nil
 }
 
 // upsertRow is UpsertMessages of one row whose account and folder are set; the threads it joins
@@ -557,7 +583,7 @@ const maxJoinRounds = 100
 func (s *Store) joinThreads(ctx context.Context, joins *threadJoins) error {
 	for _, j := range joins.list {
 		for range maxJoinRounds {
-			ids, err := messageIDs(ctx, s.db, `SELECT id FROM message WHERE account = ? AND thread = ? LIMIT ?`,
+			ids, err := messageIDs(ctx, s.readDB(ctx), `SELECT id FROM message WHERE account = ? AND thread = ? LIMIT ?`,
 				j.account, j.from, maxRows)
 			if err != nil {
 				return wrap("merge threads", err)
@@ -877,7 +903,7 @@ func setGroupBody(ctx context.Context, tx execer, w BodyWrite) ([]model.MessageI
 
 // Header is the header block the message came with, nil when none was kept.
 func (s *Store) Header(ctx context.Context, message model.MessageID) ([]byte, error) {
-	header, err := heldHeader(ctx, s.db, int64(message))
+	header, err := heldHeader(ctx, s.readDB(ctx), int64(message))
 	if errors.Is(err, ErrNoSuchMessage) {
 		return nil, ErrNoSuchMessage
 	}
@@ -934,7 +960,7 @@ func setSealedBody(ctx context.Context, tx execer, message model.MessageID, raw 
 
 // Body is the raw message held, nil when none is.
 func (s *Store) Body(ctx context.Context, message model.MessageID) ([]byte, error) {
-	held, err := bodyOf(ctx, s.db, int64(message))
+	held, err := bodyOf(ctx, s.readDB(ctx), int64(message))
 	if errors.Is(err, ErrNoSuchMessage) {
 		return nil, ErrNoSuchMessage
 	}
@@ -960,7 +986,7 @@ func (s *Store) Body(ctx context.Context, message model.MessageID) ([]byte, erro
 // Message is one message, ThreadCount the messages its thread has in its account (a mail kept in
 // several folders once); ErrNoSuchMessage when there is none.
 func (s *Store) Message(ctx context.Context, id model.MessageID) (model.MessageRow, error) {
-	m, err := scanMessage(s.db.QueryRowContext(ctx, `SELECT `+messageColumns+`, 1 FROM message m WHERE m.id = ?`, int64(id)), s.seal)
+	m, err := scanMessage(s.readDB(ctx).QueryRowContext(ctx, `SELECT `+messageColumns+`, 1 FROM message m WHERE m.id = ?`, int64(id)), s.seal)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.MessageRow{}, ErrNoSuchMessage
 	}
@@ -979,7 +1005,7 @@ func (s *Store) Message(ctx context.Context, id model.MessageID) (model.MessageR
 // folders (one email_id) counted once: its rows read through the thread's index, at most
 // maxThread of them.
 func (s *Store) threadCountOf(ctx context.Context, account model.AccountID, thread model.ThreadID) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, email_id FROM message WHERE account = ? AND thread = ? LIMIT ?`,
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT id, email_id FROM message WHERE account = ? AND thread = ? LIMIT ?`,
 		string(account), string(thread), maxThread)
 	if err != nil {
 		return 0, err
@@ -1009,7 +1035,7 @@ func (s *Store) threadCountOf(ctx context.Context, account model.AccountID, thre
 // the archive, else the first kept (oneCopy's rule with the folder first), chosen among the thread's copies.
 // The thread's rows are read through its index, the copies chosen here.
 func (s *Store) Thread(ctx context.Context, account model.AccountID, thread model.ThreadID, folder model.FolderID) ([]model.MessageRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT m.id, m.email_id, m.folder, f.kind = 'archive' FROM message m
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT m.id, m.email_id, m.folder, f.kind = 'archive' FROM message m
 		JOIN folder f ON f.id = m.folder WHERE m.account = ? AND m.thread = ? ORDER BY m.date ASC, m.id ASC LIMIT ?`,
 		string(account), string(thread), maxThread)
 	if err != nil {
@@ -1067,7 +1093,7 @@ func (s *Store) Thread(ctx context.Context, account model.AccountID, thread mode
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	found, err := s.db.QueryContext(ctx, `SELECT `+messageColumns+`, ? FROM message m WHERE m.id IN (`+placeholders(len(ids))+`)
+	found, err := s.readDB(ctx).QueryContext(ctx, `SELECT `+messageColumns+`, ? FROM message m WHERE m.id IN (`+placeholders(len(ids))+`)
 		ORDER BY m.date ASC, m.id ASC`, append([]any{len(ids)}, ids...)...)
 	if err != nil {
 		return nil, wrap("thread", err)
@@ -1079,7 +1105,7 @@ func (s *Store) Thread(ctx context.Context, account model.AccountID, thread mode
 // ThreadOf is the thread a stored message of the account with this Message-ID belongs to.
 func (s *Store) ThreadOf(ctx context.Context, account model.AccountID, messageIDHeader string) (model.ThreadID, bool, error) {
 	var thread string
-	err := s.db.QueryRowContext(ctx, `SELECT thread FROM message WHERE account = ? AND message_id_header = ? LIMIT 1`,
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT thread FROM message WHERE account = ? AND message_id_header = ? LIMIT 1`,
 		string(account), messageIDHeader).Scan(&thread)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
@@ -1093,7 +1119,7 @@ func (s *Store) ThreadOf(ctx context.Context, account model.AccountID, messageID
 // MessageWithHeader is a stored message of the account with this Message-ID; false when none is.
 func (s *Store) MessageWithHeader(ctx context.Context, account model.AccountID, messageIDHeader string) (model.MessageRow, bool, error) {
 	var id int64
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM message WHERE account = ? AND message_id_header = ? LIMIT 1`,
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT id FROM message WHERE account = ? AND message_id_header = ? LIMIT 1`,
 		string(account), messageIDHeader).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.MessageRow{}, false, nil
@@ -1150,7 +1176,7 @@ type Cursor struct {
 // collapsed to its newest message with ThreadCount the messages it has in the list's folder or
 // folders: the list of a folder whose conversations are not filled yet (List).
 func (s *Store) listToday(ctx context.Context, q ListQuery, before Cursor, limit int) ([]model.MessageRow, error) {
-	scope, args := `m.folder IN (SELECT id FROM folder WHERE kind = 'inbox' AND account NOT IN `+leavingAccounts+`)`, []any{}
+	scope, args := `m.folder IN (SELECT id FROM folder WHERE kind = 'inbox' AND account NOT IN `+hiddenAccounts+`)`, []any{}
 	if q.Folder != 0 {
 		scope, args = `m.folder = ?`, append(args, int64(q.Folder))
 	}
@@ -1184,7 +1210,7 @@ func (s *Store) listToday(ctx context.Context, q ListQuery, before Cursor, limit
 		page, args = `AND (date < ? OR (date = ? AND id < ?))`, append(args, at, at, int64(before.ID))
 	}
 	args = append(args, clampLimit(limit, maxRows))
-	rows, err := s.db.QueryContext(ctx, `SELECT id, account, folder, uid, thread, from_name, from_email, to_json, cc_json,
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT id, account, folder, uid, thread, from_name, from_email, to_json, cc_json,
 			subject, preview, date, is_read, is_flagged, has_attachment, is_invitation, inbox_class,
 			message_id_header, not_sent, is_protected, is_decrypted, sealed_subject, sealed_preview, is_phishing, size, keywords, has_body, cnt FROM (
 			SELECT *, ROW_NUMBER() OVER (PARTITION BY account, thread ORDER BY date DESC, id DESC) AS rn FROM (
@@ -1259,7 +1285,7 @@ func (s *Store) HeldIn(ctx context.Context, folders []model.FolderID) (int, erro
 		args[i] = int64(f)
 	}
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM message WHERE folder IN (`+placeholders(len(folders))+`)`, args...).Scan(&n)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT count(*) FROM message WHERE folder IN (`+placeholders(len(folders))+`)`, args...).Scan(&n)
 	return n, wrap("held in", err)
 }
 
@@ -1267,7 +1293,7 @@ func (s *Store) HeldIn(ctx context.Context, folders []model.FolderID) (int, erro
 // 0, 0 when it holds none.
 func (s *Store) FolderSpan(ctx context.Context, folder model.FolderID) (lo, hi uint32, err error) {
 	var low, high sql.NullInt64
-	err = s.db.QueryRowContext(ctx, `SELECT MIN(uid), MAX(uid) FROM message WHERE folder = ? AND uid > 0`,
+	err = s.readDB(ctx).QueryRowContext(ctx, `SELECT MIN(uid), MAX(uid) FROM message WHERE folder = ? AND uid > 0`,
 		int64(folder)).Scan(&low, &high)
 	if err != nil || !low.Valid || !high.Valid {
 		return 0, 0, wrap("folder span", err)
@@ -1278,7 +1304,7 @@ func (s *Store) FolderSpan(ctx context.Context, folder model.FolderID) (lo, hi u
 // FolderNumbered is how many of the folder's messages the server has numbered.
 func (s *Store) FolderNumbered(ctx context.Context, folder model.FolderID) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM message WHERE folder = ? AND uid > 0`, int64(folder)).Scan(&n)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT COUNT(*) FROM message WHERE folder = ? AND uid > 0`, int64(folder)).Scan(&n)
 	return n, wrap("folder numbered", err)
 }
 
@@ -1289,7 +1315,7 @@ func (s *Store) FolderIndexRange(ctx context.Context, folder model.FolderID, lo,
 	if limit <= 0 || hi < lo {
 		return out, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT uid, id FROM message WHERE folder = ? AND uid > 0 AND uid BETWEEN ? AND ?
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT uid, id FROM message WHERE folder = ? AND uid > 0 AND uid BETWEEN ? AND ?
 		ORDER BY uid LIMIT ?`, int64(folder), int64(lo), int64(hi), limit)
 	if err != nil {
 		return nil, wrap("folder index", err)
@@ -1312,7 +1338,7 @@ func (s *Store) FlagsOf(ctx context.Context, ids []model.MessageID) (map[model.M
 	if len(ids) == 0 {
 		return out, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, is_read, is_flagged, is_phishing, keywords, uid FROM message
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT id, is_read, is_flagged, is_phishing, keywords, uid FROM message
 		WHERE id IN (SELECT value FROM json_each(?))`, jsonOf(ids))
 	if err != nil {
 		return nil, wrap("flags of", err)
@@ -1378,7 +1404,7 @@ const heldGroup = 5_000
 func (s *Store) HeldUIDs(ctx context.Context, folder model.FolderID, uids []uint32) (map[uint32]model.MessageID, error) {
 	out := map[uint32]model.MessageID{}
 	for group := range slices.Chunk(uids, heldGroup) {
-		rows, err := s.db.QueryContext(ctx, `SELECT uid, id FROM message WHERE folder = ? AND uid > 0
+		rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT uid, id FROM message WHERE folder = ? AND uid > 0
 			AND uid IN (SELECT value FROM json_each(?))`, int64(folder), jsonOf(group))
 		if err != nil {
 			return nil, wrap("held uids", err)
@@ -1415,7 +1441,7 @@ const movedAway = `SELECT p.source_uid FROM pending_action p
 // MovedAwayUIDs are the uids of the folder the owner moved or deleted here while the server has
 // still to hear of it: the server still lists them there, but they are not new mail.
 func (s *Store) MovedAwayUIDs(ctx context.Context, folder model.FolderID) (map[uint32]bool, error) {
-	rows, err := s.db.QueryContext(ctx, movedAway, int64(folder))
+	rows, err := s.readDB(ctx).QueryContext(ctx, movedAway, int64(folder))
 	if err != nil {
 		return nil, wrap("moved away", err)
 	}
@@ -1436,7 +1462,7 @@ func (s *Store) MovedAwayUIDs(ctx context.Context, folder model.FolderID) (map[u
 // Correspondents are the lowercase addresses the account's owner has written to (the recipients
 // of its Sent mail).
 func (s *Store) Correspondents(ctx context.Context, account model.AccountID) (map[string]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT m.to_json, m.cc_json FROM message m JOIN folder f ON f.id = m.folder
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT m.to_json, m.cc_json FROM message m JOIN folder f ON f.id = m.folder
 		WHERE m.account = ? AND f.kind = 'sent' ORDER BY m.date DESC LIMIT 20000`, string(account))
 	if err != nil {
 		return nil, wrap("correspondents", err)
@@ -1468,6 +1494,14 @@ func (s *Store) SetOverride(ctx context.Context, sender string, class model.Inbo
 // those in the transaction that answers them, the rest after in groups.
 const FirstPage = 100
 
+// FirstPageRows is how many rows of a list the owner sees first in this store.
+func (s *Store) FirstPageRows() int {
+	if s.pool.FirstPage > 0 {
+		return s.pool.FirstPage
+	}
+	return FirstPage
+}
+
 // SortSender sets how a sender's mail is sorted, and re-sorts their mail in the page of each Inbox
 // the owner sees (as new as the first FirstPage rows of the list the mail leaves), in one
 // transaction.
@@ -1484,7 +1518,7 @@ func (s *Store) SortSender(ctx context.Context, sender string, class model.Inbox
 		return nil, 0, wrap("set override", err)
 	}
 	var held int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM message WHERE from_key = ?`, key).Scan(&held); err != nil {
+	if err := s.readDB(ctx).QueryRowContext(ctx, `SELECT COUNT(*) FROM message WHERE from_key = ?`, key).Scan(&held); err != nil {
 		return nil, 0, wrap("set override", err)
 	}
 	err = s.writeRows(ctx, "set override", len(first), func(tx execer) error {
@@ -1512,7 +1546,7 @@ func (s *Store) senderOnFirstPage(ctx context.Context, sender string, class mode
 	if err != nil {
 		return nil, err
 	}
-	people, err := fillDone(ctx, s.db, fillPeople)
+	people, err := fillDone(ctx, s.readDB(ctx), fillPeople)
 	if err != nil {
 		return nil, err
 	}
@@ -1524,8 +1558,8 @@ func (s *Store) senderOnFirstPage(ctx context.Context, sender string, class mode
 	since, kept := int64(math.MaxInt64), []int64(nil)
 	for _, f := range inboxes {
 		if !f.filled || !people {
-			page, err := placedWhere(ctx, s.db, `SELECT id, account, folder FROM message WHERE folder = ? AND from_key = ?
-				AND inbox_class != ? ORDER BY date DESC, id DESC LIMIT ?`, int64(f.id), key, string(class), FirstPage)
+			page, err := placedWhere(ctx, s.readDB(ctx), `SELECT id, account, folder FROM message WHERE folder = ? AND from_key = ?
+				AND inbox_class != ? ORDER BY date DESC, id DESC LIMIT ?`, int64(f.id), key, string(class), s.FirstPageRows())
 			if err != nil {
 				return nil, err
 			}
@@ -1534,8 +1568,8 @@ func (s *Store) senderOnFirstPage(ctx context.Context, sender string, class mode
 		}
 		// The date of the oldest row of the list's first page; a list shorter than a page shows all.
 		var oldest int64
-		err := s.db.QueryRowContext(ctx, `SELECT newest_date FROM conversation WHERE folder = ? AND view = ?
-			ORDER BY newest_date DESC, newest DESC LIMIT 1 OFFSET ?`, int64(f.id), string(leaving), FirstPage-1).Scan(&oldest)
+		err := s.readDB(ctx).QueryRowContext(ctx, `SELECT newest_date FROM conversation WHERE folder = ? AND view = ?
+			ORDER BY newest_date DESC, newest DESC LIMIT 1 OFFSET ?`, int64(f.id), string(leaving), s.FirstPageRows()-1).Scan(&oldest)
 		if errors.Is(err, sql.ErrNoRows) {
 			oldest = math.MinInt64
 		} else if err != nil {
@@ -1547,11 +1581,11 @@ func (s *Store) senderOnFirstPage(ctx context.Context, sender string, class mode
 	if len(kept) == 0 {
 		return out, nil
 	}
-	page, err := placedWhere(ctx, s.db, `SELECT m.id, m.account, m.folder FROM (SELECT message FROM person_message
+	page, err := placedWhere(ctx, s.readDB(ctx), `SELECT m.id, m.account, m.folder FROM (SELECT message FROM person_message
 			WHERE address IN (?, lower(trim(?))) AND date >= ? AND role & 1 = 1 ORDER BY date DESC LIMIT ?) p
 		JOIN message m ON m.id = p.message
 		WHERE m.from_key = ? AND m.inbox_class != ? AND m.folder IN (SELECT value FROM json_each(?))`,
-		key, sender, since, FirstPage, key, string(class), jsonOf(kept))
+		key, sender, since, s.FirstPageRows(), key, string(class), jsonOf(kept))
 	if err != nil {
 		return nil, err
 	}
@@ -1566,8 +1600,8 @@ func (s *Store) SortRest(ctx context.Context, sender string, class model.InboxCl
 	key := strings.ToLower(sender)
 	below := int64(math.MaxInt64)
 	for {
-		rest, err := placedWhere(ctx, s.db, `SELECT id, account, folder FROM message WHERE from_key = ? AND inbox_class != ?
-			AND id < ? ORDER BY id DESC LIMIT ?`, key, string(class), below, bulkPage)
+		rest, err := placedWhere(ctx, s.readDB(ctx), `SELECT id, account, folder FROM message WHERE from_key = ? AND inbox_class != ?
+			AND id < ? ORDER BY id DESC LIMIT ?`, key, string(class), below, s.BulkPageRows())
 		if err != nil {
 			return wrap("set override", err)
 		}
@@ -1584,7 +1618,7 @@ func (s *Store) SortRest(ctx context.Context, sender string, class model.InboxCl
 		if err != nil {
 			return err
 		}
-		if len(rest) < bulkPage {
+		if len(rest) < s.BulkPageRows() {
 			return nil
 		}
 		below = int64(rest[len(rest)-1].ID)
@@ -1633,7 +1667,7 @@ func placedWhere(ctx context.Context, q execer, query string, args ...any) ([]Pl
 
 // Overrides is every sender override, by lowercase address.
 func (s *Store) Overrides(ctx context.Context) (map[string]model.InboxClass, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT email, class FROM sender_override LIMIT ?`, maxRows*10)
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT email, class FROM sender_override LIMIT ?`, maxRows*10)
 	if err != nil {
 		return nil, wrap("overrides", err)
 	}

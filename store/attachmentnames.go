@@ -79,7 +79,7 @@ func (s *Store) namesStep(decode func(string) string, fromBody func([]byte) map[
 			}
 			upTo := last
 			if fromBody != nil {
-				if upTo, err = nameFromBodies(ctx, tx, r.at, last, fromBody); err != nil {
+				if upTo, err = nameFromBodies(ctx, tx, s.moveBytes, r.at, last, fromBody); err != nil {
 					return false, err
 				}
 			}
@@ -95,7 +95,7 @@ func (s *Store) namesStep(decode func(string) string, fromBody func([]byte) map[
 // read), as an opened message names them (NameAttachments); an IMAP account's only. The bodies a
 // group reads are bounded as the move's are (moveBytes, one at least), since they are read under
 // the write gate: upTo is the last message done, last when every one was.
-func nameFromBodies(ctx context.Context, tx execer, at, last int64, fromBody func([]byte) map[string]string) (upTo int64, err error) {
+func nameFromBodies(ctx context.Context, tx execer, limit int, at, last int64, fromBody func([]byte) map[string]string) (upTo int64, err error) {
 	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT x.message FROM message_attachment x
 		JOIN message m ON m.id = x.message JOIN account a ON a.id = m.account
 		WHERE x.message > ? AND x.message <= ? AND x.name = '' AND m.is_protected = 0
@@ -124,7 +124,7 @@ func nameFromBodies(ctx context.Context, tx execer, at, last int64, fromBody fun
 			upTo = id
 			continue
 		}
-		if read > 0 && read+len(held.body) > moveBytes {
+		if read > 0 && read+len(held.body) > limit {
 			// The rest in the next group.
 			return upTo, nil
 		}

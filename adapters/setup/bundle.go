@@ -24,7 +24,7 @@ const (
 )
 
 // Bundle is what a setup file carries once opened, and what a move carries in its bundle record:
-// named parts, each the JSON of one piece of the setup (SETUP_FILE.md, "The bundle").
+// named parts, each the JSON of one piece of the setup (the setup file's format, "The bundle").
 type Bundle struct {
 	Version int
 	// Created is when the bundle was made; it is written in whole seconds in UTC.
@@ -60,19 +60,43 @@ func WriteBundleWith(b Bundle, pass Passphrase, p Argon2Parameters) ([]byte, err
 // ReadBundle opens a setup file with pass. Any failure gives the zero Bundle: a file with the
 // wrong passphrase, cut short or over the limits gives nothing to add.
 func ReadBundle(file []byte, pass Passphrase) (Bundle, error) {
-	if len(file) > MaxMessageSize {
+	return readBundle(file, pass, bundleLimits{})
+}
+
+// bundleLimits are the sizes a bundle is held to; a zero field is the constant (MaxMessageSize,
+// MaxPartSize), and a test sets a small one to cross it with little data.
+type bundleLimits struct {
+	file, part int
+}
+
+func (l bundleLimits) fileLimit() int {
+	if l.file > 0 {
+		return l.file
+	}
+	return MaxMessageSize
+}
+
+func (l bundleLimits) partLimit() int {
+	if l.part > 0 {
+		return l.part
+	}
+	return MaxPartSize
+}
+
+func readBundle(file []byte, pass Passphrase, limits bundleLimits) (Bundle, error) {
+	if len(file) > limits.fileLimit() {
 		return Bundle{}, ErrTooLarge
 	}
 	plain, err := OpenMessage(file, []byte(pass.Display()))
 	if err != nil {
 		return Bundle{}, err
 	}
-	return DecodeBundle(plain)
+	return decodeBundle(plain, limits)
 }
 
 // The JSON of a bundle and a part, with their keys in sorted order: encoding/json writes a
 // struct's fields in order and a map's keys sorted, so the document's keys are sorted as
-// SETUP_FILE.md says.
+// the setup file's format says.
 type bundleDocument struct {
 	Created string                  `json:"created"`
 	Device  string                  `json:"device"`
@@ -87,8 +111,10 @@ type partDocument struct {
 }
 
 // Encode is the bundle's JSON, as a setup file or a move carries it.
-func (b Bundle) Encode() ([]byte, error) {
-	if err := checkLimits(b.Parts); err != nil {
+func (b Bundle) Encode() ([]byte, error) { return b.encode(bundleLimits{}) }
+
+func (b Bundle) encode(limits bundleLimits) ([]byte, error) {
+	if err := checkLimits(b.Parts, limits); err != nil {
 		return nil, err
 	}
 	doc := bundleDocument{Created: b.Created.UTC().Truncate(time.Second).Format(time.RFC3339), Device: b.Device,
@@ -109,12 +135,12 @@ func (b Bundle) Encode() ([]byte, error) {
 	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
 }
 
-func checkLimits(parts map[string]Part) error {
+func checkLimits(parts map[string]Part, limits bundleLimits) error {
 	if len(parts) > MaxParts {
 		return ErrTooLarge
 	}
 	for _, p := range parts {
-		if len(p.Content) > MaxPartSize {
+		if len(p.Content) > limits.partLimit() {
 			return ErrTooLarge
 		}
 	}
@@ -138,7 +164,9 @@ type partRead struct {
 
 // DecodeBundle is a bundle from its JSON, which is hostile: the fields, the version and the limits
 // are checked. A newer version is ErrUnsupported.
-func DecodeBundle(doc []byte) (Bundle, error) {
+func DecodeBundle(doc []byte) (Bundle, error) { return decodeBundle(doc, bundleLimits{}) }
+
+func decodeBundle(doc []byte, limits bundleLimits) (Bundle, error) {
 	var read bundleRead
 	if err := json.Unmarshal(doc, &read); err != nil {
 		return Bundle{}, ErrMalformed
@@ -168,7 +196,7 @@ func DecodeBundle(doc []byte) (Bundle, error) {
 	if b.Version > BundleVersion {
 		return Bundle{}, ErrUnsupported
 	}
-	if err := checkLimits(b.Parts); err != nil {
+	if err := checkLimits(b.Parts, limits); err != nil {
 		return Bundle{}, err
 	}
 	return b, nil

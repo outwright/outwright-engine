@@ -35,22 +35,23 @@ func (r Role) String() string {
 }
 
 const (
-	// PairingCodeVersion is the version this build writes and the newest it reads.
-	PairingCodeVersion = 1
+	// PairingCodeVersion is the version this build writes and the only one it pairs with: version 2
+	// is the move with a confirmation code and parts in hello (the setup file's format).
+	PairingCodeVersion = 2
 	// PairingSecretSize is the secret's length in octets.
 	PairingSecretSize = 32
 	// MaxService is the longest service name, in UTF-8 octets (a DNS-SD instance name).
 	MaxService = 63
 	// MaxDevice is the longest device name, in UTF-8 octets.
 	MaxDevice = 64
-	// serviceLength is what a version 1 reader takes as the service: what Generate makes.
+	// serviceLength is what a reader takes as the service: what Generate makes.
 	serviceLength = 12
 	// maxCodeText is the longest text read: more than any code of this version needs.
 	maxCodeText = 256
 	codePrefix  = "OWSETUP:"
 )
 
-// PairingCode is what the QR code of a direct move holds (SETUP_FILE.md, "The pairing code"): who
+// PairingCode is what the QR code of a direct move holds (the setup file's format, "The pairing code"): who
 // shows it, the secret both sides prove they hold, the service the showing device listens on,
 // and its name. Its text is read from a camera and is hostile. Printing it, or logging it with
 // slog, never shows the secret.
@@ -144,6 +145,9 @@ func readPairingCode(b []byte) (PairingCode, error) {
 	}
 	if version > PairingCodeVersion {
 		return PairingCode{}, ErrUnsupported
+	}
+	if version < PairingCodeVersion {
+		return PairingCode{}, ErrOlderCode
 	}
 	role, err := r.byte()
 	if err != nil || (Role(role) != RoleReceives && Role(role) != RoleSends) {

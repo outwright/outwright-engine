@@ -61,22 +61,77 @@ func (c *conn) stopControl(ctx context.Context, session acp.SessionId, req proto
 // connections: long enough for the last answers to reach them.
 const stopGrace = 500 * time.Millisecond
 
-// awaitConns waits until every connection has gone, or for d.
+// awaitConns waits until every connection has gone, or for d (until graceOver, when a test set it).
 func (s *Server) awaitConns(ctx context.Context, d time.Duration) {
 	deadline := time.Now().Add(d)
-	for time.Now().Before(deadline) && ctx.Err() == nil {
+	over := func() bool {
+		if s.graceOver == nil {
+			return !time.Now().Before(deadline)
+		}
+		select {
+		case <-s.graceOver:
+			return true
+		default:
+			return false
+		}
+	}
+	for !over() && ctx.Err() == nil {
 		s.mu.Lock()
 		n := len(s.conns)
 		s.mu.Unlock()
 		if n == 0 {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		s.rest(ctx)
+	}
+}
+
+// rest is the pause between two looks at what a stop or a wait waits for: s.pause, or 10 ms, or
+// less when ctx ends.
+func (s *Server) rest(ctx context.Context) {
+	if s.pause != nil {
+		s.pause()
+		return
+	}
+	t := time.NewTimer(10 * time.Millisecond)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
 	}
 }
 
 // Stop has the daemon stop listening: Listen returns once its connections have gone.
 func (s *Server) Stop() { s.stopOnce.Do(func() { close(s.stop) }) }
+
+// StopWhenDone stops the daemon once the commands under way have answered, taking no new one; a
+// question waiting on the owner is cancelled.
+func (s *Server) StopWhenDone() {
+	s.holdMu.Lock()
+	s.stopping.Store(true)
+	s.holdMu.Unlock()
+	for _, j := range s.jobsIn(StateWaiting) {
+		s.cancelJob(j)
+	}
+	s.stopIfDone()
+}
+
+// Stopped is closed once the daemon was told to stop (Stop).
+func (s *Server) Stopped() <-chan struct{} { return s.stop }
+
+// Drain waits until each client of a stopped server has gone, or ctx ends: the time the caller
+// gives the last answers to reach them.
+func (s *Server) Drain(ctx context.Context) {
+	for ctx.Err() == nil {
+		s.mu.Lock()
+		n := len(s.conns)
+		s.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		s.rest(ctx)
+	}
+}
 
 // stopped is whether the daemon was told to stop (Stop).
 func (s *Server) stopped() bool {

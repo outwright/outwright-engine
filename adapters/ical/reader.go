@@ -12,17 +12,13 @@ import (
 )
 
 // Read reads the VCALENDAR of one calendar resource.
-func Read(data []byte) (Component, error) {
-	return read(data, MaxBytes, MaxComponents)
-}
+func Read(data []byte) (Component, error) { return ReadWith(data, DefaultLimits()) }
 
 // ReadPublished reads the VCALENDAR of a whole published calendar (a subscription): one file, so
 // larger caps.
-func ReadPublished(data []byte) (Component, error) {
-	return read(data, MaxFeedBytes, MaxFeedComponents)
-}
+func ReadPublished(data []byte) (Component, error) { return ReadPublishedWith(data, DefaultLimits()) }
 
-func read(data []byte, maxBytes, maxComponents int) (Component, error) {
+func read(data []byte, limits Limits, maxBytes, maxComponents int) (Component, error) {
 	if len(data) > maxBytes {
 		return Component{}, ErrTooLarge
 	}
@@ -30,9 +26,9 @@ func read(data []byte, maxBytes, maxComponents int) (Component, error) {
 	if !ok {
 		return Component{}, ErrTooLarge
 	}
-	b := builder{limit: maxComponents, entries: len(data)/EntryBytes + EntrySlack}
+	b := builder{limits: limits, limit: maxComponents, entries: len(data)/EntryBytes + EntrySlack}
 	for _, line := range lines {
-		parsed, ok := ParseLine(line, false)
+		parsed, ok := ParseLineWithin(line, false, limits.MaxLineParameters)
 		if !ok {
 			continue
 		}
@@ -45,10 +41,11 @@ func read(data []byte, maxBytes, maxComponents int) (Component, error) {
 
 // builder builds the tree with a stack of open components.
 type builder struct {
-	limit int
-	stack []Component
-	root  *Component
-	count int
+	limits Limits
+	limit  int
+	stack  []Component
+	root   *Component
+	count  int
 	// entries is how many more properties and parameter values may be kept.
 	entries int
 }
@@ -65,7 +62,7 @@ func (b *builder) accept(line Line, raw []byte) error {
 		return ErrMalformed
 	}
 	top := &b.stack[len(b.stack)-1]
-	if len(top.Properties) >= MaxProperties {
+	if len(top.Properties) >= b.limits.MaxProperties {
 		return ErrTooLarge
 	}
 	b.entries -= entries(line.Params)
@@ -109,7 +106,7 @@ func (b *builder) begin(name string) error {
 	if len(b.stack) == 0 && name != "VCALENDAR" {
 		return ErrMalformed
 	}
-	if len(b.stack) >= MaxDepth {
+	if len(b.stack) >= b.limits.MaxDepth {
 		return ErrTooLarge
 	}
 	b.count++
@@ -124,7 +121,7 @@ func (b *builder) begin(name string) error {
 					alarms++
 				}
 			}
-			if alarms >= MaxAlarms {
+			if alarms >= b.limits.MaxAlarms {
 				return ErrTooLarge
 			}
 		}
@@ -155,4 +152,16 @@ func (b *builder) finish() (Component, error) {
 		return Component{}, ErrMalformed
 	}
 	return *b.root, nil
+}
+
+// ReadWith is Read within limits.
+func ReadWith(data []byte, limits Limits) (Component, error) {
+	limits = limits.orDefaults()
+	return read(data, limits, limits.MaxBytes, limits.MaxComponents)
+}
+
+// ReadPublishedWith is ReadPublished within limits.
+func ReadPublishedWith(data []byte, limits Limits) (Component, error) {
+	limits = limits.orDefaults()
+	return read(data, limits, limits.MaxFeedBytes, limits.MaxFeedComponents)
 }

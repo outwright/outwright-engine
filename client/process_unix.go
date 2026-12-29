@@ -116,8 +116,8 @@ func start(daemon, home string) error {
 // signalStop stops the daemon of home by its signal, if one runs, and waits for it to go: for a
 // daemon from before daemon.stop, or one that doesn't answer. The pid in the lock file is
 // believed only while a daemon holds the lock: after a crash or a restart it may name any other
-// process.
-func signalStop(home string) error {
+// process. It waits at most d for the pid and again for the daemon to go.
+func signalStop(home string, d time.Duration) error {
 	f, err := os.Open(protocol.LockPath(home))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -134,7 +134,7 @@ func signalStop(home string) error {
 	}
 	// A daemon writes its pid just after taking the lock: wait for it.
 	pid := 0
-	deadline := time.Now().Add(startWait)
+	deadline := time.Now().Add(d)
 	for {
 		b, err := os.ReadFile(protocol.LockPath(home))
 		if err != nil {
@@ -155,7 +155,7 @@ func signalStop(home string) error {
 		}
 		return err
 	}
-	deadline = time.Now().Add(startWait)
+	deadline = time.Now().Add(d)
 	for syscall.Kill(pid, 0) == nil {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("client: the daemon (pid %d) did not stop", pid)

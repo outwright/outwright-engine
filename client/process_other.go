@@ -21,6 +21,6 @@ func Children() []int { return nil }
 func Adopt([]int) {}
 
 // signalStop stops the daemon of home; not on this system yet.
-func signalStop(string) error { return errNotHere }
+func signalStop(string, time.Duration) error { return errNotHere }
 
 func waitStopped(string, time.Duration) error { return errNotHere }

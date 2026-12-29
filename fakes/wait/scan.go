@@ -40,8 +40,10 @@ var offTags = []string{"perf", "e2e", "fuzz"}
 // of time.Sleep, time.After, time.NewTimer, time.NewTicker, time.Tick, time.AfterFunc,
 // context.WithTimeout, time.Since or time.Until, a time.Now().Sub(…), a deadline time.Now().Add(d)
 // with d a constant under a minute (however it is used: context.WithDeadline, a product's
-// deadline, a socket's), such a constant given to a field named …Timeout (in a composite literal
-// or an assignment), a method named Delay… or Throttle…, and a field AcceptDelay, each as
+// deadline, a socket's), such a constant given to a field or variable named …Wait, …Delay,
+// …Interval, …Timeout, …Within, …Life, …Poll or …Handshake (or the word alone in lower case: in a
+// composite literal, an assignment or a declaration, but for a want… or expected… value a test
+// compares against), a method named Delay… or Throttle…, and a field AcceptDelay, each as
 // "path:line: call" with path relative to root. A deadline or timeout from the wait limit, one
 // already past (time.Now(), a timeout of a nanosecond) and one in the past (a negative d) pass. Test
 // code is every _test.go file and the non-test files of the test-support packages (a directory
@@ -235,7 +237,40 @@ func clockCallsIn(f *ast.File) []clockCall {
 		v, ok := constant(e)
 		return ok && v > float64(time.Nanosecond) && v < float64(time.Minute)
 	}
-	timeoutField := func(name string) bool { return strings.HasSuffix(name, "Timeout") }
+	// spans reports whether e is a short constant duration written with a time unit: a count with
+	// none (a recurrence's interval) is no wait.
+	spans := func(e ast.Expr) bool {
+		unit := false
+		ast.Inspect(e, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				if name, ok := pkgFunc(sel); ok && strings.HasPrefix(name, "time.") {
+					unit = true
+				}
+			}
+			return !unit
+		})
+		return unit && short(e)
+	}
+	// expectation reports whether one of targets is a variable named want… or expected…: a value
+	// a test compares against, which waits for nothing.
+	expectation := func(targets ...ast.Expr) bool {
+		for _, e := range targets {
+			id, ok := e.(*ast.Ident)
+			if ok && (strings.HasPrefix(id.Name, "want") || strings.HasPrefix(id.Name, "expected")) {
+				return true
+			}
+		}
+		return false
+	}
+	// timed reports whether name is a field's or a variable's that holds how long something waits.
+	timed := func(name string) bool {
+		for _, word := range []string{"Wait", "Delay", "Interval", "Timeout", "Within", "Life", "Poll", "Handshake"} {
+			if strings.HasSuffix(name, word) || name == strings.ToLower(word) {
+				return true
+			}
+		}
+		return false
+	}
 	var found []clockCall
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch n := n.(type) {
@@ -264,12 +299,39 @@ func clockCallsIn(f *ast.File) []clockCall {
 				found = append(found, clockCall{n.Pos(), "." + sel.Sel.Name})
 			}
 		case *ast.AssignStmt:
+			if expectation(n.Lhs...) {
+				return false
+			}
 			if len(n.Lhs) != len(n.Rhs) {
 				return true
 			}
 			for i, l := range n.Lhs {
-				if sel, ok := l.(*ast.SelectorExpr); ok && timeoutField(sel.Sel.Name) && short(n.Rhs[i]) {
-					found = append(found, clockCall{l.Pos(), sel.Sel.Name})
+				var name string
+				switch l := l.(type) {
+				case *ast.SelectorExpr:
+					name = l.Sel.Name
+				case *ast.Ident:
+					name = l.Name
+				}
+				// AcceptDelay is reported where it is named, whatever it is given.
+				if name != "AcceptDelay" && timed(name) && spans(n.Rhs[i]) {
+					found = append(found, clockCall{l.Pos(), name})
+				}
+			}
+		case *ast.ValueSpec:
+			names := make([]ast.Expr, len(n.Names))
+			for i, id := range n.Names {
+				names[i] = id
+			}
+			if expectation(names...) {
+				return false
+			}
+			if len(n.Names) != len(n.Values) {
+				return true
+			}
+			for i, id := range n.Names {
+				if timed(id.Name) && spans(n.Values[i]) {
+					found = append(found, clockCall{id.Pos(), id.Name})
 				}
 			}
 		case *ast.KeyValueExpr:
@@ -279,14 +341,114 @@ func clockCallsIn(f *ast.File) []clockCall {
 			}
 			if id.Name == "AcceptDelay" {
 				found = append(found, clockCall{n.Pos(), "AcceptDelay"})
+				return true
 			}
-			if timeoutField(id.Name) && short(n.Value) {
+			if timed(id.Name) && spans(n.Value) {
 				found = append(found, clockCall{n.Pos(), id.Name})
 			}
 		case *ast.SelectorExpr:
 			if n.Sel.Name == "AcceptDelay" {
 				found = append(found, clockCall{n.Pos(), "AcceptDelay"})
 			}
+		}
+		return true
+	})
+	return found
+}
+
+// UnboundedRoots lists every place under dir where product code starts a context from
+// context.Background() that is neither the first argument of context.WithTimeout or
+// context.WithDeadline nor in a function named in allowed ("<file>:<func>", the file relative to
+// dir, the function's name without its receiver), as "path:line: in func". Product code is every
+// non-test Go file outside fakes, testdata, the test-support directories (named …test) and cmd/,
+// the mains. A root in an allowed function is one the engine's lifecycle ends.
+func UnboundedRoots(dir string, allowed map[string]bool) ([]string, error) {
+	var found []string
+	fset := token.NewFileSet()
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if rel != "." && (strings.HasPrefix(d.Name(), ".") || d.Name() == "testdata" || d.Name() == "fakes" ||
+				strings.HasSuffix(d.Name(), "test") || rel == "cmd") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(rel, ".go") || isTestCode(rel) {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			return err
+		}
+		ctxName := ""
+		for _, imp := range f.Imports {
+			if p, err := strconv.Unquote(imp.Path.Value); err == nil && p == "context" {
+				ctxName = "context"
+				if imp.Name != nil {
+					ctxName = imp.Name.Name
+				}
+			}
+		}
+		if ctxName == "" {
+			return nil
+		}
+		isCtx := func(e ast.Expr, names ...string) bool {
+			call, ok := e.(*ast.CallExpr)
+			if !ok {
+				return false
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return false
+			}
+			id, ok := sel.X.(*ast.Ident)
+			return ok && id.Name == ctxName && slices.Contains(names, sel.Sel.Name)
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				if gd, isGen := decl.(*ast.GenDecl); isGen {
+					for _, c := range unboundedIn(gd, isCtx) {
+						found = append(found, fmt.Sprintf("%s:%d: in a package-level declaration", rel, fset.Position(c).Line))
+					}
+				}
+				continue
+			}
+			if allowed[rel+":"+fn.Name.Name] {
+				continue
+			}
+			for _, c := range unboundedIn(fn, isCtx) {
+				found = append(found, fmt.Sprintf("%s:%d: in %s", rel, fset.Position(c).Line, fn.Name.Name))
+			}
+		}
+		return nil
+	})
+	return found, err
+}
+
+// unboundedIn returns the positions of the context.Background() calls under n that are not the
+// first argument of a WithTimeout or WithDeadline.
+func unboundedIn(n ast.Node, isCtx func(ast.Expr, ...string) bool) []token.Pos {
+	bounded := map[ast.Expr]bool{}
+	var found []token.Pos
+	ast.Inspect(n, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if isCtx(call, "WithTimeout", "WithDeadline") && len(call.Args) > 0 {
+			bounded[call.Args[0]] = true
+		}
+		if isCtx(call, "Background") && !bounded[call] {
+			found = append(found, call.Pos())
 		}
 		return true
 	})

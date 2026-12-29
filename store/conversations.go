@@ -252,12 +252,12 @@ const filledColumn = `(COALESCE(cf.done, 0) OR COALESCE(ff.done, 0))`
 
 // listedFolders is the folder a list reads, or (folder 0) every account's Inbox.
 func (s *Store) listedFolders(ctx context.Context, folder model.FolderID) ([]listedFolder, error) {
-	q, args := `SELECT f.id, f.account, `+filledColumn+` FROM folder f`+fillJoin+` WHERE f.kind = 'inbox' AND f.account NOT IN `+leavingAccounts+` ORDER BY f.id LIMIT ?`,
+	q, args := `SELECT f.id, f.account, `+filledColumn+` FROM folder f`+fillJoin+` WHERE f.kind = 'inbox' AND f.account NOT IN `+hiddenAccounts+` ORDER BY f.id LIMIT ?`,
 		[]any{maxFolders}
 	if folder != 0 {
 		q, args = `SELECT f.id, f.account, `+filledColumn+` FROM folder f`+fillJoin+` WHERE f.id = ?`, []any{int64(folder)}
 	}
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.readDB(ctx).QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +377,7 @@ func (s *Store) listFolder(ctx context.Context, f listedFolder, q ListQuery, bef
 	if !before.Date.IsZero() || before.ID != 0 {
 		where, args = where+` AND (`+date+`, `+id+`) < (?, ?)`, append(args, before.Date.UnixNano(), int64(before.ID))
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+messageColumns+`, a.count, a.first FROM conversation c
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT `+messageColumns+`, a.count, a.first FROM conversation c
 		JOIN conversation a ON a.folder = c.folder AND a.thread = c.thread AND a.view = 'all'
 		JOIN message m ON m.id = `+id+`
 		WHERE `+where+` ORDER BY `+date+` DESC, `+id+` DESC LIMIT ?`, append(args, limit)...)
@@ -450,7 +450,7 @@ func (s *Store) onceAcross(ctx context.Context, row model.MessageRow, others []m
 	for _, g := range others {
 		var count int
 		var id, date sql.NullInt64
-		err := s.db.QueryRowContext(ctx, `SELECT a.count, c.`+cols[0]+`, c.`+cols[1]+` FROM conversation a
+		err := s.readDB(ctx).QueryRowContext(ctx, `SELECT a.count, c.`+cols[0]+`, c.`+cols[1]+` FROM conversation a
 			LEFT JOIN conversation c ON c.folder = a.folder AND c.thread = a.thread AND c.view = ?
 			WHERE a.folder = ? AND a.thread = ? AND a.view = 'all'`, view, int64(g), string(row.Thread)).Scan(&count, &id, &date)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -472,7 +472,7 @@ func (s *Store) onceAcross(ctx context.Context, row model.MessageRow, others []m
 // messages while its conversations are not filled.
 func (s *Store) UnreadCountIn(ctx context.Context, folder model.FolderID) (int, error) {
 	var n, done int64
-	err := s.db.QueryRowContext(ctx, `SELECT f.unread_count, `+filledColumn+` FROM folder f`+fillJoin+` WHERE f.id = ?`,
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT f.unread_count, `+filledColumn+` FROM folder f`+fillJoin+` WHERE f.id = ?`,
 		int64(folder)).Scan(&n, &done)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
@@ -481,7 +481,7 @@ func (s *Store) UnreadCountIn(ctx context.Context, folder model.FolderID) (int, 
 		return 0, wrap("unread count", err)
 	}
 	if done == 0 {
-		c, err := unreadToday(ctx, s.db, folder, false)
+		c, err := unreadToday(ctx, s.readDB(ctx), folder, false)
 		return c, wrap("unread count", err)
 	}
 	return int(max(0, n)), nil
@@ -491,7 +491,7 @@ func (s *Store) UnreadCountIn(ctx context.Context, folder model.FolderID) (int, 
 // higher one.
 func (s *Store) NewestMessageID(ctx context.Context) (model.MessageID, error) {
 	var id int64
-	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM message`).Scan(&id)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM message`).Scan(&id)
 	return model.MessageID(id), wrap("newest message", err)
 }
 
@@ -510,8 +510,8 @@ func unreadToday(ctx context.Context, q execer, folder model.FolderID, focusedOn
 // UnreadCount is the unread mail in every account's Inbox, only Focused when focusedOnly: the
 // Inboxes' counters, an Inbox whose conversations are not filled yet counted.
 func (s *Store) UnreadCount(ctx context.Context, focusedOnly bool) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT f.id, f.unread_count, f.unread_focused, `+filledColumn+` FROM folder f`+
-		fillJoin+` WHERE f.kind = 'inbox' LIMIT ?`, maxFolders)
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT f.id, f.unread_count, f.unread_focused, `+filledColumn+` FROM folder f`+
+		fillJoin+` WHERE f.kind = 'inbox' AND f.account NOT IN `+hiddenAccounts+` LIMIT ?`, maxFolders)
 	if err != nil {
 		return 0, wrap("unread count", err)
 	}
@@ -541,7 +541,7 @@ func (s *Store) UnreadCount(ctx context.Context, focusedOnly bool) (int, error) 
 			n = i.focused
 		}
 		if i.filled == 0 {
-			c, err := unreadToday(ctx, s.db, i.id, focusedOnly)
+			c, err := unreadToday(ctx, s.readDB(ctx), i.id, focusedOnly)
 			if err != nil {
 				return 0, wrap("unread count", err)
 			}
@@ -565,12 +565,12 @@ func (s *Store) UnreadMessages(ctx context.Context, folder model.FolderID, limit
 		return nil, nil
 	}
 	if slices.ContainsFunc(folders, func(f listedFolder) bool { return !f.filled }) {
-		q, args := `SELECT id FROM message WHERE is_read = 0 AND folder IN (SELECT id FROM folder WHERE kind = 'inbox' AND account NOT IN `+leavingAccounts+`)
+		q, args := `SELECT id FROM message WHERE is_read = 0 AND folder IN (SELECT id FROM folder WHERE kind = 'inbox' AND account NOT IN `+hiddenAccounts+`)
 			ORDER BY date DESC, id DESC LIMIT ?`, []any{most}
 		if folder != 0 {
 			q, args = `SELECT id FROM message WHERE is_read = 0 AND folder = ? ORDER BY date DESC, id DESC LIMIT ?`, []any{int64(folder), most}
 		}
-		ids, err := messageIDs(ctx, s.db, q, args...)
+		ids, err := messageIDs(ctx, s.readDB(ctx), q, args...)
 		return ids, wrap("unread messages", err)
 	}
 	type unread struct {
@@ -578,7 +578,7 @@ func (s *Store) UnreadMessages(ctx context.Context, folder model.FolderID, limit
 	}
 	var all []unread
 	for _, f := range folders {
-		rows, err := s.db.QueryContext(ctx, `SELECT m.id, c.newest_unread, c.newest_unread_date, m.date FROM conversation c
+		rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT m.id, c.newest_unread, c.newest_unread_date, m.date FROM conversation c
 			JOIN message m ON m.account = c.account AND m.thread = c.thread AND m.folder = c.folder AND m.is_read = 0
 			WHERE c.folder = ? AND c.view = 'all' AND c.newest_unread IS NOT NULL
 			ORDER BY c.newest_unread_date DESC, c.newest_unread DESC LIMIT ?`, int64(f.id), most)
@@ -612,7 +612,7 @@ func (s *Store) UnreadMessages(ctx context.Context, folder model.FolderID, limit
 // FolderOfKind is the account's first folder of kind; false when it has none. It reads no count.
 func (s *Store) FolderOfKind(ctx context.Context, account model.AccountID, kind model.FolderKind) (model.FolderID, bool, error) {
 	var id int64
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM folder WHERE account = ? AND kind = ? ORDER BY id LIMIT 1`,
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT id FROM folder WHERE account = ? AND kind = ? ORDER BY id LIMIT 1`,
 		string(account), string(kind)).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil

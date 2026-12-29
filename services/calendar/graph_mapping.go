@@ -112,6 +112,11 @@ func graphDetails(object, zoneOf map[string]any, own []string) (model.EventDetai
 	d.Title, _ = graphText(object["subject"], graphMaxText)
 	d.Place, _ = graphText(location["displayName"], graphMaxText)
 	d.Notes, _ = graphText(body["content"], graphMaxText)
+	if meeting, ok := object["onlineMeeting"].(map[string]any); ok {
+		if raw, ok := meeting["joinUrl"].(string); ok {
+			d.JoinURL, _ = model.JoinLink(raw)
+		}
+	}
 	if on, _ := object["isReminderOn"].(bool); on {
 		if minutes, ok := graphInt(object["reminderMinutesBeforeStart"]); ok {
 			minutes = min(max(minutes, 0), 40_320)
@@ -128,7 +133,16 @@ func graphDetails(object, zoneOf map[string]any, own []string) (model.EventDetai
 	for _, a := range attendees[:min(len(attendees), graphMaxAttendees)] {
 		if attendee, ok := graphAttendee(a); ok {
 			d.Attendees = append(d.Attendees, attendee)
+			if p, ok := graphProposal(a, attendee.Email, startZone); ok && isOrganizer {
+				d.Proposals = append(d.Proposals, p)
+			}
 		}
+	}
+	// A proposal goes with an answer, so an organiser who asked for none gets no proposal either.
+	allowed, ok := object["allowNewTimeProposals"].(bool)
+	wanted, said := object["responseRequested"].(bool)
+	if (ok && !allowed) || (said && !wanted) {
+		d.NoProposals = true
 	}
 	if !isOrganizer && len(own) > 0 {
 		if response, ok := graphOwnResponse(object["responseStatus"]); ok {
@@ -155,6 +169,22 @@ func graphDetails(object, zoneOf map[string]any, own []string) (model.EventDetai
 	sensitivity, _ := object["sensitivity"].(string)
 	d.IsPrivate = sensitivity == "private" || sensitivity == "confidential"
 	return d, true
+}
+
+// graphProposal is an attendee's proposedNewTime (Graph keeps it on the organiser's event): the
+// guest's proposal; false for none, or one whose times do not read or do not make a meeting.
+func graphProposal(v any, guest, zone string) (model.GuestProposal, bool) {
+	object, _ := v.(map[string]any)
+	slot, ok := object["proposedNewTime"].(map[string]any)
+	if !ok {
+		return model.GuestProposal{}, false
+	}
+	start, ok1 := graphEventTime(slot["start"], false, zone)
+	end, ok2 := graphEventTime(slot["end"], false, zone)
+	if !ok1 || !ok2 || !Proposable(start, end, time.UTC) {
+		return model.GuestProposal{}, false
+	}
+	return model.GuestProposal{Guest: strings.ToLower(guest), EventProposal: model.EventProposal{Start: start, End: end}}, true
 }
 
 // graphOwnResponse is the invitee's own answer in a responseStatus; false when there is none to

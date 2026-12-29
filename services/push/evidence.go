@@ -34,7 +34,7 @@ func (s *Service) MailAdded(account model.AccountID, folder model.FolderID, adde
 	s.mu.Unlock()
 	if !s.beside(func() {
 		defer s.doneChecking(account)
-		s.evidence(s.stop, account, folder)
+		s.evidence(s.quit, account, folder)
 	}) {
 		s.doneChecking(account)
 	}
@@ -57,8 +57,8 @@ func (s *Service) evidence(ctx context.Context, account model.AccountID, folder 
 	if f, err := s.cfg.Store.Folder(ctx, folder); err != nil || f.Account != account || f.Kind != model.FolderInbox {
 		return false
 	}
-	r, ok := s.registrationOf(ctx, account)
-	if !ok {
+	r, ok, err := s.registrationOf(ctx, account)
+	if err != nil || !ok {
 		return false
 	}
 	now := s.cfg.Now()
@@ -107,8 +107,8 @@ func (s *Service) looksLost(ctx context.Context, r Registration) bool {
 // operation held. The registration is read again: push the owner switched off while this waited
 // stays off.
 func (s *Service) repairFromEvidence(ctx context.Context, r Registration) {
-	now, ok := s.registrationOf(ctx, r.Account.ID)
-	if !ok {
+	now, ok, err := s.registrationOf(ctx, r.Account.ID)
+	if err != nil || !ok {
 		return
 	}
 	device, token := s.checkedDevice(ctx)

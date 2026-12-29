@@ -10,6 +10,8 @@ import (
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/encoding/ianaindex"
+
+	"github.com/outwright/outwright-engine/adapters/textcodec"
 )
 
 // DecodeCharset is bytes in the charset label names, as text. It never fails: an unknown label,
@@ -28,7 +30,7 @@ func DecodeCharset(b []byte, label string) string {
 	if utf8.Valid(b) {
 		return string(b)
 	}
-	return latin1(b)
+	return textcodec.Latin1(b)
 }
 
 // charsetFor is the encoding an IANA name or a common alias names; nil when none.
@@ -43,12 +45,4 @@ func charsetFor(label string) encoding.Encoding {
 		return enc
 	}
 	return nil
-}
-
-func latin1(b []byte) string {
-	r := make([]rune, len(b))
-	for i, c := range b {
-		r[i] = rune(c)
-	}
-	return string(r)
 }

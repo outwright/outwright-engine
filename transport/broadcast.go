@@ -4,7 +4,6 @@
 package transport
 
 import (
-	"context"
 	"encoding/json"
 	"slices"
 
@@ -20,6 +19,10 @@ type Broadcaster interface {
 	BroadcastSticky(key string, e protocol.Event)
 	// DropSticky forgets key's last event (the account is gone).
 	DropSticky(key string)
+	// BroadcastToApps broadcasts e to the listening connections that are an Outwright app (the
+	// owner's own in-process connection, or a peer the system verified as one of its apps; never
+	// the command line or the MCP server), and answers whether any received it.
+	BroadcastToApps(e protocol.Event) bool
 }
 
 // Broadcast sends an event to every connection that opted in at the handshake. A broadcast
@@ -28,9 +31,23 @@ func (s *Server) Broadcast(e protocol.Event) {
 	e.JobID = ""
 	for _, c := range s.listeners() {
 		if c.wants(e.Type) {
-			c.emit(context.Background(), c.broadcastSession, e)
+			c.emit(c.life, c.broadcastSession, e)
 		}
 	}
+}
+
+// BroadcastToApps is Broadcast to the connections that are an Outwright app alone, and says
+// whether there was one.
+func (s *Server) BroadcastToApps(e protocol.Event) bool {
+	e.JobID = ""
+	received := false
+	for _, c := range s.listeners() {
+		if c.ownersApp() && c.wants(e.Type) {
+			c.emit(c.life, c.broadcastSession, e)
+			received = true
+		}
+	}
+	return received
 }
 
 // wanted is whether any listening client wants broadcasts of type t, so one nobody wants is not

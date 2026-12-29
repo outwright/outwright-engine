@@ -22,3 +22,19 @@ func FuzzPathAddress(f *testing.F) {
 	}
 	f.Fuzz(checkPathAddress)
 }
+
+// FuzzAuthReply reads an AUTH's reply from arbitrary bytes.
+func FuzzAuthReply(f *testing.F) {
+	for _, s := range trickyAuthReplies {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(checkAuthReply)
+}
+
+// FuzzRecipientReply reads an RCPT's reply from arbitrary bytes.
+func FuzzRecipientReply(f *testing.F) {
+	for _, s := range trickyRecipientReplies {
+		f.Add([]byte(s))
+	}
+	f.Fuzz(checkRecipientReply)
+}

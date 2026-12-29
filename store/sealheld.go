@@ -87,7 +87,7 @@ func (s *Store) Unopenable(ctx context.Context, after model.MessageID, batch int
 		return nil, 0, nil
 	}
 	n := clampLimit(batch, maxRows)
-	rows, err := s.db.QueryContext(ctx, `SELECT m.id, m.account, m.sealed_subject, m.sealed_preview,
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT m.id, m.account, m.sealed_subject, m.sealed_preview,
 		CASE WHEN `+sealedBodyOf("m")+` THEN COALESCE(b.sealed_body, m.sealed_body) END,
 		EXISTS (SELECT 1 FROM pending_action p WHERE json_extract(p.action, '$.message') = m.id)
 		FROM message m LEFT JOIN message_body b ON b.id = m.id
@@ -180,7 +180,7 @@ func (s *Store) Unindexed(ctx context.Context, after model.MessageID, batch int)
 		return nil, 0, nil
 	}
 	n := clampLimit(batch, maxRows)
-	rows, err := s.db.QueryContext(ctx, `SELECT id, account, `+sealedBodyOf("m")+` FROM message m
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT id, account, `+sealedBodyOf("m")+` FROM message m
 		WHERE id > ? AND sealed_subject IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sealed_word w WHERE w.message = m.id)
 		ORDER BY id LIMIT ?`, int64(after), n)
 	if err != nil {

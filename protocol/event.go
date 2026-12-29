@@ -8,14 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 )
 
 // ProtocolVersion is stamped on every event, as "protocol". A receiver rejects a newer one and an
 // unstamped one, and accepts an older one.
 const ProtocolVersion = 1
 
-// The event types of protocol.md. mail, folders, sync, activity, logs, job, calendar, contacts and
-// attention are broadcasts: they belong to no job.
+// The event types of protocol.md. mail, folders, sync, activity, logs, job, calendar, contacts,
+// attention, blocked, push and fault are broadcasts: they belong to no job.
 const (
 	TypeProgress = "progress"
 	TypeResult   = "result"
@@ -31,6 +32,13 @@ const (
 	TypeContacts = "contacts"
 	// TypeAttention says an account's attention items (accounts.list's attention) changed.
 	TypeAttention = "attention"
+	// TypeBlocked says an account's blocked senders (mail.blocked) changed behind the owner.
+	TypeBlocked = "blocked_senders"
+	// TypePush says accounts' push changed: on its way, on, off, or failed with its code.
+	TypePush = "push"
+	// TypeFault says a fault of ours was found: a service of ours, our registration or a request
+	// our code builds is refused or broken, nothing the owner or their server did.
+	TypeFault = "fault"
 	// TypeAlive says, on a command's session, every AliveEvery while the command runs, that the
 	// engine is at work on it: a client tells an engine at work from one that stopped. It belongs to
 	// no job and is no event of Known's, so a client that does not look for it passes it by.
@@ -71,13 +79,13 @@ type Event struct {
 
 var broadcastTypes = map[string]bool{
 	TypeMail: true, TypeFolders: true, TypeSync: true, TypeActivity: true, TypeLogs: true, TypeJob: true, TypeCalendar: true, TypeContacts: true,
-	TypeAttention: true,
+	TypeAttention: true, TypeBlocked: true, TypePush: true, TypeFault: true,
 }
 
 var knownTypes = map[string]bool{
 	TypeProgress: true, TypeResult: true, TypeError: true, TypeAsk: true,
 	TypeMail: true, TypeFolders: true, TypeSync: true, TypeActivity: true, TypeLogs: true, TypeJob: true, TypeCalendar: true, TypeContacts: true,
-	TypeAttention: true,
+	TypeAttention: true, TypeBlocked: true, TypePush: true, TypeFault: true,
 }
 
 // IsBroadcast is whether an event belongs to no job.
@@ -110,4 +118,44 @@ func Decode(b []byte) (Event, error) {
 		return Event{}, fmt.Errorf("%w: job_id on a %q event", ErrMissingField, e.Type)
 	}
 	return e, nil
+}
+
+// MaxFaultDetail bounds a fault's detail, in bytes.
+const MaxFaultDetail = 1000
+
+// Fault is the fault broadcast's payload: Kind a stable name ("push.relay.refused"), Detail the
+// HTTP status, the protocol's error code and the provider's error text. Never an address, a
+// subject or a secret.
+type Fault struct {
+	Kind   string `json:"kind"`
+	Detail string `json:"detail"`
+}
+
+// ErrNoFaultKind is a fault payload without a kind.
+var ErrNoFaultKind = fmt.Errorf("%w: kind of a fault", ErrMissingField)
+
+// DecodeFault reads a fault broadcast's payload. One without a kind is refused; a detail over
+// MaxFaultDetail is cut, never in the middle of a character.
+func DecodeFault(payload []byte) (Fault, error) {
+	var f Fault
+	if err := json.Unmarshal(payload, &f); err != nil {
+		return Fault{}, fmt.Errorf("protocol: decode fault: %w", err)
+	}
+	if f.Kind == "" {
+		return Fault{}, ErrNoFaultKind
+	}
+	f.Detail = CapDetail(f.Detail)
+	return f, nil
+}
+
+// CapDetail cuts s to MaxFaultDetail bytes at a character boundary.
+func CapDetail(s string) string {
+	if len(s) <= MaxFaultDetail {
+		return s
+	}
+	cut := MaxFaultDetail
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

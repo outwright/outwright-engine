@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strings"
 	"sync"
 	"testing"
 
@@ -16,7 +15,6 @@ import (
 	"github.com/outwright/outwright-engine/fakes/imapserver"
 	"github.com/outwright/outwright-engine/fakes/smtpserver"
 	"github.com/outwright/outwright-engine/fakes/wait"
-	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/platform"
 	"github.com/outwright/outwright-engine/platform/fake"
 	"github.com/outwright/outwright-engine/protocol"
@@ -37,7 +35,17 @@ type daemonOnFakes struct {
 
 func newDaemonOnFakes(t *testing.T, allow bool, configure ...func(*transport.Config, *mailtest.Env)) *daemonOnFakes {
 	t.Helper()
-	d := &daemonOnFakes{alert: &fake.Alert{Allow: allow}, imap: imapserver.Start(t, imapserver.Options{})}
+	return newDaemonOnFakesAs(t, &fake.Alert{Allow: allow}, nil, configure...)
+}
+
+// newDaemonOnFakesAs is newDaemonOnFakes with the alert given, answering through as when it is set
+// (a wrapper that records its calls on alert).
+func newDaemonOnFakesAs(t *testing.T, alert *fake.Alert, as platform.Alerter, configure ...func(*transport.Config, *mailtest.Env)) *daemonOnFakes {
+	t.Helper()
+	if as == nil {
+		as = alert
+	}
+	d := &daemonOnFakes{alert: alert, imap: imapserver.Start(t, imapserver.Options{})}
 	smtp := smtpserver.Start(t, smtpserver.Options{})
 	d.smtp = smtp
 	for _, folder := range [][2]string{{"Trash", `\Trash`}, {"Drafts", `\Drafts`}, {"Sent", `\Sent`}} {
@@ -59,7 +67,7 @@ func newDaemonOnFakes(t *testing.T, allow bool, configure ...func(*transport.Con
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	home := dir + "/home"
 	cfg := transport.Config{Home: home, Version: Version, Plan: "open",
-		Registry: Registry(home, "open", env.Accounts, env.Coordinator, env.DAV, nil, nil, nil), Platform: platform.Services{Alert: d.alert}}
+		Registry: Registry(home, "open", env.Accounts, env.Coordinator, env.DAV, nil, nil, nil), Platform: platform.Services{Alert: as}}
 	for _, c := range configure {
 		c(&cfg, env)
 	}
@@ -114,31 +122,6 @@ func (d *daemonOnFakes) inbox(t *testing.T) []string {
 	return ids
 }
 
-// mail.delete asks the owner once for the whole call, not once per id; a no deletes nothing,
-// and a yes deletes every one.
-func TestDeleteAsksOnceForTheCall(t *testing.T) {
-	for _, allow := range []bool{false, true} {
-		t.Run(fmt.Sprintf("allow %v", allow), func(t *testing.T) {
-			d := newDaemonOnFakes(t, allow)
-			ids := d.inbox(t)
-			if len(ids) != 10 {
-				t.Fatalf("%d messages", len(ids))
-			}
-			end := d.run(t, "mail.delete", map[string]string{"ids": strings.Join(ids, ",")})
-			if n := len(d.alert.Calls()); n != 1 {
-				t.Errorf("the owner was asked %d times", n)
-			}
-			left := len(d.inbox(t))
-			switch {
-			case !allow && (end.Code != protocol.CodeDeclined || left != 10):
-				t.Errorf("declined: %+v, %d left", end, left)
-			case allow && (end.Type != protocol.TypeResult || left != 0):
-				t.Errorf("allowed: %+v, %d left", end, left)
-			}
-		})
-	}
-}
-
 // rulesOf is the owner's standing rules in memory, ask where none is set.
 type rulesOf struct {
 	mu    sync.Mutex
@@ -162,60 +145,4 @@ func (r *rulesOf) SetRule(account, class, rule string) error {
 	}
 	r.rules[account+"/"+class] = rule
 	return nil
-}
-
-// A message that can't be composed fails, and the owner is asked nothing.
-func TestAWriteThatCannotBeComposedAsksNothing(t *testing.T) {
-	d := newDaemonOnFakes(t, true)
-	end := d.run(t, "mail.write", map[string]string{"to": "nobody at all", "subject": "Hi", "send": "yes"})
-	if end.Code != protocol.CodeResolveFailed || len(d.alert.Calls()) != 0 {
-		t.Fatalf("got %+v, %d alerts", end, len(d.alert.Calls()))
-	}
-}
-
-// A draft written again from another account touches the account it leaves too: a never rule
-// there refuses it, and the draft stays where it was.
-func TestANeverRuleOnTheAccountADraftLeavesRefusesIt(t *testing.T) {
-	rules := &rulesOf{}
-	var first, second model.AccountID
-	d := newDaemonOnFakes(t, true, func(cfg *transport.Config, env *mailtest.Env) {
-		cfg.Rules = rules
-		list, err := env.Coordinator.Accounts(context.Background())
-		if err != nil || len(list) != 1 {
-			t.Fatalf("accounts %v, %v", list, err)
-		}
-		first = list[0].ID
-		other := imapserver.Start(t, imapserver.Options{})
-		other.AddFolder("Drafts", `\Drafts`)
-		other.AddFolder("Trash", `\Trash`)
-		smtp := smtpserver.Start(t, smtpserver.Options{})
-		second = env.AddAccount(t, "B", imapserver.User, imapserver.Password,
-			mailtest.Loopback(other.Host(), other.Port()), mailtest.Loopback(smtp.Host(), smtp.Port())).ID
-	})
-	d.imap.AddFolder("Drafts", `\Drafts`)
-	_ = rules.SetRule(string(first), "send", "always")
-	_ = rules.SetRule(string(second), "send", "always")
-	end := d.run(t, "mail.write", map[string]string{"account": string(first), "to": "bo@example.org", "subject": "Stays"})
-	var kept struct {
-		Draft string `json:"draft"`
-	}
-	if end.Type != protocol.TypeResult || json.Unmarshal(end.Payload, &kept) != nil {
-		t.Fatalf("the draft: %+v", end)
-	}
-	_ = rules.SetRule(string(first), "send", "never")
-	end = d.run(t, "mail.write", map[string]string{"kind": "draft", "id": kept.Draft, "account": string(second)})
-	if end.Code != protocol.CodeRefused {
-		t.Fatalf("got %+v", end)
-	}
-	end = d.run(t, "mail.search", map[string]string{"query": "folder:drafts"})
-	var page struct {
-		Messages []struct {
-			ID      string `json:"id"`
-			Account string `json:"account"`
-		} `json:"messages"`
-	}
-	if json.Unmarshal(end.Payload, &page) != nil || len(page.Messages) != 1 || page.Messages[0].ID != kept.Draft ||
-		page.Messages[0].Account != string(first) {
-		t.Errorf("drafts %+v", page.Messages)
-	}
 }

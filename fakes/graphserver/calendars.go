@@ -184,6 +184,13 @@ func (s *Server) calendarRoute(r Request, parts []string, query map[string]strin
 		return s.getEvent(parts[2], query), true
 	case r.Method == "GET" && n == 4 && parts[1] == "events" && parts[3] == "instances":
 		return s.instances(parts[2], query), true
+	case r.Method == "POST" && n == 4 && parts[1] == "events" && parts[3] == "forward":
+		if s.event(parts[2]) == nil {
+			if _, _, isOccurrence := s.occurrence(parts[2]); !isOccurrence {
+				return status(404), true
+			}
+		}
+		return status(202), true
 	case r.Method == "POST" && n == 4 && parts[1] == "events" && answers[parts[3]] != "":
 		return s.answer(r, parts[2], answers[parts[3]]), true
 	case r.Method == "PATCH" && n == 3 && parts[1] == "events":

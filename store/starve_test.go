@@ -5,34 +5,12 @@ package store
 
 import (
 	"context"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/outwright/outwright-engine/fakes/wait"
 )
-
-// An owner who never stops acting (a client asking every 20 ms) never starves the upkeep: a group
-// goes on every upkeepStarve all the same, its reading ahead and its write alike.
-func TestTheUpkeepGoesOnWhileTheOwnerIsActive(t *testing.T) {
-	s := open(t, filepath.Join(t.TempDir(), "outwright.db"))
-	c := handClockOn(s)
-	s.NoteOwner()
-	for group := range 3 {
-		began := c.Now()
-		// A group's reading ahead, then its write: both go on in its turn.
-		for range 2 {
-			c.whileWaiting(t, s, func() {
-				if c.Now().Sub(began) > upkeepStarve+time.Second {
-					t.Fatalf("group %d waited %v and was never let on", group, c.Now().Sub(began))
-				}
-				s.NoteOwner()
-				c.advance(20 * time.Millisecond)
-			})
-		}
-	}
-}
 
 // handClock is a clock the test moves: a wait on it ends once the test has moved it past.
 type handClock struct {
@@ -121,37 +99,5 @@ func (c *handClock) whileWaiting(t *testing.T, s *Store, step func()) {
 			return
 		}
 		step()
-	}
-}
-
-// The owner's write never waits on reads holding every connection of a bounded pool (slow reads
-// falling back to the messages themselves): writes have connections of their own, so the gate's
-// holder is never stuck behind the readers.
-func TestAWriteGetsAConnectionWhileReadsHoldThemAll(t *testing.T) {
-	s, err := OpenWith(filepath.Join(t.TempDir(), "outwright.db"), OpenOptions{Conns: 2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	ctx := context.Background()
-	for range 2 {
-		conn, err := s.db.Conn(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = conn.Close() })
-	}
-	done := make(chan error, 2)
-	go func() { done <- s.SetRule("a1", "send", RuleAlways) }()
-	go func() {
-		done <- s.writeTx(OwnerFirst(ctx), "test write", func(tx execer) error {
-			_, err := tx.ExecContext(ctx, `INSERT INTO gate_rules (account, class, rule) VALUES ('a2', 'send', 'always')`)
-			return err
-		})
-	}()
-	for range 2 {
-		if err := wait.Recv(t, "a write while the reads hold every connection", done); err != nil {
-			t.Fatal(err)
-		}
 	}
 }

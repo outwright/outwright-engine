@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/outwright/outwright-engine/commands"
@@ -66,6 +67,9 @@ const (
 type WriteAnswer struct {
 	Draft string `json:"draft"`
 	Sent  bool   `json:"sent"`
+	// Pending is the change queued to send it (as mail.pending names it), which
+	// mail.pending_discard takes back; "" when it was not queued to be sent.
+	Pending string `json:"pending,omitempty"`
 }
 
 // attachmentWire is one file as mail.write takes it: its name, its type, and its bytes in base64
@@ -156,8 +160,10 @@ func writeSpec(d Deps) commands.Spec {
 					Help: "Send it now; without it, it is kept as a draft"},
 				{Name: "protect", Kind: protocol.KindString, Choices: protects,
 					Help: "Sign it, encrypt it, or both"},
+				// The app's Undo send: seconds the send waits before it goes (at most a minute).
+				{Name: "hold", Kind: protocol.KindInt, CLIHidden: true},
 			},
-			Trusted: []string{"draft"},
+			Trusted: []string{"draft", "pending"},
 		},
 		Prepare: func(ctx context.Context, req commands.Request) (any, error) {
 			return d.compose(ctx, req)
@@ -454,7 +460,12 @@ func (d Deps) write(ctx context.Context, req commands.Request, _ commands.Sink) 
 	if sending && len(draft.Recipients) == 0 {
 		return commands.Result{}, &commands.Failure{Code: protocol.CodeResolveFailed, Msg: "say who the message goes to", Param: "to"}
 	}
-	id, err := d.Mail.KeepDraft(ctx, draft, sending)
+	var hold time.Duration
+	if !req.Writer.Agent {
+		// Only the owner's app holds a send; an agent's goes as it always has.
+		hold = holdOf(req.Params["hold"])
+	}
+	id, queued, err := d.Mail.KeepDraftHeld(ctx, draft, sending, hold)
 	if err != nil {
 		return commands.Result{}, writeErr(err)
 	}
@@ -465,7 +476,20 @@ func (d Deps) write(ctx context.Context, req commands.Request, _ commands.Sink) 
 	case send:
 		answer = "Saved as a draft, not sent: you let agents only save drafts in this account."
 	}
-	return commands.Result{Payload: WriteAnswer{Draft: id.Wire(), Sent: sending}, Answer: answer}, nil
+	a := WriteAnswer{Draft: id.Wire(), Sent: sending}
+	if sending && queued != 0 {
+		a.Pending = pendingWire(queued)
+	}
+	return commands.Result{Payload: a, Answer: answer}, nil
+}
+
+// holdOf is mail.write's hold: whole seconds, clamped to 0 through model.MaxHold.
+func holdOf(text string) time.Duration {
+	n, err := strconv.Atoi(text)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return time.Duration(min(n, int(model.MaxHold/time.Second))) * time.Second
 }
 
 // kindWords is a kind of message as a sentence says it.

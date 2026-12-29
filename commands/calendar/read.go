@@ -39,7 +39,7 @@ const (
 // detailsTrusted are the fields of calendar.event's answer that are ours: an event's, and what
 // the details add but the rule and the zone's name (the calendar object's text).
 var detailsTrusted = append([]string{"zone_offset", "conflict", "change_failed", "reply_failed", "reply_sent_by_server", "can_answer",
-	"can_remove", "can_withhold_reply"}, eventTrusted...)
+	"can_remove", "can_withhold_reply", "can_propose", "can_forward", "forward_note"}, eventTrusted...)
 
 // Read is the read commands: calendar.list, calendar.events, calendar.search, calendar.event and
 // calendar.conflicts.
@@ -69,7 +69,7 @@ func Read(d Deps) []commands.Spec {
 					{Name: "people", Kind: protocol.KindString, CLIName: "with", Repeat: true,
 						Help: "Only events with these people, by address: anna@example.org"},
 					{Name: "query", Kind: protocol.KindString, Help: "Only occurrences with these words in their title, location, notes or people: dentist"},
-					{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(defaultLimit), Help: "At most this many events on a page"},
+					{Name: "limit", Kind: protocol.KindInt, Default: strconv.Itoa(d.limits().DefaultLimit), Help: "At most this many events on a page"},
 				},
 				Trusted: eventTrusted,
 			},
@@ -275,7 +275,7 @@ func (d Deps) events(ctx context.Context, req commands.Request, _ commands.Sink)
 			}
 		}
 	}
-	cur.Limit = max(1, min(cur.Limit, maxLimit))
+	cur.Limit = max(1, min(cur.Limit, d.limits().MaxLimit))
 	// Both a calendar and calendars: the calendar when it is among them.
 	var calendars []model.CalendarID
 	switch {
@@ -426,7 +426,7 @@ func (d Deps) details(ctx context.Context, out *Event, e model.CalendarEvent) er
 		}
 		out.CanWithholdReply = withholdable
 	}
-	return nil
+	return d.proposalDetails(ctx, out, e, writable)
 }
 
 func (d Deps) search(ctx context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {

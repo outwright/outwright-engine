@@ -6,6 +6,7 @@ package push
 import (
 	"bytes"
 	"context"
+	"errors"
 
 	"github.com/outwright/outwright-engine/adapters/relay"
 	"github.com/outwright/outwright-engine/model"
@@ -35,6 +36,10 @@ func (s *Service) checkedDevice(ctx context.Context) (*relay.Device, []byte) {
 		_ = s.forgetDevice(ctx)
 		return nil, launch
 	case err != nil:
+		// The relay refusing the app is a fault of ours whichever call meets it.
+		if errors.Is(err, relay.ErrRefused) {
+			s.reportFault(err)
+		}
 		return &device, nil
 	}
 	if !bytes.Equal(current, stored) {
@@ -68,13 +73,32 @@ func (s *Service) renewedIsGone(ctx context.Context, r Registration, device *rel
 	if device != nil {
 		access = s.access(r.Relay, *device)
 	}
-	switch m.Renew(ctx, r.Handle, r.Account, s.cfg.Now().Add(Lifetime), access) {
+	renewed, cause := m.Renew(ctx, r.Handle, r.Account, s.cfg.Now().Add(Lifetime), access)
+	switch renewed {
 	case Gone:
 		return true, false
 	case Unknown:
+		s.logRenewal(r, cause)
 		return false, true
 	}
+	// Told the alerting folders again, so a telling that failed since is made good.
+	if told := s.folded(ctx, r, access); told.Handle != r.Handle || told.CoversFolders != r.CoversFolders {
+		_ = s.save(ctx, told)
+	}
 	return false, false
+}
+
+// errRenewalUnknown is the cause of a renewal that found Unknown and named none.
+var errRenewalUnknown = errors.New("push: renewal could not be made")
+
+// logRenewal logs a renewal that could not be made, with its cause (the method's error, which
+// names no URL, token or address).
+func (s *Service) logRenewal(r Registration, cause error) {
+	if cause == nil {
+		cause = errRenewalUnknown
+	}
+	s.reportFault(cause)
+	s.cfg.Log.Warn("push renewal failed", "account", string(r.Account.ID), "method", r.Method, "error", cause)
 }
 
 // reestablish replaces a subscription the relay or the mail server lost. What is left of it on
@@ -107,10 +131,13 @@ func (s *Service) reestablishAs(ctx context.Context, r Registration, a model.Acc
 	switch err := s.enableHeld(ctx, a, token, m); {
 	case err == nil:
 		s.succeeded(ctx, a.ID)
+		s.tell(a.ID, StateOn, nil)
 	case ctx.Err() != nil:
 		return true
 	case !s.failed(ctx, a.ID, err):
 		return true
+	default:
+		s.tell(a.ID, StateFailed, err)
 	}
 	clean, cancel := cleanupContext(ctx)
 	defer cancel()
@@ -159,10 +186,13 @@ func (s *Service) restore(ctx context.Context, token []byte) (deferred bool) {
 			if on, err := s.cfg.Store.Notifies(ctx, a.ID); err == nil && !on {
 				_ = s.disableHeld(ctx, a.ID)
 			}
+			s.tell(a.ID, map[bool]State{true: StateOn, false: StateOff}[s.IsEnabled(ctx, a.ID)], nil)
 		case ctx.Err() != nil:
 			return true
 		case !s.failed(ctx, a.ID, err):
 			deferred = true
+		default:
+			s.tell(a.ID, StateFailed, err)
 		}
 	}
 	return deferred
@@ -188,7 +218,11 @@ func (s *Service) wantsPush(ctx context.Context, a model.Account) bool {
 	if on, err := s.cfg.Store.Notifies(ctx, a.ID); err != nil || !on {
 		return false
 	}
-	if _, ok := s.registrationOf(ctx, a.ID); ok {
+	if off, err := s.cfg.Store.IsAccountOff(ctx, a.ID); err != nil || off {
+		return false
+	}
+	// Unread is not off: push is never made again beside one the store could not show.
+	if _, ok, err := s.registrationOf(ctx, a.ID); err != nil || ok {
 		return false
 	}
 	if _, ok := s.issued(ctx, a.ID); ok {

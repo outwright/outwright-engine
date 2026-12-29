@@ -11,24 +11,32 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/relay"
+	"github.com/outwright/outwright-engine/fakes/wait"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/platform/fake"
+	"github.com/outwright/outwright-engine/services/fault"
 	"github.com/outwright/outwright-engine/store"
 )
 
 var ctx = context.Background()
 
-// fakeRelay is the relay's API in memory: devices with their tokens and attested keys, up to ten
+// testToken stands for the app's proof the fake relay takes, and the rig's client sends.
+const testToken = "test-1.abcdefghijklmnopqrstuvwxyz012345"
+
+// fakeRelay is the relay's API in memory: devices with their tokens, up to ten
 // subscriptions a device, bodies held for a subscription not yet active, and refusals on demand.
 type fakeRelay struct {
 	srv  *httptest.Server
@@ -36,14 +44,52 @@ type fakeRelay struct {
 	next int
 	// devices is id → its device.
 	devices map[string]*relayDevice
-	keys    []string
-	subs    map[string]*relaySub
-	held    map[string][]byte
+	// registrations counts the devices registered; asks, the subscriptions asked for, refused
+	// ones too.
+	registrations, asks int
+	subs                map[string]*relaySub
+	held                map[string][]byte
 	// refusals answers the next n requests with its status, then the next.
 	refusals []refusal
 	// refused answers every request to method and path with its status (0: none).
 	refused  map[string]refusal
 	requests int
+	// appToken is the proof of the app every request must carry.
+	appToken string
+	// changes counts what a poll for a pending body could find new (a body held, refusals queued);
+	// polled is changes at the last such poll, and polls the waits for the next change.
+	changes, polled int
+	polls           []chan time.Time
+}
+
+// pollAfter is the pause before the service polls again: over at once when something changed since
+// its last poll, or refusals are queued, else at the next change.
+func (r *fakeRelay) pollAfter() <-chan time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	next := make(chan time.Time, 1)
+	if r.changes != r.polled || len(r.refusals) > 0 {
+		next <- time.Time{}
+		return next
+	}
+	r.polls = append(r.polls, next)
+	return next
+}
+
+// pollWaiting is whether the service asked for a pending body and waits to ask again.
+func (r *fakeRelay) pollWaiting() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.polls) > 0
+}
+
+// changed ends the pauses before the polls; under r.mu.
+func (r *fakeRelay) changed() {
+	r.changes++
+	for _, next := range r.polls {
+		next <- time.Time{}
+	}
+	r.polls = nil
 }
 
 type relayDevice struct {
@@ -63,10 +109,10 @@ type refusal struct {
 	once bool
 }
 
-func startRelay(t *testing.T) *fakeRelay {
+func startRelay(t testing.TB) *fakeRelay {
 	t.Helper()
 	r := &fakeRelay{devices: map[string]*relayDevice{}, subs: map[string]*relaySub{}, held: map[string][]byte{},
-		refused: map[string]refusal{}}
+		refused: map[string]refusal{}, appToken: testToken}
 	r.srv = httptest.NewServer(http.HandlerFunc(r.serve))
 	t.Cleanup(r.srv.Close)
 	return r
@@ -78,12 +124,37 @@ func (r *fakeRelay) base() *url.URL {
 }
 
 func (r *fakeRelay) client() *relay.Client {
-	return &relay.Client{Base: r.base(), HTTP: r.srv.Client()}
+	c := *r.srv.Client()
+	c.Transport = proving{c.Transport}
+	return &relay.Client{Base: r.base(), HTTP: &c}
+}
+
+// proving sends testToken as the closed build's transport sends the app's proof.
+type proving struct{ base http.RoundTripper }
+
+func (p proving) RoundTrip(req *http.Request) (*http.Response, error) {
+	req = req.Clone(req.Context())
+	req.Header.Set("Authorization", "DPoP "+testToken)
+	return p.base.RoundTrip(req)
 }
 
 func (r *fakeRelay) id() string {
 	r.next++
 	return fmt.Sprintf("id%d", r.next)
+}
+
+// takes makes token the one proof of the app the relay takes.
+func (r *fakeRelay) takes(token string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.appToken = token
+}
+
+// deviceIDs are the registered devices' ids, sorted.
+func (r *fakeRelay) deviceIDs() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Sorted(maps.Keys(r.devices))
 }
 
 // refuseNext answers the next n requests with status and body.
@@ -93,6 +164,7 @@ func (r *fakeRelay) refuseNext(n, status int, body string) {
 	for range n {
 		r.refusals = append(r.refusals, refusal{status: status, body: body})
 	}
+	r.changed()
 }
 
 func (r *fakeRelay) refusalsLeft() int {
@@ -154,10 +226,16 @@ func (r *fakeRelay) tokens() []string {
 	return out
 }
 
-func (r *fakeRelay) registeredKeys() []string {
+func (r *fakeRelay) registered() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]string(nil), r.keys...)
+	return r.registrations
+}
+
+func (r *fakeRelay) subscriptionsAsked() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.asks
 }
 
 func (r *fakeRelay) requestCount() int {
@@ -217,11 +295,15 @@ func (r *fakeRelay) serve(w http.ResponseWriter, req *http.Request) {
 			reply(201, nil)
 		default:
 			r.held[parts[1]] = body
+			r.changed()
 			reply(201, nil)
 		}
 		return
 	}
 	r.requests++
+	if req.Method == "POST" && path == "subscriptions" {
+		r.asks++
+	}
 	if len(r.refusals) > 0 {
 		f := r.refusals[0]
 		r.refusals = r.refusals[1:]
@@ -237,10 +319,15 @@ func (r *fakeRelay) serve(w http.ResponseWriter, req *http.Request) {
 		_, _ = w.Write([]byte(f.body))
 		return
 	}
+	if req.Header.Get("Authorization") != "DPoP "+r.appToken {
+		w.Header().Set("WWW-Authenticate", `DPoP error="invalid_token"`)
+		reply(401, map[string]string{"error": "invalid_token"})
+		return
+	}
 	device := ""
-	if auth := req.Header.Get("Authorization"); auth != "" {
+	if auth := req.Header.Get("X-Device-Secret"); auth != "" {
 		for id, d := range r.devices {
-			if auth == "Bearer "+d.secret {
+			if auth == d.secret {
 				device = id
 			}
 		}
@@ -254,17 +341,14 @@ func (r *fakeRelay) serve(w http.ResponseWriter, req *http.Request) {
 		return ok && s.device == device
 	}
 	switch {
-	case req.Method == "GET" && path == "challenge":
-		reply(200, map[string]string{"challenge": "c" + r.id()})
 	case req.Method == "POST" && path == "devices":
 		var in struct {
-			KeyID string `json:"keyId"`
 			Token string `json:"token"`
 		}
 		_ = json.Unmarshal(body, &in)
 		id, secret := r.id(), "s"+r.id()
 		r.devices[id] = &relayDevice{secret: secret, token: in.Token}
-		r.keys = append(r.keys, in.KeyID)
+		r.registrations++
 		reply(201, map[string]string{"deviceId": id, "deviceSecret": secret})
 	case req.Method == "PUT" && len(parts) == 3 && parts[0] == "devices" && parts[2] == "token" && parts[1] == device:
 		var in struct {
@@ -291,6 +375,7 @@ func (r *fakeRelay) serve(w http.ResponseWriter, req *http.Request) {
 		r.subs[id] = &relaySub{device: device}
 		reply(201, map[string]string{"subscriptionId": id, "pushURL": r.srv.URL + "/v1/push/" + id})
 	case req.Method == "GET" && len(parts) == 3 && parts[0] == "subscriptions" && parts[2] == "pending" && owned(parts[1]):
+		r.polled = r.changes
 		b, ok := r.held[parts[1]]
 		if !ok {
 			reply(204, nil)
@@ -428,7 +513,7 @@ func (m *mailServer) sendVerification(handle string) error {
 	return m.relay.post(s.url, []byte("verify-"+handle))
 }
 
-func (m *mailServer) Renew(ctx context.Context, handle string, a model.Account, until time.Time, _ *RelayAccess) Renewal {
+func (m *mailServer) Renew(ctx context.Context, handle string, a model.Account, until time.Time, _ *RelayAccess) (Renewal, error) {
 	m.mu.Lock()
 	hold := m.renewHold
 	m.renewing++
@@ -437,20 +522,20 @@ func (m *mailServer) Renew(ctx context.Context, handle string, a model.Account, 
 		select {
 		case <-hold:
 		case <-ctx.Done():
-			return Unknown
+			return Unknown, nil
 		}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.down != nil || m.refusedFor[a.ID] {
-		return Unknown
+		return Unknown, nil
 	}
 	s, ok := m.subs[handle]
 	if !ok {
-		return Gone
+		return Gone, nil
 	}
 	s.expires = until
-	return Kept
+	return Kept, nil
 }
 
 func (m *mailServer) Remove(_ context.Context, handle string, a model.Account, _ *RelayAccess) error {
@@ -470,12 +555,27 @@ func (m *mailServer) Remove(_ context.Context, handle string, a model.Account, _
 type clock struct {
 	mu  sync.Mutex
 	now time.Time
+	// late, when not zero, is how far behind the next reading is: a reader that read the time
+	// before another one claimed.
+	late time.Duration
 }
 
 func (c *clock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.late != 0 {
+		at := c.now.Add(-c.late)
+		c.late = 0
+		return at
+	}
 	return c.now
+}
+
+// readsLate makes the next reading of the clock the given time behind.
+func (c *clock) readsLate(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.late = d
 }
 
 func (c *clock) advance(d time.Duration) {
@@ -486,15 +586,14 @@ func (c *clock) advance(d time.Duration) {
 
 // rig is a push service over a fake relay, a store and a secret store, with methods.
 type rig struct {
-	t        *testing.T
-	relay    *fakeRelay
-	store    *store.Store
-	storeAt  string
-	secrets  *fake.Secrets
-	attester *fake.Attester
-	clock    *clock
-	methods  []Method
-	timing   Timing
+	t       testing.TB
+	relay   *fakeRelay
+	store   *store.Store
+	storeAt string
+	secrets *fake.Secrets
+	clock   *clock
+	methods []Method
+	timing  Timing
 	// refresh is what a push's refresh runs on; nil is none.
 	refresh Refresher
 	// journal is where pushes' notes go; nil is none.
@@ -502,41 +601,190 @@ type rig struct {
 	// log is where the service logs; nil is nowhere.
 	log     *slog.Logger
 	service *Service
+	// base is the service the rig was made with; clean puts it back after a step used another.
+	base    *Service
 	account model.Account
+	// faults is the service's Reporter and told the faults it told, in order.
+	faultsMu sync.Mutex
+	told     []string
+	// windows are the verification windows begun and not yet run out.
+	windowsMu sync.Mutex
+	windows   []chan time.Time
 }
 
+// fastTiming backs off at once on a 429; the verification's own waits are the rig's (after).
 func fastTiming() Timing {
-	return Timing{Poll: 20 * time.Millisecond, VerifyWithin: 2 * time.Second, Backoffs: []time.Duration{0, 0, 0}}
+	return Timing{Poll: wait.Limit, VerifyWithin: wait.Limit, Backoffs: []time.Duration{0, 0, 0}}
 }
 
-func newRig(t *testing.T, methods func(*fakeRelay) []Method, timing ...Timing) *rig {
+// after is the service's verification waits: a poll's pause ends when the relay has news, a
+// window only when the test runs it out (expire).
+func (g *rig) after(k verifyWait, _ time.Duration) <-chan time.Time {
+	if k == waitPoll {
+		return g.relay.pollAfter()
+	}
+	window := make(chan time.Time, 1)
+	g.windowsMu.Lock()
+	defer g.windowsMu.Unlock()
+	g.windows = append(g.windows, window)
+	return window
+}
+
+// expire runs out every verification window begun, once one has.
+func (g *rig) expire(t testing.TB) {
 	t.Helper()
-	r := startRelay(t)
+	var windows []chan time.Time
+	wait.Until(t, "a verification window", func() bool {
+		g.windowsMu.Lock()
+		defer g.windowsMu.Unlock()
+		windows, g.windows = g.windows, nil
+		return len(windows) > 0
+	})
+	for _, w := range windows {
+		w <- time.Time{}
+	}
+}
+
+var (
+	migrated     []byte
+	migratedOnce sync.Once
+)
+
+// openStore is a store of the test's own: a copy of one migrated once, which opens in a few
+// milliseconds where migrating a new one takes fifty.
+func openStore(t testing.TB) (*store.Store, string) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "outwright.db")
+	migratedOnce.Do(func() {
+		template := filepath.Join(t.TempDir(), "template.db")
+		first, err := store.Open(template)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := first.Checkpoint(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_ = first.Close()
+		migrated, err = os.ReadFile(template)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := os.WriteFile(path, migrated, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	db, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	g := &rig{t: t, relay: r, store: db, storeAt: path, secrets: &fake.Secrets{}, attester: &fake.Attester{},
+	return db, path
+}
+
+func newRig(t testing.TB, methods func(*fakeRelay) []Method, timing ...Timing) *rig {
+	t.Helper()
+	r := startRelay(t)
+	db, path := openStore(t)
+	g := &rig{t: t, relay: r, store: db, storeAt: path, secrets: &fake.Secrets{},
 		clock: &clock{now: time.Unix(1_800_000_000, 0)}, methods: methods(r), timing: fastTiming()}
 	if len(timing) > 0 {
 		g.timing = timing[0]
 	}
 	g.account = g.another()
 	g.service = g.relaunched()
+	g.base = g.service
 	return g
+}
+
+// resetter is a fake the rig puts back as it was between a scenario's steps.
+type resetter interface{ reset() }
+
+// reset forgets the relay's subscriptions, bodies held and refusals; its devices stay.
+func (r *fakeRelay) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refusals, r.refused, r.appToken = nil, map[string]refusal{}, testToken
+	r.subs, r.held = map[string]*relaySub{}, map[string][]byte{}
+	r.polls = nil
+}
+
+// reset is the mail server with no subscription, nothing refused, down or held.
+func (m *mailServer) reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.subs, m.verify, m.down, m.refusedFor, m.offers = map[string]*serverSub{}, true, nil, map[model.AccountID]bool{}, true
+	m.renewHold, m.onSubscribe = nil, nil
+}
+
+// forgetWindows drops the verification windows of enables that finished, so the next expire runs
+// out the window of the enable it waits for.
+func (g *rig) forgetWindows() {
+	g.windowsMu.Lock()
+	defer g.windowsMu.Unlock()
+	g.windows = nil
+}
+
+// clean is the rig as a step of a scenario begins: the base service, push off for every account,
+// no fake failing, and an account of its own.
+func (g *rig) clean(t testing.TB) {
+	t.Helper()
+	g.service = g.base
+	g.service.cfg.Told = nil
+	g.service.cfg.Fault = g.reporter()
+	g.faultsTold()
+	g.secrets.Err = nil
+	regs, err := g.store.PushRegistrations(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range regs {
+		_ = g.service.Disable(ctx, r.Account.ID)
+		// a Disable the relay or the mail server could not answer leaves its registration
+		g.must(g.store.RemovePushRegistration(ctx, r.Subscription))
+	}
+	g.relay.reset()
+	g.forgetWindows()
+	for _, m := range g.methods {
+		if r, ok := m.(resetter); ok {
+			r.reset()
+		}
+	}
+	all, err := g.store.Accounts(ctx)
+	g.must(err)
+	for _, a := range all {
+		g.must(g.store.RemoveAccount(ctx, a.ID))
+	}
+	g.account = g.another()
 }
 
 // relaunched is another service over the same relay, store and secret store: the app after a
 // relaunch, before APNs has handed it this launch's token. It is closed when the test ends, before
 // the store, as the engine closes it: what it runs in the background ends first.
 func (g *rig) relaunched() *Service {
-	s := New(Config{Relay: g.relay.client(), Attest: g.attester, Store: g.store, Secrets: g.secrets,
+	s := New(Config{Relay: g.relay.client(), Store: g.store, Secrets: g.secrets,
 		Environment: relay.Development, Methods: g.methods, Timing: g.timing, Now: g.clock.Now, Refresh: g.refresh, Journal: g.journal,
-		Log: g.log})
+		Log: g.log, Fault: g.reporter(), after: g.after})
 	g.t.Cleanup(s.Close)
 	return s
+}
+
+// reporter is a Reporter on the rig's clock that keeps what it tells (faultsTold).
+func (g *rig) reporter() *fault.Reporter {
+	return fault.New(fault.Config{Now: g.clock.Now, Told: func(kind, _ string) bool {
+		g.faultsMu.Lock()
+		defer g.faultsMu.Unlock()
+		g.told = append(g.told, kind)
+		return true
+	}})
+}
+
+// faultsTold is the kinds of the faults told since the last call, in order.
+func (g *rig) faultsTold() []string {
+	g.faultsMu.Lock()
+	defer g.faultsMu.Unlock()
+	kinds := g.told
+	g.told = nil
+	return kinds
 }
 
 // another is another account on the same servers, in the store.

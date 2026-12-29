@@ -104,6 +104,9 @@ const (
 type Tokens struct {
 	Secrets   platform.Secrets
 	Refresher Refresher
+	// ForAccount is the refresher for one account, when each account has its own (an own server's);
+	// nil is Refresher for every account.
+	ForAccount func(ctx context.Context, a model.Account) (Refresher, error)
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
 	// KeepTenant is told the tenant an id token named on a renewal, once per account and tenant
@@ -251,6 +254,31 @@ func (t *Tokens) renew(ctx context.Context, account model.Account, a *accountTok
 	close(rn.done)
 }
 
+// keepRotated keeps a rotated refresh token of an answer that would not do: in the secret store,
+// else in memory (unkept), so the next renewal redeems it. An account removed meanwhile keeps
+// nothing.
+func (t *Tokens) keepRotated(account model.Account, a *accountTokens, rotated model.Secret) {
+	a.keeping.Lock()
+	defer a.keeping.Unlock()
+	t.mu.Lock()
+	gone := a.gone
+	t.mu.Unlock()
+	if gone {
+		return
+	}
+	keepErr := KeepSecret(t.Secrets, RefreshKey(account.ID), account, rotated)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if a.gone {
+		return
+	}
+	if keepErr != nil {
+		a.unkept = rotated
+		return
+	}
+	a.unkept = model.Secret{}
+}
+
 func (t *Tokens) redeem(ctx context.Context, account model.Account, a *accountTokens, r Resource) (model.Secret, []string, error) {
 	id := account.ID
 	t.mu.Lock()
@@ -263,11 +291,29 @@ func (t *Tokens) redeem(ctx context.Context, account model.Account, a *accountTo
 			return model.Secret{}, nil, fmt.Errorf("accounts: reading the refresh token: %w", err)
 		}
 	}
+	if !ok && neverKept(t.Secrets, RefreshKey(id)) {
+		return model.Secret{}, nil, ErrNeverSignedIn
+	}
 	if !ok || stored.IsZero() || (!refused.IsZero() && stored.Reveal() == refused.Reveal()) {
 		return model.Secret{}, nil, ErrNeedsSignIn
 	}
-	tokens, err := t.Refresher.Refresh(ctx, stored, r)
+	refresher := t.Refresher
+	if t.ForAccount != nil {
+		var err error
+		if refresher, err = t.ForAccount(ctx, account); err != nil {
+			return model.Secret{}, nil, fmt.Errorf("accounts: renewing the sign-in: %w", err)
+		}
+	}
+	if refresher == nil {
+		return model.Secret{}, nil, ErrNeedsSignIn
+	}
+	tokens, err := refresher.Refresh(ctx, stored, r)
 	if err != nil {
+		// An answer that would not do may still have rotated the refresh token: kept, so the next
+		// renewal redeems it rather than the one the server may have retired.
+		if rotated := oauth.RotatedRefresh(err); !rotated.IsZero() {
+			t.keepRotated(account, a, rotated)
+		}
 		if !needsOwner(err) {
 			return model.Secret{}, nil, fmt.Errorf("accounts: renewing the sign-in: %w", err)
 		}
@@ -386,9 +432,11 @@ func keepUntil(expires, now time.Time) time.Time {
 	return expires.Add(-min(renewMargin, life/2))
 }
 
-// needsOwner is whether only the owner, signing in again, gets past this refusal.
+// needsOwner is whether only the owner, signing in again, gets past this refusal: a scope asked
+// that the sign-in no longer covers (invalid_scope) among them.
 func needsOwner(err error) bool {
 	return errors.Is(err, oauth.ErrInvalidGrant) ||
+		errors.Is(err, &oauth.Error{Kind: oauth.KindRefused, Code: "invalid_scope"}) ||
 		errors.Is(err, &oauth.Error{Kind: oauth.KindRefused, Code: "interaction_required"}) ||
 		errors.Is(err, &oauth.Error{Kind: oauth.KindRefused, Code: "login_required"})
 }

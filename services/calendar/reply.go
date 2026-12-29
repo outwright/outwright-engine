@@ -22,6 +22,12 @@ type MeetingWording struct {
 	Accepted, Tentative, Declined string
 	Line, Invited                 string
 	Cancelled, CancelledLine      string
+	// Proposed and ProposedLine are a proposal's (a COUNTER's) subject prefix and line;
+	// ProposalDeclined and ProposalDeclinedLine its refusal's; Forwarded the line of an invitation
+	// the owner forwards.
+	Proposed, ProposedLine                 string
+	ProposalDeclined, ProposalDeclinedLine string
+	Forwarded                              string
 }
 
 // EnglishWording is the wording when none is given.
@@ -29,6 +35,9 @@ var EnglishWording = MeetingWording{
 	Accepted: "Accepted:", Tentative: "Tentative:", Declined: "Declined:",
 	Line: "%@ has replied to the invitation.", Invited: "%@ has invited you to this meeting.",
 	Cancelled: "Cancelled:", CancelledLine: "%@ has cancelled this meeting.",
+	Proposed: "New time proposed:", ProposedLine: "%@ has proposed a new time for this meeting.",
+	ProposalDeclined: "New time declined:", ProposalDeclinedLine: "%@ has declined the new time you proposed.",
+	Forwarded: "%@ has forwarded this meeting to you.",
 }
 
 // prefix is the subject prefix for the answer; false for one that is not a reply.

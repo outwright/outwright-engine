@@ -51,13 +51,14 @@ var (
 )
 
 // CheckEdit is whether the edit is one the account takes: an account that signs in in the browser
-// has its servers, user name and DAV addresses from its provider, and no password; nil for one that
-// signs in with a password.
+// has its servers, user name and DAV addresses from its provider, and no password, but one that signs
+// in on its own server's page (UsesOAuthBearer) takes a password, which switches it back to one
+// (switchToPassword); nil for one that signs in with a password.
 func CheckEdit(a model.Account, e Edit) error {
 	if a.Auth != model.AuthOAuth {
 		return nil
 	}
-	if e.Password != nil {
+	if e.Password != nil && !UsesOAuthBearer(a) {
 		return ErrSignsInInBrowser
 	}
 	if e.User != nil || e.IMAP != nil || e.SMTP != nil || e.CalDAV != nil || e.CardDAV != nil {
@@ -152,6 +153,9 @@ func (s *Service) Change(ctx context.Context, id model.AccountID, e Edit) (Kept,
 	if err := CheckEdit(was, e); err != nil {
 		return Kept{}, err
 	}
+	if UsesOAuthBearer(was) && e.Password != nil {
+		return s.switchToPassword(ctx, was, e)
+	}
 	next := was
 	e.apply(&next)
 	if err := next.Validate(); err != nil {
@@ -201,6 +205,10 @@ func (s *Service) Change(ctx context.Context, id model.AccountID, e Edit) (Kept,
 		// The JMAP session kept signs in with the old password or servers: the next use opens it
 		// again.
 		s.ForgetJMAP(id)
+		// Push renewal's refusals and waits were the old password's: push is made again at once.
+		if err := s.Store.ForgetPushRetry(ctx, id); err != nil {
+			s.log().Warn("edit", "push_retry", "not forgotten", "err", err.Error())
+		}
 	} else if !sameDAVHosts(was, kept) {
 		// The owner's new CalDAV or CardDAV address: the secrets kept go along to it.
 		if err := s.CarrySecrets(was, kept); err != nil {
@@ -209,6 +217,12 @@ func (s *Service) Change(ctx context.Context, id model.AccountID, e Edit) (Kept,
 			}
 			return Kept{}, err
 		}
+	}
+	if rebind || e.UseJMAP != nil {
+		// Other servers, another sign-in or another protocol may filter where the old did not:
+		// the blocked senders' path is looked for again on the next flush. The edit stands either
+		// way; the path found before keeps working until then.
+		_ = s.Store.ResetBlockPath(ctx, string(id))
 	}
 	return Kept{Account: kept, Was: was}, nil
 }

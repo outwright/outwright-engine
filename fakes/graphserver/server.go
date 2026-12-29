@@ -61,6 +61,10 @@ type storedContact struct {
 
 // Server is a running fake Graph.
 type Server struct {
+	// holding is which requests' answers are held until released is closed; waiting counts them.
+	holding  func(Request) bool
+	released chan struct{}
+	waiting  int
 	// reports are the reportMessage calls received; reportRefusals the statuses the next answer.
 	reports        []MailReport
 	reportRefusals []int
@@ -74,6 +78,8 @@ type Server struct {
 	contacts []*storedContact
 	counter  int
 	failures []Failure
+	// mailRefusal, when set, answers every mail request (RefuseMail).
+	mailRefusal *Failure
 
 	// freshDeltaFailures are what the next first requests of a delta (no token) answer.
 	freshDeltaFailures []int
@@ -92,6 +98,8 @@ type Server struct {
 	calendars
 	subscriptions
 	mail
+	rules       rules
+	autoReplies autoReplies
 }
 
 // Start starts a fake Graph for the length of the test.
@@ -229,6 +237,31 @@ func (s *Server) SetAcceptedTokens(tokens []string) {
 	}
 }
 
+// HoldAnswers keeps the answer to every request match accepts until ReleaseAnswers, as a server
+// still busy with them.
+func (s *Server) HoldAnswers(match func(Request) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.holding, s.released = match, make(chan struct{})
+}
+
+// ReleaseAnswers answers every request held, and holds none after.
+func (s *Server) ReleaseAnswers() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.released != nil {
+		close(s.released)
+	}
+	s.holding, s.released = nil, nil
+}
+
+// HeldAnswers is how many requests are waiting for their answer now.
+func (s *Server) HeldAnswers() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.waiting
+}
+
 // Requests is every request received, oldest first.
 func (s *Server) Requests() []Request {
 	s.mu.Lock()
@@ -245,8 +278,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := Request{Method: r.Method, Path: r.RequestURI, Header: r.Header.Clone(), Body: body}
+	s.runBeforeRemoval(req)
 	s.mu.Lock()
 	s.requests = append(s.requests, req)
+	if s.holding != nil && s.holding(req) {
+		released := s.released
+		s.waiting++
+		s.mu.Unlock()
+		select {
+		case <-released:
+		case <-r.Context().Done():
+		}
+		s.mu.Lock()
+		s.waiting--
+	}
 	if refused, ok := s.gate(req); ok {
 		s.mu.Unlock()
 		write(w, refused)
@@ -294,6 +339,9 @@ func (s *Server) gate(r Request) (response, bool) {
 		s.failures = s.failures[1:]
 		return failed(f), true
 	}
+	if s.mailRefusal != nil && isMailPath(r.Path) {
+		return failed(*s.mailRefusal), true
+	}
 	return response{}, false
 }
 
@@ -310,6 +358,12 @@ func (s *Server) handle(r Request, path string, query map[string]string) respons
 		return a
 	}
 	if a, ok := s.photoRoute(r, parts); ok {
+		return a
+	}
+	if a, ok := s.rulesRoute(r, parts); ok {
+		return a
+	}
+	if a, ok := s.mailboxSettingsRoute(r, parts); ok {
 		return a
 	}
 	if a, ok := s.mailRoute(r, parts, query); ok {

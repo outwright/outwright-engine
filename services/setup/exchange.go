@@ -5,6 +5,7 @@ package setup
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -32,7 +33,30 @@ type Exchange struct {
 	Secrets platform.Secrets
 	// Now is the clock; nil is time.Now.
 	Now func() time.Time
+	// SignIn signs this device in to the account with address, brought here by a direct move
+	// without its sign-in, by a sign-in approved on the other device: it hands approve the page
+	// for the other device's owner. ErrSignInNotNeeded when the account here has its sign-in,
+	// ErrNoDeviceSignIn when its server offers no such sign-in. Nil: no such sign-in in this build.
+	SignIn func(ctx context.Context, address string, approve func(Approval) error) error
 }
+
+// Approval is a sign-in for the other device's owner to approve: the page, the code to type there
+// when the page does not carry it, and how long it lasts in seconds.
+type Approval struct {
+	URI       string
+	UserCode  string
+	ExpiresIn int
+	// Account is the address of the account signed in to.
+	Account string
+}
+
+// The endings of Exchange.SignIn other than a sign-in.
+var (
+	// ErrSignInNotNeeded is an account whose sign-in came with the setup.
+	ErrSignInNotNeeded = errors.New("setup: the account's sign-in came with the setup")
+	// ErrNoDeviceSignIn is an account whose server offers no sign-in approved on another device.
+	ErrNoDeviceSignIn = errors.New("setup: the account's server offers no sign-in approved on another device")
+)
 
 // PartItems is what one part of a setup holds.
 type PartItems struct {
@@ -104,9 +128,10 @@ func (e *Exchange) ExportBundle(ctx context.Context) (adapter.Bundle, []Item, er
 	return b, items, nil
 }
 
-// Export is a setup file sealed with pass, and what went into it.
+// Export is a setup file sealed with pass, and what went into it. Its parts are told it is for a
+// file (ForFile).
 func (e *Exchange) Export(ctx context.Context, pass adapter.Passphrase) ([]byte, []Item, error) {
-	b, items, err := e.ExportBundle(ctx)
+	b, items, err := e.ExportBundle(context.WithValue(ctx, forFileKey{}, true))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -121,11 +146,15 @@ func (e *Exchange) Export(ctx context.Context, pass adapter.Passphrase) ([]byte,
 // A part whose content cannot be read is listed as such, has no differences, and never stops the
 // others.
 func (e *Exchange) Preview(ctx context.Context, b adapter.Bundle) Preview {
-	p := Preview{Bundle: b}
 	memory := Memory{}
 	if e.Secrets != nil {
 		memory = LoadMemory(e.Secrets)
 	}
+	return e.preview(ctx, b, memory)
+}
+
+func (e *Exchange) preview(ctx context.Context, b adapter.Bundle, memory Memory) Preview {
+	p := Preview{Bundle: b}
 	known := map[string]bool{}
 	for _, part := range e.Parts.Parts() {
 		held, ok := b.Parts[part.Name()]
@@ -187,10 +216,53 @@ func (p Preview) accounts() map[string]bool {
 // Then it remembers the owner's answers: a difference kept is not asked again while neither side
 // changes, and the accounts left off stay off.
 func (e *Exchange) Restore(ctx context.Context, p Preview, replacing []Difference, leavingOff []string) Report {
-	return e.restore(ctx, p, replacing, leavingOff, false)
+	return e.restore(ctx, p, replacing, leavingOff, Choices{})
 }
 
-func (e *Exchange) restore(ctx context.Context, p Preview, replacing []Difference, leavingOff []string, handover bool) Report {
+// Sync brings b here as the owner's own copy kept in step across devices (Choices.Sync): what it
+// holds and this device does not is added, except the accounts in leavingOff (addresses), and of
+// what is here otherwise only the differences in replacing are taken from it. The decisions are
+// the caller's: nothing is remembered and nothing remembered is read.
+func (e *Exchange) Sync(ctx context.Context, b adapter.Bundle, leavingOff []string, replacing []Difference) (Preview, Report) {
+	p := e.preview(ctx, b, Memory{})
+	return p, e.restore(ctx, p, replacing, leavingOff, Choices{Sync: true})
+}
+
+// MergeBundle is this device's setup with remote laid over it: each part that is a Merger and
+// that remote holds at the version this build writes gains remote's items keepRemote(part's name,
+// item's key) keeps; the parts this build lacks are carried from remote unchanged. Remote is
+// hostile: a part of it that cannot be merged leaves this device's as it is.
+func (e *Exchange) MergeBundle(ctx context.Context, remote adapter.Bundle, keepRemote func(part, item string) bool) (adapter.Bundle, error) {
+	b, _, err := e.ExportBundle(ctx)
+	if err != nil {
+		return adapter.Bundle{}, err
+	}
+	known := map[string]bool{}
+	for _, part := range e.Parts.Parts() {
+		known[part.Name()] = true
+		m, ok := part.(Merger)
+		offered, held := remote.Parts[part.Name()]
+		if !ok || !held || offered.Version != part.Version() {
+			continue
+		}
+		name := part.Name()
+		mine := b.Parts[name]
+		merged, err := m.Merge(mine.Content, offered.Content, func(item string) bool { return keepRemote(name, item) })
+		if err != nil {
+			continue
+		}
+		mine.Content = merged
+		b.Parts[name] = mine
+	}
+	for name, part := range remote.Parts {
+		if !known[name] && !RetiredParts[name] {
+			b.Parts[name] = part
+		}
+	}
+	return b, nil
+}
+
+func (e *Exchange) restore(ctx context.Context, p Preview, replacing []Difference, leavingOff []string, mode Choices) Report {
 	var r Report
 	wanted := map[string]bool{}
 	for _, items := range p.Items {
@@ -217,9 +289,12 @@ func (e *Exchange) restore(ctx context.Context, p Preview, replacing []Differenc
 				ids[d.ID] = true
 			}
 		}
-		r.Merge(part.Import(ctx, held.Content, held.Version, Choices{Replacing: ids, LeavingOff: leaving, Handover: handover}))
+		r.Merge(part.Import(ctx, held.Content, held.Version, Choices{Replacing: ids, LeavingOff: leaving, Handover: mode.Handover, Sync: mode.Sync,
+			File: mode.File}))
 	}
-	e.remember(p, chosen, leaving)
+	if !mode.Sync {
+		e.remember(p, chosen, leaving)
+	}
 	for _, title := range p.Unreadable {
 		r.Merge(Unreadable(title))
 	}

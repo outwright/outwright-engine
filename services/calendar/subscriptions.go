@@ -332,7 +332,7 @@ func (s *Subscriptions) keep(ctx context.Context, split ical.FeedSplit, cal mode
 // feedFailure is a fetch's failure as the owner is told it.
 func feedFailure(err error) model.SubscriptionFailure {
 	switch {
-	case errors.Is(err, dav.ErrNet):
+	case errors.Is(err, dav.ErrNet), errors.Is(err, dav.ErrCertificate), errors.Is(err, dav.ErrUnknownHost):
 		return model.FailureUnreachable
 	case errors.Is(err, dav.ErrUnauthorized):
 		return model.FailureUnshared

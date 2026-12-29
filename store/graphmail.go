@@ -19,7 +19,7 @@ var ErrUIDsSpent = errors.New("store: the folder's uids are spent")
 // folder has no Graph id.
 func (s *Store) GraphFolder(ctx context.Context, folder model.FolderID) (graphID, link string, ok bool, err error) {
 	var kept sql.NullString
-	err = s.db.QueryRowContext(ctx, `SELECT graph_id, link FROM graph_folder WHERE folder = ?`, int64(folder)).
+	err = s.readDB(ctx).QueryRowContext(ctx, `SELECT graph_id, link FROM graph_folder WHERE folder = ?`, int64(folder)).
 		Scan(&graphID, &kept)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", false, nil
@@ -63,7 +63,7 @@ func setGraphFolder(ctx context.Context, tx execer, folder model.FolderID, graph
 // before the window was kept (the default's), or no delta.
 func (s *Store) GraphDeltaDays(ctx context.Context, folder model.FolderID) (int, error) {
 	var days int
-	err := s.db.QueryRowContext(ctx, `SELECT delta_days FROM graph_folder WHERE folder = ?`, int64(folder)).Scan(&days)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT delta_days FROM graph_folder WHERE folder = ?`, int64(folder)).Scan(&days)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -96,7 +96,7 @@ func (s *Store) NextGraphUIDs(ctx context.Context, folder model.FolderID, n int)
 // GraphMessages is the messages the folder holds under these Graph ids, by Graph id, in one read;
 // an id not held is left out.
 func (s *Store) GraphMessages(ctx context.Context, folder model.FolderID, graphIDs []string) (map[string]model.MessageID, error) {
-	return heldByKey(ctx, s.db, "graph messages", `SELECT graph_id, message FROM graph_message WHERE folder = ?
+	return heldByKey(ctx, s.readDB(ctx), "graph messages", `SELECT graph_id, message FROM graph_message WHERE folder = ?
 		AND graph_id IN (SELECT value FROM json_each(?))`, int64(folder), graphIDs)
 }
 
@@ -106,7 +106,7 @@ func (s *Store) GraphIDsOf(ctx context.Context, messages []model.MessageID) (map
 	if len(messages) == 0 {
 		return out, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT message, graph_id FROM graph_message
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT message, graph_id FROM graph_message
 		WHERE message IN (SELECT value FROM json_each(?))`, jsonOf(messages))
 	if err != nil {
 		return nil, wrap("graph ids of", err)
@@ -126,7 +126,7 @@ func (s *Store) GraphIDsOf(ctx context.Context, messages []model.MessageID) (map
 // GraphMessage is the message the folder holds under the Graph id; false when none.
 func (s *Store) GraphMessage(ctx context.Context, folder model.FolderID, graphID string) (model.MessageID, bool, error) {
 	var id int64
-	err := s.db.QueryRowContext(ctx, `SELECT message FROM graph_message WHERE folder = ? AND graph_id = ?`,
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT message FROM graph_message WHERE folder = ? AND graph_id = ?`,
 		int64(folder), graphID).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
@@ -146,7 +146,7 @@ type GraphHeld struct {
 // GraphTwins is at most limit of the folder's messages held from Graph whose Message-ID another
 // of them has too, each with its Graph id: what may be one message held under two ids.
 func (s *Store) GraphTwins(ctx context.Context, folder model.FolderID, limit int) ([]GraphHeld, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.readDB(ctx).QueryContext(ctx, `
 		SELECT g.message, g.graph_id FROM graph_message g JOIN message m ON m.id = g.message
 		WHERE g.folder = ? AND m.message_id_header <> '' AND m.message_id_header IN (
 			SELECT m2.message_id_header FROM graph_message g2 JOIN message m2 ON m2.id = g2.message
@@ -173,7 +173,7 @@ func (s *Store) GraphTwins(ctx context.Context, folder model.FolderID, limit int
 // GraphIDOf is the message's Graph id; false when it has none.
 func (s *Store) GraphIDOf(ctx context.Context, message model.MessageID) (string, bool, error) {
 	var id string
-	err := s.db.QueryRowContext(ctx, `SELECT graph_id FROM graph_message WHERE message = ?`, int64(message)).Scan(&id)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT graph_id FROM graph_message WHERE message = ?`, int64(message)).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -246,7 +246,7 @@ func (s *Store) ThreadOfConversation(ctx context.Context, account model.AccountI
 		return "", false, nil
 	}
 	var thread string
-	err := s.db.QueryRowContext(ctx, `SELECT m.thread FROM graph_message g JOIN message m ON m.id = g.message
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT m.thread FROM graph_message g JOIN message m ON m.id = g.message
 		WHERE g.conversation = ? AND m.account = ? ORDER BY m.date ASC, m.id ASC LIMIT 1`,
 		conversation, string(account)).Scan(&thread)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -258,25 +258,38 @@ func (s *Store) ThreadOfConversation(ctx context.Context, account model.AccountI
 	return model.ThreadID(thread), true, nil
 }
 
+// HeldPlace is where a walk through a folder's held messages stands: the date and id of the last
+// one given. The zero place is the start, before the newest.
+type HeldPlace struct {
+	Date time.Time
+	ID   model.MessageID
+}
+
 // HeldOutsideWindow is up to limit of the folder's Graph messages dated before since, the newest
-// first: those a sync of the window does not see.
-func (s *Store) HeldOutsideWindow(ctx context.Context, folder model.FolderID, since time.Time, limit int) ([]model.MessageID, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT m.id FROM message m JOIN graph_message g ON g.message = m.id
-		WHERE m.folder = ? AND m.uid > 0 AND m.date < ? ORDER BY m.date DESC, m.id DESC LIMIT ?`,
-		int64(folder), since.UnixNano(), clampLimit(limit, maxRows))
+// first, from after the place given: those a sync of the window does not see. The place it returns
+// is the last one given, the zero place when none is.
+func (s *Store) HeldOutsideWindow(ctx context.Context, folder model.FolderID, since time.Time, after HeldPlace, limit int) ([]model.MessageID, HeldPlace, error) {
+	start := after == HeldPlace{}
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT m.id, m.date FROM message m JOIN graph_message g ON g.message = m.id
+		WHERE m.folder = ? AND m.uid > 0 AND m.date < ? AND (? OR m.date < ? OR (m.date = ? AND m.id < ?))
+		ORDER BY m.date DESC, m.id DESC LIMIT ?`,
+		int64(folder), since.UnixNano(), start, after.Date.UnixNano(), after.Date.UnixNano(), int64(after.ID),
+		clampLimit(limit, maxRows))
 	if err != nil {
-		return nil, wrap("held outside window", err)
+		return nil, HeldPlace{}, wrap("held outside window", err)
 	}
 	defer rows.Close()
 	var out []model.MessageID
+	var last HeldPlace
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, wrap("held outside window", err)
+		var id, date int64
+		if err := rows.Scan(&id, &date); err != nil {
+			return nil, HeldPlace{}, wrap("held outside window", err)
 		}
 		out = append(out, model.MessageID(id))
+		last = HeldPlace{Date: time.Unix(0, date), ID: model.MessageID(id)}
 	}
-	return out, wrap("held outside window", rows.Err())
+	return out, last, wrap("held outside window", rows.Err())
 }
 
 // DropQueuedChanges takes the account's changes to what the server holds out of the queue: what

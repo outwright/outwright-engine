@@ -393,3 +393,46 @@ func TestAnAttachedMessageFetchedSaysSoFirst(t *testing.T) {
 		t.Errorf("an attached message held said %d things before its answer", held.said)
 	}
 }
+
+// A message whose body is not held is told at once as its row, while its body is on its way, and
+// answered with the body.
+func TestAMessageNotHeldReportsItsRowFirst(t *testing.T) {
+	f := newFixture(t)
+	f.deliver(letter{subject: "Report", from: "Eva Berg <eva@example.org>", body: "The numbers are in."})
+	f.connect()
+	id := f.idOf("Report")
+	mid, _ := model.ParseMessageID(id)
+	f.imap.HoldBodies()
+	t.Cleanup(f.imap.ReleaseBodies)
+	if f.env.HasBody(t, mid) {
+		t.Fatal("the body is held before it is read")
+	}
+	sink := &reporting{}
+	done := make(chan commands.Result, 1)
+	go func() {
+		res, err := f.runWith(sink, "mail.read", map[string]string{"id": id})
+		if err != nil {
+			t.Error(err)
+		}
+		done <- res
+	}()
+	var told mailcmd.ReadAnswer
+	wait.Until(t, "the row told while the body is on its way", func() bool {
+		for _, r := range sink.reports() {
+			_ = json.Unmarshal(r.payload, &told)
+		}
+		return len(told.Messages) > 0
+	})
+	if len(told.Messages) != 1 || told.Messages[0].ID != id || told.Messages[0].Subject != "Report" || told.Messages[0].Text != "" {
+		t.Errorf("told %+v, want the row without its body", told.Messages)
+	}
+	f.imap.ReleaseBodies()
+	var a mailcmd.ReadAnswer
+	b, _ := json.Marshal(wait.Recv(t, "the read's answer", done).Payload)
+	if err := json.Unmarshal(b, &a); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Messages) != 1 || strings.TrimSpace(a.Messages[0].Text) != "The numbers are in." {
+		t.Errorf("answered %+v", a.Messages)
+	}
+}

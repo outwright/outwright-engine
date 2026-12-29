@@ -17,14 +17,14 @@ var errBoth = &commands.Failure{Code: protocol.CodeResolveFailed, Msg: "say whic
 
 // importedFile is the file setup.import is given: whole in data (at most one piece), or the
 // upload named.
-func importedFile(ts *transfer.Transfers, params map[string]string) ([]byte, error) {
+func importedFile(ts *transfer.Transfers, most int, params map[string]string) ([]byte, error) {
 	data, token := params["data"], params["upload"]
 	if (data == "") == (token == "") {
 		return nil, errBoth
 	}
 	if token != "" {
 		file, err := ts.Take(token)
-		if err == nil && len(file) > protocol.SetupMaxFile {
+		if err == nil && len(file) > most {
 			return nil, commands.Fail(protocol.CodeTooLarge, "the file is larger than a setup file can be")
 		}
 		return file, err

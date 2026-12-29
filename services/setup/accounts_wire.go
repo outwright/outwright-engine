@@ -13,7 +13,7 @@ import (
 	"github.com/outwright/outwright-engine/model"
 )
 
-// The accounts part's JSON, version 1, as SETUP_FILE.md has it and the phone writes it: the
+// The accounts part's JSON, version 1, as the setup file's format has it and the phone writes it: the
 // account as the phone's model encodes it (its id as {"raw": UUID}), plus its secret. Each account
 // is read on its own: one with a field the phone requires missing or of the wrong type, or with a
 // value out of range, is skipped as failed; one naming a server security, sign-in or protocol this
@@ -55,30 +55,82 @@ type wireEndpoint struct {
 type wireAccount struct {
 	// Addresses are the account's extra sender addresses, read leniently: any that cannot be kept
 	// are left out, never the account.
-	Addresses            json.RawMessage `json:"addresses,omitempty"`
-	Auth                 *string         `json:"auth,omitempty"`
-	CalDAV               *string         `json:"calDAV,omitempty"`
-	CalDAVOff            bool            `json:"calDAVOff"`
-	CalDAVUnconfirmed    *string         `json:"calDAVUnconfirmed,omitempty"`
-	CalendarVia          *string         `json:"calendarVia,omitempty"`
-	CardDAV              *string         `json:"cardDAV,omitempty"`
-	CardDAVOff           bool            `json:"cardDAVOff"`
-	CardDAVUnconfirmed   *string         `json:"cardDAVUnconfirmed,omitempty"`
-	ColorIndex           *phoneInt       `json:"colorIndex"`
-	ContactsVia          *string         `json:"contactsVia,omitempty"`
-	DisplayName          *string         `json:"displayName"`
-	Email                *string         `json:"email"`
-	ID                   *wireID         `json:"id"`
-	IMAP                 *wireEndpoint   `json:"imap"`
-	Initials             *string         `json:"initials,omitempty"`
-	Label                *string         `json:"label,omitempty"`
-	MailVia              *string         `json:"mailVia,omitempty"`
-	Provider             *string         `json:"provider,omitempty"`
-	SavesContactsToPhone bool            `json:"savesContactsToPhone"`
-	Signature            *string         `json:"signature"`
-	SMTP                 *wireEndpoint   `json:"smtp"`
-	SortOrder            *phoneInt       `json:"sortOrder"`
-	User                 *string         `json:"user"`
+	Addresses          json.RawMessage `json:"addresses,omitempty"`
+	Auth               *string         `json:"auth,omitempty"`
+	CalDAV             *string         `json:"calDAV,omitempty"`
+	CalDAVOff          bool            `json:"calDAVOff"`
+	CalDAVUnconfirmed  *string         `json:"calDAVUnconfirmed,omitempty"`
+	CalendarVia        *string         `json:"calendarVia,omitempty"`
+	CardDAV            *string         `json:"cardDAV,omitempty"`
+	CardDAVOff         bool            `json:"cardDAVOff"`
+	CardDAVUnconfirmed *string         `json:"cardDAVUnconfirmed,omitempty"`
+	ColorIndex         *phoneInt       `json:"colorIndex"`
+	ContactsVia        *string         `json:"contactsVia,omitempty"`
+	DisplayName        *string         `json:"displayName"`
+	Email              *string         `json:"email"`
+	ID                 *wireID         `json:"id"`
+	IMAP               *wireEndpoint   `json:"imap"`
+	Initials           *string         `json:"initials,omitempty"`
+	Label              *string         `json:"label,omitempty"`
+	MailVia            *string         `json:"mailVia,omitempty"`
+	// OAuth is an own-server OAuth account's authorization server, without the client id this
+	// device was registered under, which is no other device's.
+	OAuth                *wireOAuth    `json:"oauth,omitempty"`
+	Provider             *string       `json:"provider,omitempty"`
+	SavesContactsToPhone bool          `json:"savesContactsToPhone"`
+	Signature            *string       `json:"signature"`
+	SMTP                 *wireEndpoint `json:"smtp"`
+	SortOrder            *phoneInt     `json:"sortOrder"`
+	User                 *string       `json:"user"`
+}
+
+// wireOAuth is an own-server OAuth account's authorization server: its issuer, and the resources
+// and scopes it was signed in for.
+type wireOAuth struct {
+	Issuer    string   `json:"issuer"`
+	Resources []string `json:"resources,omitempty"`
+	Scopes    []string `json:"scopes,omitempty"`
+}
+
+// The bounds of an authorization server read from a file: more is left out.
+const (
+	maxOAuthValues = 16
+	maxOAuthValue  = 2048
+)
+
+// oauthServer is the account's authorization server as the file has it, with no client id: the
+// receiving device registers its own when the owner signs in there. A value too long, or past
+// the first maxOAuthValues, is left out; an issuer too long is none.
+func (w *wireOAuth) oauthServer() *model.OAuthServer {
+	o := &model.OAuthServer{}
+	if w == nil {
+		return o
+	}
+	if len(w.Issuer) <= maxOAuthValue {
+		o.Issuer = w.Issuer
+	}
+	o.Resources, o.Scopes = boundedValues(w.Resources), boundedValues(w.Scopes)
+	return o
+}
+
+func boundedValues(values []string) []string {
+	var out []string
+	for _, v := range values {
+		if len(out) == maxOAuthValues {
+			break
+		}
+		if v != "" && len(v) <= maxOAuthValue {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func wireOAuthOf(a model.Account) *wireOAuth {
+	if a.OAuth == nil {
+		return nil
+	}
+	return &wireOAuth{Issuer: a.OAuth.Issuer, Resources: a.OAuth.Resources, Scopes: a.OAuth.Scopes}
 }
 
 // phoneInt is a whole number as the phone's JSONDecoder reads one: written as an integer, or with
@@ -103,7 +155,7 @@ func (n *phoneInt) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-func intOf(v int) *phoneInt { return ptr(phoneInt(v)) }
+func intOf(v int) *phoneInt { return Ptr(phoneInt(v)) }
 
 // asInt is n as an int; false out of range.
 func (n phoneInt) asInt() (int, bool) {
@@ -118,8 +170,6 @@ type entry struct {
 	clientID     string
 	notifies     bool
 }
-
-func ptr[T any](v T) *T { return &v }
 
 func optional(s string) *string {
 	if s == "" {
@@ -141,21 +191,21 @@ func wireEndpointOf(e model.Endpoint) *wireEndpoint {
 		// Not one the engine connects with either: written as it is, which the phone cannot use.
 		security = e.Security
 	}
-	return &wireEndpoint{Host: ptr(e.Host), Port: ptr(phoneInt(e.Port)), Security: ptr(security)}
+	return &wireEndpoint{Host: Ptr(e.Host), Port: Ptr(phoneInt(e.Port)), Security: Ptr(security)}
 }
 
 // wireOf is a as the phone encodes it, under id.
 func wireOf(a model.Account, id string) wireAccount {
 	return wireAccount{
-		Auth: ptr(string(a.Auth)), CalDAV: optional(a.CalDAV), CalDAVOff: a.CalDAVOff,
-		CalDAVUnconfirmed: optional(a.CalDAVUnconfirmed), CalendarVia: ptr(string(a.CalendarVia)),
+		Auth: Ptr(string(a.Auth)), CalDAV: optional(a.CalDAV), CalDAVOff: a.CalDAVOff,
+		CalDAVUnconfirmed: optional(a.CalDAVUnconfirmed), CalendarVia: Ptr(string(a.CalendarVia)),
 		CardDAV: optional(a.CardDAV), CardDAVOff: a.CardDAVOff, CardDAVUnconfirmed: optional(a.CardDAVUnconfirmed),
-		ColorIndex: intOf(a.ColorIndex), ContactsVia: ptr(string(a.ContactsVia)), DisplayName: ptr(a.DisplayName),
-		Email: ptr(a.Email), ID: &wireID{Raw: &id}, IMAP: wireEndpointOf(a.IMAP), MailVia: optional(string(a.MailVia)),
-		Label: optional(a.Label), Initials: optional(a.Initials),
-		Provider:             ptr(string(a.Provider)),
-		SavesContactsToPhone: a.SavesContactsToPhone, Signature: ptr(a.Signature), SMTP: wireEndpointOf(a.SMTP),
-		SortOrder: intOf(a.SortOrder), User: ptr(a.User), Addresses: wireAddresses(a.Addresses),
+		ColorIndex: intOf(a.ColorIndex), ContactsVia: Ptr(string(a.ContactsVia)), DisplayName: Ptr(a.DisplayName),
+		Email: Ptr(a.Email), ID: &wireID{Raw: &id}, IMAP: wireEndpointOf(a.IMAP), MailVia: optional(string(a.MailVia)),
+		Label: optional(a.Label), Initials: optional(a.Initials), OAuth: wireOAuthOf(a),
+		Provider:             Ptr(string(a.Provider)),
+		SavesContactsToPhone: a.SavesContactsToPhone, Signature: Ptr(a.Signature), SMTP: wireEndpointOf(a.SMTP),
+		SortOrder: intOf(a.SortOrder), User: Ptr(a.User), Addresses: wireAddresses(a.Addresses),
 	}
 }
 
@@ -279,6 +329,9 @@ func (w wireAccount) account() (model.Account, SkipReason) {
 		a.MailVia = v
 	default:
 		return model.Account{}, NotInThisBuild
+	}
+	if a.Provider == model.Standard && a.Auth == model.AuthOAuth {
+		a.OAuth = w.OAuth.oauthServer()
 	}
 	a.Label = strings.TrimSpace(deref(w.Label))
 	// Initials no account may have are the badge's own.

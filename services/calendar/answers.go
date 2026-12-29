@@ -15,7 +15,8 @@ import (
 )
 
 // done records the server's taking the change. The owner's answers among its edits are each
-// recorded at their own revision, and where the copy leaves its replies to the client (RouteApp:
+// recorded at their own revision, with the COUNTER of one that proposes a new time (it goes by
+// mail whoever sends the REPLY), and where the copy leaves its replies to the client (RouteApp:
 // SCHEDULE-AGENT=CLIENT, or a server that does not schedule) and the owner asked for one, with its
 // REPLY queued in the same store step, so it is sent once. One that was to go without a response
 // onto an object the server schedules is recorded as sent by the server. What is left (the
@@ -42,7 +43,7 @@ func (s *Syncer) done(ctx context.Context, change queued, w written, calendar ic
 		if err := s.store.RespondDone(ctx, change.Event, store.RespondDone{
 			EventDone: store.EventDone{Revision: revision, Href: w.href, ETag: w.etag, ICS: w.ics, Series: series,
 				ScheduleTag: w.scheduleTag, BuiltOn: change.object},
-			Reply: reply, RepliedByServer: !edit.SendReply && route == RouteServer,
+			Reply: reply, Counter: s.counterDraft(calendar, edit), RepliedByServer: !edit.SendReply && route == RouteServer,
 		}); err != nil {
 			return storeErr(err)
 		}

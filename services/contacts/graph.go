@@ -6,7 +6,6 @@ package contacts
 import (
 	"context"
 	"errors"
-	"maps"
 	"net/http"
 	"sync"
 	"time"
@@ -41,9 +40,9 @@ type GraphSyncer struct {
 	cfg  GraphConfig
 	lock *accounts.Lock
 
-	mu        sync.Mutex
-	retired   bool
-	sortedFor map[string]bool
+	mu      sync.Mutex
+	retired bool
+	sorted  sorting
 }
 
 // NewGraphSyncer is a syncer for c.Account.
@@ -118,28 +117,7 @@ func (s *GraphSyncer) RunChanges(ctx context.Context) error {
 
 // finish sorts stored mail again whatever step failed, then is the first failure.
 func (s *GraphSyncer) finish(ctx context.Context, failure error) error {
-	emails, err := s.cfg.Store.ContactEmails(ctx, s.cfg.Account.ID)
-	if err != nil {
-		if failure == nil {
-			return storeErr(err)
-		}
-		return failure
-	}
-	s.mu.Lock()
-	same := maps.Equal(emails, s.sortedFor)
-	s.mu.Unlock()
-	if !same {
-		if _, err := s.cfg.Store.FocusContactsMail(ctx, s.cfg.Account.ID); err != nil {
-			if failure == nil {
-				return storeErr(err)
-			}
-			return failure
-		}
-		s.mu.Lock()
-		s.sortedFor = emails
-		s.mu.Unlock()
-	}
-	return failure
+	return s.sorted.finish(ctx, s.cfg.Store, s.cfg.Account.ID, failure)
 }
 
 // client is a Graph client on the account's token; false for an account whose contacts are not

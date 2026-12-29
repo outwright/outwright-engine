@@ -21,7 +21,7 @@ func itipSeeds(t testing.TB) [][]byte {
 	}
 }
 
-var itipMethods = []string{"", "REQUEST", "ADD", "CANCEL", "REPLY", "PUBLISH", "request"}
+var itipMethods = []string{"", "REQUEST", "ADD", "CANCEL", "REPLY", "COUNTER", "DECLINECOUNTER", "PUBLISH", "request"}
 
 func mutateITIP(rng *rand.Rand, seed []byte) []byte {
 	b := bytes.Clone(seed)

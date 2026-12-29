@@ -39,6 +39,8 @@ type PendingAction struct {
 	// Attempts counts the runs that failed it; Code is the last failure's.
 	Attempts int
 	Code     string
+	// QueuedAt is when it was queued; zero for one queued before that was kept.
+	QueuedAt time.Time
 	// AnswerLost is when a try's answer was last lost (it may have reached the server); zero
 	// when none was. LostDraft is the Graph draft that try was sending, "" for none.
 	AnswerLost time.Time
@@ -173,7 +175,7 @@ func (s *Store) EnqueueGroups(ctx context.Context, actions []model.Action, lande
 
 // PlacesOf is where each of the messages held is; a message not held is left out.
 func (s *Store) PlacesOf(ctx context.Context, ids []model.MessageID) (map[model.MessageID]Placed, error) {
-	held, err := placedWhere(ctx, s.db, `SELECT id, account, folder FROM message WHERE id IN (SELECT value FROM json_each(?))`, jsonOf(ids))
+	held, err := placedWhere(ctx, s.readDB(ctx), `SELECT id, account, folder FROM message WHERE id IN (SELECT value FROM json_each(?))`, jsonOf(ids))
 	if err != nil {
 		return nil, wrap("places", err)
 	}
@@ -301,8 +303,8 @@ func queue(ctx context.Context, tx execer, a model.Action, from source) (int64, 
 		return 0, err
 	}
 	// Only the columns a change has a value for are named.
-	columns, values := "account, action, source_folder, source_uid", "?, ?, ?, ?"
-	args := []any{from.account, data, from.folder, from.uid}
+	columns, values := "account, action, source_folder, source_uid, queued_at", "?, ?, ?, ?, ?"
+	args := []any{from.account, data, from.folder, from.uid, time.Now().UnixNano()}
 	if from.graph.Valid {
 		columns, values, args = columns+", source_graph", values+", ?", append(args, from.graph)
 	}
@@ -442,17 +444,18 @@ func (l *laterMoves) make(ctx context.Context, tx execer) error {
 	return nil
 }
 
-// Pending is the account's queued changes, oldest first. A stored change that cannot be read is
-// removed: it would otherwise stand in the queue for ever.
+// Pending is the account's queued changes, oldest first. It only reads, beside whatever write holds
+// the gate, so asking what is waiting is never held up; a stored change that cannot be read is
+// then removed in a write of its own, as it would otherwise stand in the queue for ever.
 func (s *Store) Pending(ctx context.Context, account model.AccountID, limit int) ([]PendingAction, error) {
 	var out []PendingAction
-	err := s.write(ctx, "pending", func(tx execer) error {
+	var broken []int64
+	err := s.read(ctx, "pending", func(tx execer) error {
 		rows, err := tx.QueryContext(ctx, `SELECT id, action, source_folder, source_uid, source_graph, attempts, code, answer_lost_at, lost_draft,
-			lost_since, kept_drafts, lost_mail_send, COALESCE(source_message_id, '') FROM pending_action WHERE account = ? ORDER BY id LIMIT ?`, string(account), clampLimit(limit, maxRows))
+			lost_since, kept_drafts, lost_mail_send, COALESCE(source_message_id, ''), queued_at FROM pending_action WHERE account = ? ORDER BY id LIMIT ?`, string(account), clampLimit(limit, maxRows))
 		if err != nil {
 			return err
 		}
-		var broken []int64
 		for rows.Next() {
 			var (
 				p      PendingAction
@@ -464,9 +467,10 @@ func (s *Store) Pending(ctx context.Context, account model.AccountID, limit int)
 				draft  sql.NullString
 				since  sql.NullInt64
 				kept   sql.NullString
+				queued int64
 			)
 			if err := rows.Scan(&p.ID, &data, &folder, &uid, &graph, &p.Attempts, &p.Code, &lost, &draft, &since, &kept,
-				&p.LostMailSend, &p.SourceMessageID); err != nil {
+				&p.LostMailSend, &p.SourceMessageID, &queued); err != nil {
 				rows.Close()
 				return err
 			}
@@ -477,13 +481,16 @@ func (s *Store) Pending(ctx context.Context, account model.AccountID, limit int)
 			}
 			p.Action, p.Account, p.SourceFolder, p.SourceUID = a, account, model.FolderID(folder.Int64), uint32Of(uid)
 			p.SourceGraph, p.AnswerLost, p.LostDraft = graph.String, lostAt(lost), draft.String
-			p.LostSince, p.KeptDrafts = lostAt(since), keptDrafts(kept)
+			p.LostSince, p.KeptDrafts, p.QueuedAt = lostAt(since), keptDrafts(kept), queuedAt(queued)
 			out = append(out, p)
 		}
 		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
+		return rows.Err()
+	})
+	if err != nil || len(broken) == 0 {
+		return out, err
+	}
+	err = s.write(ctx, "pending", func(tx execer) error {
 		for _, id := range broken {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM pending_action WHERE id = ?`, id); err != nil {
 				return err
@@ -508,12 +515,13 @@ func (s *Store) PendingAction(ctx context.Context, id int64) (PendingAction, err
 		draft   sql.NullString
 		since   sql.NullInt64
 		kept    sql.NullString
+		queued  int64
 	)
-	err := s.db.QueryRowContext(ctx, `SELECT id, account, action, source_folder, source_uid, source_graph, attempts, code,
-		answer_lost_at, lost_draft, lost_since, kept_drafts, lost_mail_send, COALESCE(source_message_id, '') FROM pending_action
-		WHERE id = ?`, id).
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT id, account, action, source_folder, source_uid, source_graph, attempts, code,
+		answer_lost_at, lost_draft, lost_since, kept_drafts, lost_mail_send, COALESCE(source_message_id, ''), queued_at
+		FROM pending_action WHERE id = ?`, id).
 		Scan(&p.ID, &account, &data, &folder, &uid, &graph, &p.Attempts, &p.Code, &lost, &draft, &since, &kept, &p.LostMailSend,
-			&p.SourceMessageID)
+			&p.SourceMessageID, &queued)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PendingAction{}, ErrNoSuchAction
 	}
@@ -526,8 +534,16 @@ func (s *Store) PendingAction(ctx context.Context, id int64) (PendingAction, err
 	}
 	p.Action, p.Account, p.SourceFolder, p.SourceUID = a, model.AccountID(account), model.FolderID(folder.Int64), uint32Of(uid)
 	p.SourceGraph, p.AnswerLost, p.LostDraft = graph.String, lostAt(lost), draft.String
-	p.LostSince, p.KeptDrafts = lostAt(since), keptDrafts(kept)
+	p.LostSince, p.KeptDrafts, p.QueuedAt = lostAt(since), keptDrafts(kept), queuedAt(queued)
 	return p, nil
+}
+
+// queuedAt is a change's queued_at as a time; zero for none kept.
+func queuedAt(at int64) time.Time {
+	if at <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, at).UTC()
 }
 
 func lostAt(at sql.NullInt64) time.Time {
@@ -592,7 +608,7 @@ func (s *Store) ForgetFailures(ctx context.Context, id int64) error {
 // WaitsForServer is whether a change to the message waits in the queue for the server.
 func (s *Store) WaitsForServer(ctx context.Context, message model.MessageID) (bool, error) {
 	var waits bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pending_action
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pending_action
 		WHERE json_extract(action, '$.message') = ?)`, int64(message)).Scan(&waits)
 	return waits, wrap("waits for server", err)
 }
@@ -600,7 +616,7 @@ func (s *Store) WaitsForServer(ctx context.Context, message model.MessageID) (bo
 // PendingCount is how many of the account's changes wait to reach the server.
 func (s *Store) PendingCount(ctx context.Context, account model.AccountID) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM pending_action WHERE account = ?`, string(account)).Scan(&n)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT count(*) FROM pending_action WHERE account = ?`, string(account)).Scan(&n)
 	if err != nil {
 		return 0, wrap("pending count", err)
 	}
@@ -645,6 +661,59 @@ func (s *Store) NoteSpacedTry(ctx context.Context, id int64, now time.Time, gap 
 		return err
 	})
 	return attempts, err
+}
+
+// NoteDeferredSend is Fail for a send its server deferred (an SMTP 4xx), its deferral counted at
+// most once per gap (and when the clock went back) apart from its other failures: however often the
+// queue runs, a send the server keeps deferring is given up only after its tries' time, and a
+// network down meanwhile never counts. It answers the deferrals counted.
+func (s *Store) NoteDeferredSend(ctx context.Context, id int64, now time.Time, gap time.Duration, code string) (int, error) {
+	var deferrals int
+	err := s.write(ctx, "note deferred send", func(tx execer) error {
+		res, err := tx.ExecContext(ctx, `UPDATE pending_action SET attempts = attempts + 1, code = ? WHERE id = ?`, code, id)
+		if err := changed(res, err, ErrNoSuchAction); err != nil {
+			return err
+		}
+		at, apart := now.Unix(), int64(gap/time.Second)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO send_deferral (action, deferrals, counted_at) VALUES (?, 1, ?)
+			ON CONFLICT (action) DO UPDATE SET deferrals = deferrals + 1, counted_at = excluded.counted_at
+			WHERE ? - counted_at >= ? OR ? < counted_at`, id, at, at, apart, at); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, `SELECT deferrals FROM send_deferral WHERE action = ?`, id).Scan(&deferrals)
+	})
+	return deferrals, err
+}
+
+// SendDeferredAt is when the send's last deferral was counted (NoteDeferredSend), and whether it
+// was ever deferred.
+func (s *Store) SendDeferredAt(ctx context.Context, id int64) (time.Time, bool, error) {
+	var at int64
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT counted_at FROM send_deferral WHERE action = ?`, id).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, wrap("send deferred at", err)
+	}
+	return time.Unix(at, 0), true, nil
+}
+
+// ReleaseHeld lets the account's held sends (every account's for "") go at once: their hold is
+// cleared. It answers how many it let go.
+func (s *Store) ReleaseHeld(ctx context.Context, account model.AccountID) (int, error) {
+	var n int64
+	err := s.write(ctx, "release held", func(tx execer) error {
+		res, err := tx.ExecContext(ctx, `UPDATE pending_action SET action = json_remove(action, '$.holdUntil')
+			WHERE json_extract(action, '$.kind') = ? AND json_extract(action, '$.holdUntil') IS NOT NULL
+			AND (? = '' OR account = ?)`, string(model.ActionSend), string(account), string(account))
+		if err != nil {
+			return err
+		}
+		n, err = res.RowsAffected()
+		return err
+	})
+	return int(n), err
 }
 
 // ForgetSourceUID is for a folder renumbered since the change was queued: the uid means nothing
@@ -750,7 +819,7 @@ func (s *Store) RefuseSend(ctx context.Context, action int64, draft model.Messag
 // it is sent whole, so a send tried again goes only to the rest.
 func (s *Store) SubmittedTo(ctx context.Context, draft model.MessageID) (map[string]bool, error) {
 	var data sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT submitted_to FROM message WHERE id = ?`, int64(draft)).Scan(&data)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT submitted_to FROM message WHERE id = ?`, int64(draft)).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNoSuchMessage
 	}
@@ -804,4 +873,57 @@ func (s *Store) AddSubmitted(ctx context.Context, draft model.MessageID, address
 func (s *Store) MarkProtected(ctx context.Context, message model.MessageID) error {
 	_, err := s.exec(ctx, `UPDATE message SET is_protected = 1, is_decrypted = 1 WHERE id = ?`, int64(message))
 	return wrap("mark protected", err)
+}
+
+// QueueStanding is how an account's queued changes of one area stand (QueueStandings): how many,
+// since when the oldest waits (zero when none says), the most tries one has failed, and that one's
+// last code. It names no change, message or folder.
+type QueueStanding struct {
+	Account model.AccountID
+	// Area is "mail" (a message's or a folder's change), "send", "calendar" or "contacts".
+	Area     string
+	Count    int
+	Oldest   time.Time
+	Attempts int
+	Code     string
+}
+
+// QueueStandings is how every account's queued changes stand, per area: those of mail and sends,
+// and the owner's calendar and contact changes not yet on their server.
+func (s *Store) QueueStandings(ctx context.Context) ([]QueueStanding, error) {
+	var out []QueueStanding
+	// The change most tried of each account and area names the code: the newest of those when
+	// several are tried as often.
+	// An event's or a contact's code is its last try's while its tries count (they start again at a
+	// change sent in part).
+	rows, err := s.readDB(ctx).QueryContext(ctx, `WITH queued AS (
+			SELECT id, account, CASE WHEN json_extract(action, '$.kind') = ? THEN 'send' ELSE 'mail' END AS area,
+				queued_at, attempts, code FROM pending_action
+			UNION ALL
+			SELECT id, account, 'calendar', queued_at, attempts, CASE WHEN attempts > 0 THEN code ELSE '' END FROM event
+				WHERE account IS NOT NULL AND pending_json IS NOT NULL
+			UNION ALL
+			SELECT id, account, 'contacts', queued_at, attempts, CASE WHEN attempts > 0 THEN code ELSE '' END FROM contact
+				WHERE pending_change IS NOT NULL),
+		ranked AS (
+			SELECT account, area, code, ROW_NUMBER() OVER (PARTITION BY account, area ORDER BY attempts DESC, id DESC) AS rank
+			FROM queued)
+		SELECT q.account, q.area, count(*), COALESCE(MIN(NULLIF(q.queued_at, 0)), 0), MAX(q.attempts),
+			(SELECT r.code FROM ranked r WHERE r.account = q.account AND r.area = q.area AND r.rank = 1)
+		FROM queued q GROUP BY q.account, q.area`, string(model.ActionSend))
+	if err != nil {
+		return nil, wrap("queue standings", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var q QueueStanding
+		var account string
+		var oldest int64
+		if err := rows.Scan(&account, &q.Area, &q.Count, &oldest, &q.Attempts, &q.Code); err != nil {
+			return nil, wrap("queue standings", err)
+		}
+		q.Account, q.Oldest = model.AccountID(account), queuedAt(oldest)
+		out = append(out, q)
+	}
+	return out, wrap("queue standings", rows.Err())
 }

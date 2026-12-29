@@ -188,7 +188,7 @@ func Change(d Deps) []commands.Spec {
 			Run:     d.unsubscribe,
 			Confirm: d.confirmUnsubscribe,
 		},
-	}, slices.Concat(meetingSpecs(d), conflictChange(d), editorChange(d), settingsChange(d))...)
+	}, slices.Concat(meetingSpecs(d), proposalSpecs(d), conflictChange(d), editorChange(d), settingsChange(d))...)
 }
 
 // when is a date param read: a day, or a time.

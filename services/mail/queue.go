@@ -11,10 +11,16 @@ import (
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/imap"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/accounts"
+	"github.com/outwright/outwright-engine/services/failure"
 	"github.com/outwright/outwright-engine/store"
 )
+
+// deferredSendGap is how far apart a send the SMTP server defers (a 4xx) has its tries counted:
+// given up after maxAttempts of them, it is refused for the owner.
+const deferredSendGap = 10 * time.Minute
 
 // maxAttempts is how many runs a change waits for its message to be found before it is given up.
 const maxAttempts = 5
@@ -146,7 +152,7 @@ func (q *Queue) DoAll(ctx context.Context, ops []Op) ([]Outcome, error) {
 }
 
 // doInGroups makes the changes in the store and queues them in groups (store.EnqueueGroups), the
-// rest of a change to many messages, each group told as it lands.
+// rest of a change to many messages, the groups told together once the last has landed.
 func (q *Queue) doInGroups(ctx context.Context, actions []model.Action) error {
 	if len(actions) == 0 {
 		return nil
@@ -163,11 +169,13 @@ func (q *Queue) doInGroups(ctx context.Context, actions []model.Action) error {
 	if err != nil {
 		return storeErr(err)
 	}
-	// Each group written is told and cued even when ctx ends now.
-	told := context.WithoutCancel(ctx)
-	_, err = q.Store.EnqueueGroups(ctx, actions, func(from, to int) {
-		q.tellAll(told, before, targets[from:to], threads)
-	})
+	// The groups written are told and cued together once the last has landed, even when ctx ends
+	// on the way: told group by group, a list read the conversations they name once a group.
+	landed := 0
+	_, err = q.Store.EnqueueGroups(ctx, actions, func(_, to int) { landed = to })
+	if landed > 0 {
+		q.tellAll(context.WithoutCancel(ctx), before, targets[:landed], threads)
+	}
 	return storeErr(err)
 }
 
@@ -264,14 +272,17 @@ func (q *Queue) Run(ctx context.Context, account model.AccountID) error {
 }
 
 // RunActions sends the queued changes in order. A change the server refused stays queued (with any
-// later change to the same message) unless no try would mend it, and its error is returned once
-// the rest are done. Nothing queued opens no connection. The queue borrows a connection per change,
-// and a copy uploaded to Sent goes up on a connection of its own beside the other changes
-// (uploadLane), so a large one holds none of them up. A send runs outside the account's turn and
-// holds no IMAP connection (sendApart): SMTP taking a large message holds up no change queued
-// meanwhile, which the next run (or a sync) sends at once; what the send queued in turn (filing it
-// in Sent) and the draft's later changes go in the turn after it.
+// later change to the same message) until it is given up and undone (failChange), and is the
+// message's or the folder's, never a failure of the run: only a send refused, or the server asking
+// to wait, is returned once the rest are done. Nothing queued opens no connection. The queue
+// borrows a connection per change, and a copy uploaded to Sent goes up on a connection of its own
+// beside the other changes (uploadLane), so a large one holds none of them up. A send runs outside
+// the account's turn and holds no IMAP connection (sendApart): SMTP taking a large message holds up
+// no change queued meanwhile, which the next run (or a sync) sends at once; what the send queued
+// in turn (filing it in Sent) and the draft's later changes go in the turn after it.
 func (s *Syncer) RunActions(ctx context.Context) error {
+	// The owner's queue takes no place among what is spaced.
+	ctx = retry.Unpaced(ctx)
 	var refusals error
 	// tried are the sends this run took out of the turn: each is tried once a run.
 	tried := map[int64]bool{}
@@ -389,6 +400,8 @@ func (s *Syncer) unclaim(sends []store.PendingAction) {
 // its connection): the first refusal, whether a send was left for the queue's own run (RunActions),
 // or an error that ended the run.
 func (s *Syncer) runQueue(ctx context.Context, c *imap.Client) (refusal error, sendsLeft bool, err error) {
+	// The queue is the owner's own: never spaced, whatever sync sends it.
+	ctx = retry.Unpaced(ctx)
 	s.mu.Lock()
 	opened := s.generation
 	s.mu.Unlock()
@@ -548,12 +561,28 @@ type queueHost struct {
 	protections *Protections
 	journal     Journal
 	changes     func(Change)
-	folders     func(added, changed, removed []model.FolderID)
+	// held is told a held send's release time (Config.Held); nil tells nobody.
+	held    func(time.Time)
+	folders func(added, changed, removed []model.FolderID)
 	// afterSubmission, afterTaken and sentWait are the test hooks of Syncer's fields of the same
 	// name.
 	afterSubmission func() error
 	afterTaken      func()
 	sentWait        func(time.Duration) <-chan time.Time
+	// smtpWaits are the SMTP servers' pauses; nil is retry.Shared.
+	smtpWaits *retry.Waits
+	// sendHold is the account's sending held for the owner.
+	sendHold *sendHold
+	// reportTries is Config's reportTries: zero is reportTries' day of them.
+	reportTries int
+}
+
+// reportTryLimit is how many counted tries a report holds its move back for.
+func (h *queueHost) reportTryLimit() int {
+	if h.reportTries > 0 {
+		return h.reportTries
+	}
+	return reportTries
 }
 
 // tell passes a change on, when there is one and someone to tell.
@@ -565,8 +594,8 @@ func (h *queueHost) tell(c Change) {
 
 func (s *Syncer) host() *queueHost {
 	return &queueHost{lock: s.lock, store: s.store, accounts: s.accounts, protections: s.protections, journal: s.journal,
-		changes: s.changes, folders: s.folders, afterSubmission: s.afterSubmission, afterTaken: s.afterTaken,
-		sentWait: s.sentWait}
+		changes: s.changes, held: s.held, folders: s.folders, afterSubmission: s.afterSubmission, afterTaken: s.afterTaken,
+		sentWait: s.sentWait, smtpWaits: s.smtpWaits, sendHold: s.sendHold}
 }
 
 // runner sends one account's queued changes to its server, oldest first, through ops. A change is
@@ -590,8 +619,6 @@ type runner struct {
 	sendCode string
 	// unsent: the send just run had no draft to send, so nothing is noted.
 	unsent bool
-	// abandoned is a change given up in this run because its message was never found.
-	abandoned error
 	// stopped: this runner's syncer was replaced; nothing more is sent.
 	stopped bool
 	// waiting: the change just run waits for a later run, quietly (a draft not yet protectable).
@@ -631,6 +658,8 @@ type runner struct {
 	tried map[int64]bool
 	// sendsLeft: a run that sends nothing (noSends) met a send.
 	sendsLeft bool
+	// toldHeld are the held sends whose time this run told (queueHost.held).
+	toldHeld map[int64]bool
 }
 
 // newRunner is a runner of the account's queue on c, or, for nil, on a connection borrowed per
@@ -680,14 +709,28 @@ func newRunner(ctx context.Context, h *queueHost, a model.Account, now time.Time
 }
 
 // run runs queue in order. A broken connection ends it at once (returned as err); any other
-// failure leaves that change, and every later one for the same message, queued, and the first such
-// failure is returned as the refusal.
+// failure leaves that change, and every later one for the same message, queued until it is given
+// up (failChange, runFolderChange); the first send refused, or the first ask to wait, is returned
+// as the refusal.
 func (r *runner) run(queue []store.PendingAction) (refusal error, err error) {
 	r.queue = queue
 	r.rewind(queue)
 	st := r.s.store
 	for _, p := range queue {
 		if r.inLane[p.ID] {
+			continue
+		}
+		if p.Action.HeldAt(r.now) {
+			// Held for the owner's Undo: it waits, and what follows for its draft with it; the rest
+			// of the queue goes on. Its time is told once a run.
+			r.blocked[p.Action.Target()] = true
+			if r.s.held != nil && !r.toldHeld[p.ID] {
+				if r.toldHeld == nil {
+					r.toldHeld = map[int64]bool{}
+				}
+				r.toldHeld[p.ID] = true
+				r.s.held(time.Unix(p.Action.HoldUntil, 0))
+			}
 			continue
 		}
 		if r.toLane(p, queue) {
@@ -699,6 +742,14 @@ func (r *runner) run(queue []store.PendingAction) (refusal error, err error) {
 		}
 		if p.Action.Kind == model.ActionSend {
 			if r.blocked[p.Action.Target()] || r.waitsOnStuckFolder(p) {
+				continue
+			}
+			if wait, err := r.deferredWait(p); err != nil {
+				return nil, err
+			} else if wait > 0 {
+				// Deferred by its server: it waits out its gap, and what follows for its draft with it.
+				r.blocked[p.Action.Target()] = true
+				r.wakeAfter(wait)
 				continue
 			}
 			if !r.sendsHere(p) {
@@ -717,7 +768,9 @@ func (r *runner) run(queue []store.PendingAction) (refusal error, err error) {
 				r.giveBack(err)
 				return nil, err
 			}
-			if refusal == nil {
+			// A folder change refused is the folder's, never the account's: only the server asking
+			// to wait is reported.
+			if refusal == nil && asksToWait(ref) {
 				refusal = ref
 			}
 			continue
@@ -727,7 +780,13 @@ func (r *runner) run(queue []store.PendingAction) (refusal error, err error) {
 			continue
 		}
 		r.sendCode, r.waiting, r.unsent = "", false, false
+		release, gone := r.holdSend(p)
+		if gone {
+			r.blocked[target] = true
+			continue
+		}
 		done, err := r.perform(p)
+		release()
 		if p.Action.Kind != model.ActionSend && breaks(err) && !r.fresh && r.borrows() {
 			// A kept connection the server let go while unused: the change once more, on another.
 			r.giveBack(err)
@@ -745,7 +804,8 @@ func (r *runner) run(queue []store.PendingAction) (refusal error, err error) {
 			default:
 				err = r.missed(p)
 			}
-		} else {
+		} else if !deferredSend(p, err) {
+			// A deferred send is noted as it is settled (deferSend).
 			r.noteFailedSend(p, err)
 		}
 		if err == nil {
@@ -757,6 +817,16 @@ func (r *runner) run(queue []store.PendingAction) (refusal error, err error) {
 			return nil, err
 		}
 		se := asSync(err)
+		if sendSetupFault(p, err) {
+			// The sending is held for the owner, the send kept queued: the message's tries are not
+			// counted, and the account's sync goes on.
+			r.s.sendHold.hold()
+			r.blocked[target] = true
+			if _, ferr := st.Fail(r.ctx, p.ID, se.Code()); ferr != nil && !errors.Is(ferr, store.ErrNoSuchAction) {
+				return nil, storeErr(ferr)
+			}
+			continue
+		}
 		if refusesSend(p, err) {
 			if err := st.RefuseSend(r.ctx, p.ID, target, failedSend(err)); err != nil {
 				return nil, storeErr(err)
@@ -766,23 +836,29 @@ func (r *runner) run(queue []store.PendingAction) (refusal error, err error) {
 			}
 			continue
 		}
+		if deferredSend(p, err) {
+			ref, err := r.deferSend(p, err)
+			if err != nil {
+				return nil, err
+			}
+			refusal = cmp.Or(refusal, ref)
+			continue
+		}
+		if undoable(p.Action.Kind) {
+			ref, err := r.failChange(p, err)
+			if err != nil {
+				return nil, err
+			}
+			refusal = cmp.Or(refusal, ref)
+			continue
+		}
 		if refusal == nil {
 			refusal = err
 		}
 		r.blocked[target] = true
-		// Anything else stays queued, tried again on the next run (ActionRunner.run); a report's
-		// tries are counted reportTryGap apart, as its giving up goes by them.
-		var ferr error
-		if p.Action.Report != "" {
-			_, ferr = st.NoteSpacedTry(r.ctx, p.ID, r.now, reportTryGap, se.Code())
-		} else {
-			_, ferr = st.Fail(r.ctx, p.ID, se.Code())
-		}
-		if ferr != nil && !errors.Is(ferr, store.ErrNoSuchAction) {
+		// Anything else stays queued, tried again on the next run (ActionRunner.run).
+		if _, ferr := st.Fail(r.ctx, p.ID, se.Code()); ferr != nil && !errors.Is(ferr, store.ErrNoSuchAction) {
 			return nil, storeErr(ferr)
-		}
-		if err := r.forgetModSeq(p); err != nil {
-			return nil, err
 		}
 	}
 	switch {
@@ -791,7 +867,182 @@ func (r *runner) run(queue []store.PendingAction) (refusal error, err error) {
 	case r.refusedSend != nil:
 		return r.refusedSend, nil
 	}
-	return r.abandoned, nil
+	return nil, nil
+}
+
+// undoable is whether a change of the kind is undone here when the server will not take it: a
+// read or flag mark, a move (a report among them) and a delete.
+func undoable(kind model.ActionKind) bool {
+	switch kind {
+	case model.ActionSetRead, model.ActionSetFlagged, model.ActionMove, model.ActionMoveTo, model.ActionDelete:
+		return true
+	}
+	return false
+}
+
+// failChange settles a message change the server did not take, as folder changes are
+// (runFolderChange): a passing refusal never counts, nor a failure that is not the server's
+// (notTheServers), and the change waits; a refusal for good is
+// undone at once; any other counts once a minute (an hour for the server's own failure; a report's
+// reportTryGap apart, past its reportTries) and is undone after maxAttempts such counts. The
+// change is the message's, never the account's: what the run reports is only the server asking
+// to wait, which holds back what else it would be asked now.
+func (r *runner) failChange(p store.PendingAction, err error) (refusal error, ferr error) {
+	if asksToWait(err) {
+		refusal = err
+	}
+	report := p.Action.Report != ""
+	if notTheServers(err) || passing(err) && !report {
+		r.blocked[p.Action.Target()] = true
+		return refusal, r.forgetModSeq(p)
+	}
+	if !changeRefusedForGood(err) {
+		gap, tries := time.Minute, maxAttempts
+		if serverFailure(err) {
+			gap = time.Hour
+		}
+		if report {
+			// A report's tries count reportTryGap apart whatever holds it back: it is let go after
+			// reportTries (graphOps.report), and the move is tried on alone.
+			gap, tries = reportTryGap, r.s.reportTryLimit()+maxAttempts
+		}
+		attempts, nerr := r.s.store.NoteSpacedTry(r.ctx, p.ID, r.now, gap, asSync(err).Code())
+		if nerr != nil && !errors.Is(nerr, store.ErrNoSuchAction) {
+			return nil, storeErr(nerr)
+		}
+		if nerr != nil || attempts < tries {
+			r.blocked[p.Action.Target()] = true
+			return refusal, r.forgetModSeq(p)
+		}
+	}
+	return refusal, r.giveUp(p)
+}
+
+// notTheServers is a change's failure the server's answer to the change had no part in: the
+// sign-in (failure class sign_in: a 401 after the one renewal), or something here (the store, the
+// keychain, a run cut short). It never counts against the change.
+func notTheServers(err error) bool {
+	if failure.Of(err) == model.FailureSignIn {
+		return true
+	}
+	var se *SyncError
+	if !errors.As(err, &se) {
+		return false
+	}
+	switch se.Kind {
+	case KindStore:
+		return se.Detail == ""
+	case KindSecrets, KindCancelled:
+		return true
+	}
+	return false
+}
+
+// changeRefusedForGood is a refusal of a message change no try would mend: what is for good for a
+// folder change (forGood), and what is the owner's to settle (failure.Of): a refusal for the one
+// message, such as Graph's 403 for it, never the account's. A move's destination the server would
+// not make is the folder's, not the message's: the move only counts its tries.
+func changeRefusedForGood(err error) bool {
+	var d *destinationError
+	if errors.As(err, &d) {
+		return false
+	}
+	return forGood(err) || failure.Of(err) == model.FailureOwner
+}
+
+// destinationError is a move's failure to have the folder it goes to on the server.
+type destinationError struct{ err error }
+
+func (e *destinationError) Error() string { return e.err.Error() }
+func (e *destinationError) Unwrap() error { return e.err }
+
+// destinationFailed marks err, a move's failure to have its destination on the server, as one;
+// nil stays nil.
+func destinationFailed(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &destinationError{err}
+}
+
+// giveUp undoes a message change here (store.UndoChange), tells the clients what it put back,
+// and notes it in the journal as a change given up. The later changes queued for the message go
+// on from where it is back, in this run too.
+func (r *runner) giveUp(p store.PendingAction) error {
+	st, target := r.s.store, p.Action.Target()
+	threads, err := st.ThreadsLeaving(r.ctx, []model.MessageID{target})
+	if err != nil {
+		return storeErr(err)
+	}
+	u, err := st.UndoChange(r.ctx, p)
+	if errors.Is(err, store.ErrNoSuchAction) {
+		// Taken out of the queue meanwhile: nothing to undo.
+		return nil
+	}
+	if err != nil {
+		return storeErr(err)
+	}
+	if u.Requeued != 0 {
+		// As the store re-queued them: the later changes go from where the message is back, in
+		// this run too.
+		for i := range r.queue {
+			later := &r.queue[i]
+			if later.ID > p.ID && later.Action.Target() == target && later.SourceFolder == u.Requeued {
+				later.SourceFolder, later.SourceUID = u.RequeuedTo, u.RequeuedUID
+			}
+		}
+	}
+	id := []model.MessageID{target}
+	switch {
+	case u.Dropped:
+		r.s.tell(Change{Folder: u.From, Removed: id, Threads: threads})
+	case u.From != 0:
+		r.s.tell(Change{Folder: u.From, Removed: id, Threads: threads})
+		r.s.tell(Change{Folder: u.Folder, Added: id})
+	case u.Changed:
+		r.s.tell(Change{Folder: u.Folder, Changed: id})
+	}
+	// A move undone leaves its message in that folder on the server: a delete of the folder is
+	// refused, so the message never goes with it.
+	if p.SourceFolder != 0 && p.Action.Kind != model.ActionSetRead && p.Action.Kind != model.ActionSetFlagged {
+		if r.givenUpIn == nil {
+			r.givenUpIn = map[model.FolderID]bool{}
+		}
+		r.givenUpIn[p.SourceFolder] = true
+	}
+	r.noteGivenUp(ErrActionAbandoned)
+	return nil
+}
+
+// noteGivenUp notes a change given up in the journal, by its code and class: the message's or the
+// folder's, never a failure of the account's sync.
+func (r *runner) noteGivenUp(se *SyncError) {
+	if r.s.journal != nil {
+		r.s.journal.NoteSync(r.account.ID, AreaMail, se.Code(), failure.Of(se))
+	}
+}
+
+// holdSend claims a send for the run while it goes, so it is not taken back meanwhile
+// (DiscardSend); gone when it is being taken back, or was: its change claimed by another, or no
+// longer queued. release lets go of the claim, none for a change that is not a send or a claim the
+// run was handed (sendApart's, let go there).
+func (r *runner) holdSend(p store.PendingAction) (release func(), gone bool) {
+	release = func() {}
+	lock := r.s.lock
+	if p.Action.Kind != model.ActionSend || lock == nil {
+		return release, false
+	}
+	if !r.ownClaims[p.ID] {
+		if !lock.Claim(p.ID) {
+			return release, true
+		}
+		release = func() { lock.Unclaim(p.ID) }
+	}
+	if _, err := r.s.store.PendingAction(r.ctx, p.ID); errors.Is(err, store.ErrNoSuchAction) {
+		release()
+		return func() {}, true
+	}
+	return release, false
 }
 
 // sendsHere is whether the run sends p itself now: not when another has it under way outside the
@@ -823,9 +1074,16 @@ func stops(err error) bool {
 }
 
 // refusesSend is whether p is a send its failure refuses for good, as a server's refusal is: no
-// try would mend it, so the draft stays, marked with why, until the owner sends it again.
+// try would mend it, so the draft stays, marked with why, until the owner sends it again. A
+// failure that is the owner's to settle refuses the send too (an organization blocking the
+// mailbox's mail); one that waits for a sign-in keeps it queued, and so does the submission
+// server's setup (sendSetupFault), which holds the sending and says nothing of the message.
 func refusesSend(p store.PendingAction, err error) bool {
-	return p.Action.Kind == model.ActionSend && !stops(err) && !asSync(err).Retryable()
+	if p.Action.Kind != model.ActionSend || stops(err) || sendSetupFault(p, err) {
+		return false
+	}
+	class := failure.Of(err)
+	return class == model.FailureRefused || class == model.FailureOwner
 }
 
 // failedSend is why a send that failed for good is not sent.
@@ -864,9 +1122,7 @@ func (r *runner) missed(p store.PendingAction) error {
 			}
 			r.givenUpIn[p.SourceFolder] = true
 		}
-		if r.abandoned == nil {
-			r.abandoned = &SyncError{Kind: KindActionAbandoned}
-		}
+		r.noteGivenUp(ErrActionAbandoned)
 		return nil
 	}
 	r.blocked[target] = true

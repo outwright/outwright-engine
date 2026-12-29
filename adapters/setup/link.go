@@ -62,6 +62,10 @@ func Listen(address string) (*Listener, error) {
 	return &Listener{ln: ln, port: addr.Port, quiet: QuietFor, after: time.After}, nil
 }
 
+// TimeWith has after make the listener's timers (the code's life, a connection's silence) in place
+// of time.After: a test runs them out by hand.
+func (l *Listener) TimeWith(after func(time.Duration) <-chan time.Time) { l.after = after }
+
 // Port is the port it listens on.
 func (l *Listener) Port() int { return l.port }
 

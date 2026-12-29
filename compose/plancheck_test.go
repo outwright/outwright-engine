@@ -325,13 +325,13 @@ func (c recordingConn) IsValid() bool {
 
 // smallTables are the store's tables that stay small whatever the mailbox, each bounded by what
 // the owner sets up (accounts and their conversations' fill, folders and theirs, calendars, books,
-// subscriptions, the senders whose pictures load): a scan or a sort of one is a page or a few. Every other table of ours grows
+// subscriptions, the senders whose pictures load, the blocked senders and their queued changes and path): a scan or a sort of one is a page or a few. Every other table of ours grows
 // with the mail, the calendars or the contacts.
 var smallTables = map[string]bool{
-	"folder": true, "account": true, "account_leaving": true, "account_setting": true, "setting": true,
+	"folder": true, "account": true, "account_leaving": true, "account_off": true, "account_setting": true, "setting": true,
 	"schema_migrations": true, "address_book": true, "calendar": true, "calendar_meta": true,
 	"calendar_subscription": true, "picture_sender": true, "folder_refusal": true, "conversation_fill": true,
-	"conversation_filled": true, "store_fill": true,
+	"conversation_filled": true, "store_fill": true, "blocked_sender": true, "blocked_change": true, "block_path": true,
 }
 
 // walkedToALimit are tables that grow with the owner's own records rather than with their mail
@@ -661,21 +661,21 @@ func (p *planner) withStatistics(t testing.TB) {
 	}
 }
 
-// fault is a statement whose plan is more than a page.
-type fault struct {
+// badPlan is a statement whose plan is more than a page.
+type badPlan struct {
 	method, query, why, stats string
 }
 
-func (p *planner) check(statements []statement, stats string) []fault {
-	var out []fault
+func (p *planner) check(statements []statement, stats string) []badPlan {
+	var out []badPlan
 	for _, s := range statements {
 		plan, err := p.explain(s)
 		if err != nil {
-			out = append(out, fault{method: s.method, query: s.query, why: "cannot be explained: " + err.Error(), stats: stats})
+			out = append(out, badPlan{method: s.method, query: s.query, why: "cannot be explained: " + err.Error(), stats: stats})
 			continue
 		}
 		for _, why := range planFaults(s.query, plan, p.tables) {
-			out = append(out, fault{method: s.method, query: s.query, why: why, stats: stats})
+			out = append(out, badPlan{method: s.method, query: s.query, why: why, stats: stats})
 		}
 	}
 	return out
@@ -771,6 +771,9 @@ func generateInto(path string, o storegen.Options) error {
 // It runs on the build that ships, whose store has a sealer (with a few messages kept encrypted,
 // found by their fingerprints), and on the open build's, which has none.
 func TestEveryReadPlanIsAPage(t *testing.T) {
+	if raceDetector {
+		t.Skip("the plans are the same under the race detector, and nothing here runs at once")
+	}
 	recordedDriverRegistered(t)
 	path := generatedStore(t, storegen.Options{Seed: 7, Messages: 2500, Accounts: 3, BodiesShare: 0.3})
 	// Each build checks a copy of its own with a recorder of its own, so the two run side by side.
@@ -871,7 +874,7 @@ func everyReadPlanIsAPage(t *testing.T, path string, sealer store.Sealer) {
 	p.withStatistics(t)
 	faults = append(faults, p.check(statements, "with statistics")...)
 
-	byMethod := map[string][]fault{}
+	byMethod := map[string][]badPlan{}
 	for _, f := range faults {
 		byMethod[f.method] = append(byMethod[f.method], f)
 	}

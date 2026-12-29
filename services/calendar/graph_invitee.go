@@ -10,12 +10,12 @@ import (
 	"github.com/outwright/outwright-engine/model"
 )
 
-// The invitee's edits of a Graph event: answers and the own reminder
+// The invitee's edits of a Graph event: answers, the own reminder and forwards
 // (GraphCalendarSyncer+Invitee.swift). Graph answers the organiser itself, so no reply mail is
 // written here. Both are the invitee's own and go without If-Match, so an organiser's change since
 // does not stop them.
 
-// applyInvitee sends an answer through Graph's action for it, or the own reminder.
+// applyInvitee sends an answer through Graph's action for it, the own reminder, or a forward.
 func (s *GraphSyncer) applyInvitee(ctx context.Context, edit model.EventEdit, target *graphTarget, local model.EventSeries, client *graph.Client) error {
 	answer, answerable := graphAnswerOf(edit.Response)
 	if edit.Kind == model.EditRespond && !answerable {
@@ -41,9 +41,23 @@ func (s *GraphSyncer) applyInvitee(ctx context.Context, edit model.EventEdit, ta
 		if sends {
 			comment = edit.Comment
 		}
-		if err := client.Respond(ctx, id, answer, sends, comment); err != nil {
+		var proposed *graph.TimeSlot
+		if p := edit.Proposal; p != nil && sends {
+			start, okStart := p.Start.Instant(s.cfg.Zone(), nil)
+			end, okEnd := p.End.Instant(s.cfg.Zone(), nil)
+			if okStart && okEnd {
+				proposed = &graph.TimeSlot{Start: start, End: end}
+			}
+			if comment == "" {
+				comment = p.Note
+			}
+		}
+		if err := client.Respond(ctx, id, answer, sends, comment, proposed); err != nil {
 			return graphErr(err)
 		}
+	case model.EditForward:
+		// Exchange sends it and tells the organiser; the event itself does not change.
+		return graphErr(client.ForwardEvent(ctx, id, edit.To, edit.Comment))
 	case model.EditOwnReminder:
 		body := map[string]any{"isReminderOn": edit.Reminder != nil}
 		if edit.Reminder != nil {

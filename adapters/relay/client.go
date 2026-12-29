@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -17,10 +18,14 @@ import (
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/httpx"
+	"github.com/outwright/outwright-engine/adapters/lineconn"
 )
 
 // maxResponse caps every answer the relay gives.
 const maxResponse = 64 * 1024
+
+// SecretHeader carries the device's secret; Authorization is the app's own proof's.
+const SecretHeader = "X-Device-Secret"
 
 // Environment is which APNs host the relay uses for the device.
 type Environment string
@@ -46,11 +51,11 @@ type Subscription struct {
 // Client is the relay's HTTPS API (Base is its …/v1). Plain http goes only to loopback, for tests.
 type Client struct {
 	Base *url.URL
+	// HTTP sends the requests; its transport proves the app to the relay (compose.Options.RelayAuth).
 	HTTP *http.Client
-}
-
-type challengeAnswer struct {
-	Challenge string `json:"challenge"`
+	// MaxAnswer is the longest answer read; zero is 64 KiB. Only tests set it, to cross it with
+	// little data.
+	MaxAnswer int64
 }
 
 type subscribeAnswer struct {
@@ -58,23 +63,9 @@ type subscribeAnswer struct {
 	PushURL        string `json:"pushURL"`
 }
 
-// Challenge is a fresh challenge for an attestation or an assertion.
-func (c *Client) Challenge(ctx context.Context) (string, error) {
-	_, data, err := c.send(ctx, "GET", "challenge", nil, "", 200)
-	if err != nil {
-		return "", err
-	}
-	var a challengeAnswer
-	if err := decode(data, &a); err != nil {
-		return "", err
-	}
-	return a.Challenge, nil
-}
-
-// RegisterDevice registers the device with its attestation of challenge and its APNs token.
-func (c *Client) RegisterDevice(ctx context.Context, keyID string, attestation []byte, challenge string, token []byte, env Environment) (Device, error) {
-	body := map[string]string{"keyId": keyID, "attestation": base64.StdEncoding.EncodeToString(attestation),
-		"challenge": challenge, "token": hex.EncodeToString(token), "environment": string(env)}
+// RegisterDevice registers the device with its APNs token.
+func (c *Client) RegisterDevice(ctx context.Context, token []byte, env Environment) (Device, error) {
+	body := map[string]string{"token": hex.EncodeToString(token), "environment": string(env)}
 	_, data, err := c.send(ctx, "POST", "devices", body, "", 201)
 	if err != nil {
 		return Device{}, err
@@ -109,10 +100,9 @@ func (c *Client) RemoveDevice(ctx context.Context, d Device) error {
 	return err
 }
 
-// Subscribe makes a subscription for the device, with its assertion of challenge.
-func (c *Client) Subscribe(ctx context.Context, challenge string, assertion []byte, d Device) (Subscription, error) {
-	body := map[string]string{"challenge": challenge, "assertion": base64.StdEncoding.EncodeToString(assertion)}
-	_, data, err := c.send(ctx, "POST", "subscriptions", body, d.Secret, 201)
+// Subscribe makes a subscription for the device.
+func (c *Client) Subscribe(ctx context.Context, d Device) (Subscription, error) {
+	_, data, err := c.send(ctx, "POST", "subscriptions", struct{}{}, d.Secret, 201)
 	if err != nil {
 		return Subscription{}, err
 	}
@@ -181,11 +171,11 @@ func (c *Client) Unsubscribe(ctx context.Context, s Subscription, d Device) erro
 
 // DeviceCall is a device-authenticated call to path (segments only, no query) under the base, for
 // a push method's own routes: the status and body whatever the status. A path with anything but
-// base64url segments is ErrMalformed, and nothing is sent.
+// base64url segments is ErrNotSent, and nothing is sent.
 func (c *Client) DeviceCall(ctx context.Context, d Device, method, path string, body []byte) (int, []byte, error) {
 	segments := strings.Split(path, "/")
 	if path == "" || len(segments) > 8 {
-		return 0, nil, ErrMalformed
+		return 0, nil, ErrNotSent
 	}
 	for _, s := range segments {
 		if _, err := segment(s); err != nil {
@@ -200,7 +190,7 @@ func (c *Client) send(ctx context.Context, method, path string, body any, secret
 	if body != nil {
 		var err error
 		if raw, err = json.Marshal(body); err != nil {
-			return 0, nil, ErrMalformed
+			return 0, nil, ErrNotSent
 		}
 	}
 	status, data, err := c.exchange(ctx, method, path, raw, secret)
@@ -218,7 +208,7 @@ func (c *Client) send(ctx context.Context, method, path string, body any, secret
 	case 429:
 		return 0, nil, ErrRateLimited
 	case 403:
-		return 0, nil, ErrAttest
+		return 0, nil, ErrRefused
 	}
 	return 0, nil, &HTTPError{Status: status}
 }
@@ -236,11 +226,11 @@ func (c *Client) exchange(ctx context.Context, method, path string, body []byte,
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target.String(), reader)
 	if err != nil {
-		return 0, nil, ErrMalformed
+		return 0, nil, ErrNotSent
 	}
 	req.Header.Set("Accept", "application/json")
 	if secret != "" {
-		req.Header.Set("Authorization", "Bearer "+secret)
+		req.Header.Set(SecretHeader, lineconn.Clean(secret))
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -250,17 +240,34 @@ func (c *Client) exchange(ctx context.Context, method, path string, body []byte,
 		if errors.Is(err, context.DeadlineExceeded) {
 			return 0, nil, ErrTimeout
 		}
-		return 0, nil, ErrTransport
+		return 0, nil, transport(err)
 	}
 	defer resp.Body.Close()
-	data, err := httpx.ReadCapped(resp, maxResponse)
+	// A 401 with the DPoP challenge refuses the app, not the device, whose own 401 has none.
+	if scheme, _, _ := strings.Cut(resp.Header.Get("WWW-Authenticate"), " "); resp.StatusCode == 401 && strings.EqualFold(scheme, "DPoP") {
+		return 0, nil, ErrRefused
+	}
+	limit := int64(maxResponse)
+	if c.MaxAnswer > 0 {
+		limit = c.MaxAnswer
+	}
+	data, err := httpx.ReadCapped(resp, limit)
 	switch {
 	case errors.Is(err, httpx.ErrTooLarge):
 		return 0, nil, ErrMalformed
 	case err != nil:
-		return 0, nil, ErrTransport
+		return 0, nil, transport(err)
 	}
 	return resp.StatusCode, data, nil
+}
+
+// transport is ErrTransport carrying the network's cause; a url.Error gives only its cause, so
+// the address asked (its path names a device or subscription) stays out of the text.
+func transport(err error) error {
+	if u, ok := errors.AsType[*url.Error](err); ok {
+		err = u.Err
+	}
+	return fmt.Errorf("%w: %w", ErrTransport, err)
 }
 
 func decode(data []byte, v any) error {
@@ -273,11 +280,11 @@ func decode(data []byte, v any) error {
 // segment is an id from the relay put into a path as one segment only.
 func segment(id string) (string, error) {
 	if id == "" {
-		return "", ErrMalformed
+		return "", ErrNotSent
 	}
 	for _, r := range id {
 		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
-			return "", ErrMalformed
+			return "", ErrNotSent
 		}
 	}
 	return id, nil

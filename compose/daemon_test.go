@@ -19,6 +19,9 @@ import (
 type caught struct {
 	events []protocol.Event
 	sticky map[string]protocol.Event
+	// toApps is what was broadcast to the apps alone; appHere is whether an app is connected.
+	toApps  []protocol.Event
+	appHere bool
 }
 
 func (c *caught) Broadcast(e protocol.Event) { c.events = append(c.events, e) }
@@ -32,6 +35,13 @@ func (c *caught) BroadcastSticky(key string, e protocol.Event) {
 }
 
 func (c *caught) DropSticky(key string) { delete(c.sticky, key) }
+
+func (c *caught) BroadcastToApps(e protocol.Event) bool {
+	if c.appHere {
+		c.toApps = append(c.toApps, e)
+	}
+	return c.appHere
+}
 
 // The coordinator's events reach the clients as protocol.md's mail and sync broadcasts: ids as
 // opaque wire text, counts and states, never content; the sync state is kept for clients that
@@ -215,6 +225,12 @@ func (c *lockedCaught) DropSticky(key string) {
 	c.caught.DropSticky(key)
 }
 
+func (c *lockedCaught) BroadcastToApps(e protocol.Event) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.caught.BroadcastToApps(e)
+}
+
 // mailPayloads is every mail broadcast so far.
 func (c *lockedCaught) mailPayloads() []map[string]any {
 	c.mu.Lock()
@@ -317,5 +333,23 @@ func TestAheadMailBroadcastsJoinedPerFolder(t *testing.T) {
 	got = b.mailPayloads()
 	if changed, _ := got[len(got)-1]["changed"].([]any); len(got) != 5 || len(changed) != 2 {
 		t.Errorf("after the owner's change, fetching ahead's told %v, want one broadcast of both", got[4:])
+	}
+}
+
+// A fault is told to the apps alone, and the fault service is told whether one received it, so
+// that a fault no app received is held and not silenced for the hour.
+func TestFaultGoesToTheApps(t *testing.T) {
+	b := &caught{}
+	e := &mailEvents{}
+	if e.Fault("a.b", "x") {
+		t.Fatal("received with no server")
+	}
+	e.to = b
+	if e.Fault("a.b", "x") || len(b.events) != 0 {
+		t.Fatalf("received with no app connected: %+v", b.events)
+	}
+	b.appHere = true
+	if !e.Fault("a.b", "x") || len(b.toApps) != 1 || b.toApps[0].Type != protocol.TypeFault || len(b.events) != 0 {
+		t.Fatalf("an app is told, and nobody else: %+v %+v", b.toApps, b.events)
 	}
 }

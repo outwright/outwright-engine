@@ -30,7 +30,7 @@ type RemoteEvent struct {
 // RemoteEventETags is href to ETag of every calendar object of the calendar the server has (not
 // one only created here).
 func (s *Store) RemoteEventETags(ctx context.Context, cal model.CalendarID) (map[string]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT href, etag FROM event WHERE calendar = ? AND href IS NOT NULL LIMIT ?`, int64(cal), maxRows*10)
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT href, etag FROM event WHERE calendar = ? AND href IS NOT NULL LIMIT ?`, int64(cal), maxRows*10)
 	if err != nil {
 		return nil, wrap("remote event tags", err)
 	}
@@ -153,7 +153,7 @@ type SkippedEvent struct {
 
 // SkippedEvents is href to what was skipped of the calendar's objects.
 func (s *Store) SkippedEvents(ctx context.Context, cal model.CalendarID) (map[string]SkippedEvent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT href, etag, refused FROM event_skipped WHERE calendar = ? LIMIT ?`, int64(cal), maxRows*10)
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT href, etag, refused FROM event_skipped WHERE calendar = ? LIMIT ?`, int64(cal), maxRows*10)
 	if err != nil {
 		return nil, wrap("skipped events", err)
 	}
@@ -196,7 +196,7 @@ func (s *Store) RemoveSkippedEvents(ctx context.Context, cal model.CalendarID, h
 // cap): they are not shown.
 func (s *Store) RefusedEventCount(ctx context.Context, cal model.CalendarID) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM event_skipped WHERE calendar = ? AND refused = 1`, int64(cal)).Scan(&n)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT count(*) FROM event_skipped WHERE calendar = ? AND refused = 1`, int64(cal)).Scan(&n)
 	return n, wrap("refused event count", err)
 }
 
@@ -263,9 +263,19 @@ func applyEdit(e model.EventEdit, s model.EventSeries, own []string) (model.Even
 		}), true
 	case model.EditGuestAnswer:
 		next := changing(s, e.Scope, false, func(d model.EventDetails) model.EventDetails {
+			if e.Joins && !slices.ContainsFunc(d.Attendees, func(a model.Attendee) bool { return strings.EqualFold(a.Email, e.Email) }) {
+				d.Attendees = append(slices.Clone(d.Attendees), model.Attendee{Email: e.Email, Response: model.ResponseNeedsAction})
+			}
 			return model.Answering(d, e.Response, []string{e.Email})
 		})
 		if e.Scope.Occurrence == nil {
+			// Someone joining joins every occurrence, as the writer adds them to each VEVENT.
+			for i := range next.Overrides {
+				d := &next.Overrides[i].Details
+				if e.Joins && !slices.ContainsFunc(d.Attendees, func(a model.Attendee) bool { return strings.EqualFold(a.Email, e.Email) }) {
+					d.Attendees = append(slices.Clone(d.Attendees), model.Attendee{Email: e.Email, Response: model.ResponseNeedsAction})
+				}
+			}
 			// A series answer holds for the occurrences the guest has not answered on their own.
 			for i := range next.Overrides {
 				if slices.ContainsFunc(next.Overrides[i].Details.Attendees, func(a model.Attendee) bool {
@@ -452,6 +462,13 @@ func (s *Store) UpdateEvent(ctx context.Context, id model.EventID, d model.Event
 	return s.edit(ctx, id, model.EventEdit{Kind: model.EditUpdate, Details: &d, Rule: rule, Scope: scope})
 }
 
+// UpdateEventWithNote is UpdateEvent of the owner's meeting with a note for the guests it adds
+// (a forward of the owner's own event): their invitation mail carries it.
+func (s *Store) UpdateEventWithNote(ctx context.Context, id model.EventID, d model.EventDetails, rule *model.RecurrenceRule,
+	scope model.EditScope, note string) error {
+	return s.edit(ctx, id, model.EventEdit{Kind: model.EditUpdate, Details: &d, Rule: rule, Scope: scope, Comment: model.EditComment(note)})
+}
+
 // DeleteEvent deletes the event, hidden until the delete is sent, or one occurrence, left out of
 // the series.
 func (s *Store) DeleteEvent(ctx context.Context, id model.EventID, scope model.EditScope) error {
@@ -490,6 +507,9 @@ func queueEdit(ctx context.Context, tx execer, r eventRow, series model.EventSer
 	switch {
 	case e.Kind == model.EditRespond:
 		if err := clearFailedReply(ctx, tx, r.id, &e.Scope); err != nil {
+			return err
+		}
+		if err := keepOwnProposal(ctx, tx, r, e); err != nil {
 			return err
 		}
 		if err := clearServerReplied(ctx, tx, r.id, e.Scope); err != nil {
@@ -542,7 +562,7 @@ func (s *Store) DropEventChange(ctx context.Context, id model.EventID, revision 
 // never had.
 func (s *Store) ServerEvent(ctx context.Context, id model.EventID) ([]byte, error) {
 	var ics []byte
-	err := s.db.QueryRowContext(ctx, `SELECT ics FROM event WHERE id = ?`, int64(id)).Scan(&ics)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT ics FROM event WHERE id = ?`, int64(id)).Scan(&ics)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

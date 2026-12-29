@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -16,11 +18,14 @@ import (
 	"github.com/outwright/outwright-engine/adapters/dav"
 	"github.com/outwright/outwright-engine/adapters/graph"
 	"github.com/outwright/outwright-engine/adapters/imap"
+	"github.com/outwright/outwright-engine/adapters/jmap"
+	"github.com/outwright/outwright-engine/adapters/oauth"
 	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/adapters/smtp"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/accounts"
 	"github.com/outwright/outwright-engine/services/activity"
+	"github.com/outwright/outwright-engine/services/failure"
 	"github.com/outwright/outwright-engine/store"
 )
 
@@ -42,8 +47,8 @@ const (
 	// account at once. Each account's finds are told as it answers, so a slow one holds back no
 	// other's; the limit only ends the wait for a server that stopped answering (#170).
 	SearchLimit = 60 * time.Second
-	// journalRepeat is how long a failure the same as the last one noted waits before it is
-	// noted again.
+	// journalRepeat is how long a failure the same as the last one logged waits before it is
+	// logged again (logFailure).
 	journalRepeat = 15 * time.Minute
 )
 
@@ -79,12 +84,15 @@ type Events interface {
 	MailAhead(account model.AccountID, folder model.FolderID, changed, threads []model.MessageID, unread int)
 	// Gone is an account no longer synced: nothing more is told of it.
 	Gone(account model.AccountID)
+	// Blocked is the account's blocked senders changed behind the owner (a flush brought in the
+	// server's list): a list of them is read again.
+	Blocked(account model.AccountID)
 }
 
-// SyncJournal is where each sync of an account is noted, by kind ("mail") and code ("" when it
-// worked).
+// SyncJournal is where each sync of an account is noted, by kind ("mail"), code ("" when it
+// worked) and its failure's class (failure.Of).
 type SyncJournal interface {
-	NoteSync(account model.AccountID, kind string, code string)
+	NoteSync(account model.AccountID, kind string, code string, class model.FailureClass)
 }
 
 // CoordinatorConfig is what a Coordinator works with. Zero durations are the package's defaults.
@@ -97,8 +105,13 @@ type CoordinatorConfig struct {
 	Journal     Journal
 	SyncJournal SyncJournal
 	Now         func() time.Time
-	IdleTimeout time.Duration
-	ActionDelay time.Duration
+	// OneClick is the client a one-click unsubscribe POSTs through; nil is oneclick.Client().
+	OneClick *http.Client
+	// AutoRepliesChanged tells clients an account's automatic replies changed behind the owner (a
+	// read from its server, a period's end); nil tells nobody.
+	AutoRepliesChanged func(model.AccountID)
+	IdleTimeout        time.Duration
+	ActionDelay        time.Duration
 	// BackoffMin and BackoffMax bound a failed watch's wait before it tries again.
 	BackoffMin, BackoffMax time.Duration
 	PollInterval           time.Duration
@@ -116,6 +129,8 @@ type CoordinatorConfig struct {
 	// idleTimer, when set (by tests), starts each IMAP IDLE's timers in place of time.AfterFunc
 	// (Config.idleTimer).
 	idleTimer func(d time.Duration, f func()) (stop func() bool)
+	// waits are the IMAP servers' pauses (Config.waits).
+	waits *retry.Waits
 	// aheadTimer, when set (by tests), starts the wait after which fetching ahead a server paused
 	// starts again, in place of time.AfterFunc.
 	aheadTimer func(d time.Duration, f func()) (stop func() bool)
@@ -131,6 +146,9 @@ type CoordinatorConfig struct {
 	Companion Companion
 	// ClockInterval is how often the companion looks at the clock once started.
 	ClockInterval time.Duration
+	// After, when set (by tests), starts the coordinator's waits of each kind in place of
+	// time.After: the test fires them by hand.
+	After func(kind Pace, d time.Duration) <-chan time.Time
 	// Protections are the build's ways of protecting mail, asked when mail is opened, indexed,
 	// written, saved and sent; nil is none (the open build).
 	Protections *Protections
@@ -143,6 +161,19 @@ type CoordinatorConfig struct {
 	// Budget is how many connections each IMAP account may have open: PhoneBudget for an engine
 	// linked in a phone app; zero is DaemonBudget.
 	Budget Budget
+	// SievePort is where an account's ManageSieve listens on its IMAP host; nil is ManageSievePort.
+	SievePort func(model.Account) uint16
+	// Reserved are the names of folders the build keeps for itself at the top of a mailbox: a
+	// folder so named (case aside) is never listed, over any protocol. Nil reserves none.
+	Reserved []string
+	// AfterRefresh are run, each in turn, for every account a refresh (RefreshAll,
+	// RefreshAccounts with mail) brought in step, once it is done; nil runs none.
+	AfterRefresh []func(context.Context, model.AccountID)
+	// batch and batchPiece, when set (by tests), are every syncer's (Config's); zero is the usual.
+	batch, batchPiece int
+	// shape, when set (by tests), changes every syncer's Config as it is made: the seams a test sets
+	// beside batch (indexPage, jmapWindow, renumberPage and the like).
+	shape func(*Config)
 }
 
 // OlderMail is what a look for older mail found.
@@ -174,10 +205,12 @@ func InFolder(f model.FolderID) Scope { return Scope{folder: f} }
 // after each change, bodies, older mail and server search on request. What each account last
 // failed with is kept, and told through Events when it changes.
 type Coordinator struct {
-	cfg  CoordinatorConfig
-	log  *slog.Logger
-	wg   sync.WaitGroup
-	poke chan struct{}
+	cfg CoordinatorConfig
+	// unsubscribing is the turn unsubscribes take, so a list is left once however many ask.
+	unsubscribing sync.Mutex
+	log           *slog.Logger
+	wg            sync.WaitGroup
+	poke          chan struct{}
 	// opened keeps the last messages read whole (whole).
 	opened openedCache
 	// attachedRead keeps the last attached messages read (attached).
@@ -212,6 +245,9 @@ type Coordinator struct {
 	lastErrors map[model.AccountID]*SyncError
 	// unreachable counts the failures to reach each account's servers in a row.
 	unreachable map[model.AccountID]int
+	// comingBack is the accounts whose sync a server still asked to wait past the client\'s own
+	// tries, each with a goroutine syncing it again (comeBack); they are not told as synced.
+	comingBack map[model.AccountID]bool
 	// tellMu orders the sync states told, so the last told is the last decided.
 	tellMu sync.Mutex
 	// told is each account's state and pending count as last told.
@@ -226,11 +262,17 @@ type Coordinator struct {
 	// looked is each account's folders synced in this process, by the UIDVALIDITY they were
 	// synced under: until then a folder's mail is there to be seen, not added.
 	looked map[model.AccountID]map[model.FolderID]uint32
-	// journaled is each account's last sync note and when.
-	journaled map[model.AccountID]note
+	// failLogged is each account's part's last failure logged and when (logFailure);
+	// failedInRow counts each account's failures since it last synced; begunAt is when each
+	// account's turns now running began.
+	failLogged  map[logKey]note
+	failedInRow map[model.AccountID]int
+	begunAt     map[model.AccountID]time.Time
 	// kicks is the latest cue to send each account's queue; an earlier one that wakes finds
 	// itself replaced and leaves the sending to it.
 	kicks map[model.AccountID]int
+	// wakes is each account's earliest held send's release time a wait is set for (wakeHeld).
+	wakes map[model.AccountID]time.Time
 	// behind is the accounts whose calendars are being synced for being behind the server's
 	// (calendarsBehind).
 	behind map[model.AccountID]bool
@@ -252,6 +294,9 @@ type Coordinator struct {
 	countMu sync.RWMutex
 	// unfitPauses is how many times in a row each account paused for unfit mail.
 	unfitPauses map[model.AccountID]int
+	// sendHolds are each account's sending held for the owner (sendHold), kept across its
+	// syncers and lifted when the owner acts.
+	sendHolds map[model.AccountID]*sendHold
 	// metered: the system said the connection is metered (SetMetered).
 	metered bool
 	// aheadPaused is until when each account's bodies are not fetched ahead, after a pass the
@@ -265,11 +310,18 @@ type Coordinator struct {
 	// aheadSignIn is each account whose server refused its sign-in while fetching ahead: nothing is
 	// fetched ahead, nor tried again on a timer, until a sync of it goes through.
 	aheadSignIn map[model.AccountID]bool
-	// signInHeld is each account whose server refused its sign-in: the watch, the poll and the
-	// background passes ask it nothing until the owner acts (AccountsChanged) or a sync of it goes
-	// through, when its channel is closed. Signing in again and again with what the server refused
-	// can get the account or the address blocked (fail2ban, Microsoft's lockout).
-	signInHeld map[model.AccountID]chan struct{}
+	// holds is each account whose mail waits for the owner (holdOf): its server refused its
+	// sign-in, its organization blocks its mail, or it cannot be reached safely. The watch, the
+	// poll and the background passes ask it nothing until the owner acts (AccountsChanged) or a
+	// sync of it goes through, when its hold is lifted. Signing in again and again with what the
+	// server refused can get the account or the address blocked (fail2ban, Microsoft's lockout),
+	// and asking again what only the owner can settle changes nothing.
+	holds map[model.AccountID]*mailHold
+	// acted counts, per account, the owner's acts on it (AccountsChanged) and the holds lifted by a
+	// sync that went through: a refusal ending a turn begun before the count moved (turn) was tried
+	// with what has since been put right, so it holds nothing (end). A sync that lifts nothing
+	// counts nothing, so a refusal met beside a session still signed in holds as ever.
+	acted map[model.AccountID]uint64
 	// aheadNoted is each account whose fetching ahead was noted as going through this run, since
 	// its last failure noted (resumeAhead).
 	aheadNoted map[model.AccountID]bool
@@ -280,6 +332,11 @@ type Coordinator struct {
 	// afterDecide, when set (by tests), runs after each decision of the accounts' protocols
 	// (decideProtocols) has asked what it asks.
 	afterDecide func()
+	// reconciled counts the times the syncers were brought in step with the store's accounts.
+	reconciled uint64
+	// afterAccountsRead, when set (by tests), runs in current once the store's accounts are read,
+	// before the syncers are brought in step with them.
+	afterAccountsRead func(context.Context)
 	// backoff, when set (by tests), is the wait of a failed watch before it tries again, in place
 	// of a timer: a test sees each wait asked for and ends it by hand.
 	backoff func(time.Duration) <-chan time.Time
@@ -308,6 +365,10 @@ type Coordinator struct {
 	// remailed is the accounts pointed at another mailbox since AccountsChanged last decided them:
 	// each is decided as at an add.
 	remailed map[model.AccountID]bool
+	// blocks is the accounts' blocked senders.
+	blocks *Blocks
+	// autoReplies is the accounts' automatic replies.
+	autoReplies *AutoReplies
 }
 
 type entry struct {
@@ -352,21 +413,25 @@ func NewCoordinator(c CoordinatorConfig) *Coordinator {
 		log = slog.New(slog.DiscardHandler)
 	}
 	stopped, stopAll := context.WithCancel(context.Background())
-	return &Coordinator{
+	c2 := &Coordinator{
 		cfg: c, log: log, poke: make(chan struct{}, 1), stopped: stopped, stopAll: stopAll,
 		entries: map[model.AccountID]*entry{}, lastErrors: map[model.AccountID]*SyncError{},
-		unreachable: map[model.AccountID]int{}, told: map[model.AccountID]told{}, syncedAt: map[model.AccountID]time.Time{},
+		unreachable: map[model.AccountID]int{}, comingBack: map[model.AccountID]bool{}, told: map[model.AccountID]told{}, syncedAt: map[model.AccountID]time.Time{},
 		settled: map[model.AccountID]string{}, turns: map[model.AccountID]int{}, looked: map[model.AccountID]map[model.FolderID]uint32{},
-		journaled: map[model.AccountID]note{}, kicks: map[model.AccountID]int{}, behind: map[model.AccountID]bool{},
+		failLogged: map[logKey]note{}, failedInRow: map[model.AccountID]int{},
+		begunAt: map[model.AccountID]time.Time{}, kicks: map[model.AccountID]int{}, wakes: map[model.AccountID]time.Time{}, behind: map[model.AccountID]bool{},
 		prefetching: map[model.AccountID]bool{}, prefetchAgain: map[model.AccountID]bool{},
 		refused: map[model.AccountID]map[model.MessageID]time.Time{}, aheadPaused: map[model.AccountID]time.Time{},
-		aheadRestart: map[model.AccountID]func() bool{}, aheadBackoff: &retry.Waits{Jitter: c.aheadJitter, Now: c.Now}, aheadSignIn: map[model.AccountID]bool{}, signInHeld: map[model.AccountID]chan struct{}{}, aheadNoted: map[model.AccountID]bool{}, aheadTurns: map[string]chan struct{}{},
-		unfitPauses: map[model.AccountID]int{}, shown: map[model.AccountID]model.FolderID{},
+		aheadRestart: map[model.AccountID]func() bool{}, aheadBackoff: &retry.Waits{Jitter: c.aheadJitter, Now: c.Now}, aheadSignIn: map[model.AccountID]bool{}, holds: map[model.AccountID]*mailHold{}, acted: map[model.AccountID]uint64{}, aheadNoted: map[model.AccountID]bool{}, aheadTurns: map[string]chan struct{}{},
+		unfitPauses: map[model.AccountID]int{}, sendHolds: map[model.AccountID]*sendHold{}, shown: map[model.AccountID]model.FolderID{},
 		shownSynced: map[model.AccountID]time.Time{}, wholeComing: map[model.MessageID]bool{}, listing: map[model.AccountID]int{},
 		yields: map[model.AccountID]chan struct{}{}, aheadSpent: map[model.AccountID]daySpent{},
 		aheadWaits: map[model.AccountID]*activity.Piece{}, refusals: map[model.AccountID]refusalCount{},
 		probed: map[model.AccountID]bool{}, remailed: map[model.AccountID]bool{}, owing: map[int64]bool{},
 	}
+	c2.blocks = newBlocks(c2)
+	c2.autoReplies = newAutoReplies(c2)
+	return c2
 }
 
 // ErrStarted is a second Start.
@@ -405,6 +470,8 @@ func (c *Coordinator) startRun(ctx context.Context) error {
 func (c *Coordinator) runUnder(ctx context.Context) {
 	run, stop := context.WithCancel(ctx)
 	c.run, c.stop = run, stop
+	// The waits of the run before ended with it: a held send met now sets its own.
+	clear(c.wakes)
 	// Under c.mu: a Pause or Stop after this either waits for these or ended the run they start.
 	// The run's connections close when it ends, however far its start got.
 	c.wg.Go(func() {
@@ -452,9 +519,17 @@ func (c *Coordinator) beginRun(run context.Context) {
 	c.wg.Go(func() { c.watchSet(run) })
 	// Decrypted mail is never stored decrypted: what is still held plain, or cannot be opened with
 	// this device's key, is settled behind the sync.
-	c.wg.Go(func() { RunSealing(run, c.cfg.Store, c.cfg.Protections) })
+	c.wg.Go(func() { c.seal(run) })
 	if c.cfg.Companion != nil {
 		c.wg.Go(func() { c.clock(run) })
+	}
+}
+
+// seal runs the sealing job and logs what failed in it, with the step: decrypted mail it could
+// not store encrypted stays plain on disk until the next start.
+func (c *Coordinator) seal(ctx context.Context) {
+	if err := RunSealing(ctx, c.cfg.Store, c.cfg.Protections); err != nil {
+		c.log.Warn("sealing failed", "error", err.Error())
 	}
 }
 
@@ -477,7 +552,7 @@ func (c *Coordinator) wake(run context.Context) {
 	var wg sync.WaitGroup
 	for id, s := range c.current(run) {
 		w, ok := s.(waker)
-		if _, held := c.heldForSignIn(id); !ok || held {
+		if _, held := c.heldFor(id); !ok || held {
 			continue
 		}
 		shown, _ := c.ShownFolder(id)
@@ -492,7 +567,7 @@ func (c *Coordinator) wake(run context.Context) {
 func (c *Coordinator) replay(run context.Context) {
 	syncers := c.current(run)
 	for id := range syncers {
-		if _, held := c.heldForSignIn(id); held {
+		if _, held := c.heldFor(id); held {
 			// Its queue waits for the owner: sending it would sign in with what was refused.
 			delete(syncers, id)
 		}
@@ -592,11 +667,21 @@ func (c *Coordinator) AccountsChanged(ctx context.Context) error {
 		known[id] = true
 	}
 	// The owner acted on the accounts (an edit, a password, a sign-in, a setup brought in): a
-	// refused sign-in is tried again, once.
-	for id := range c.signInHeld {
-		c.releaseSignIn(id)
+	// refused sign-in is tried again, once, and so are calendars and contacts held for theirs.
+	for id := range c.entries {
+		c.acted[id]++
+		c.release(id)
 	}
+	for _, h := range c.sendHolds {
+		h.lift()
+	}
+	held := slices.Collect(maps.Keys(c.entries))
 	c.mu.Unlock()
+	if comp := c.cfg.Companion; comp != nil {
+		for _, id := range held {
+			comp.Release(id)
+		}
+	}
 	added := map[model.AccountID]bool{}
 	for id := range c.current(ctx) {
 		if !known[id] {
@@ -648,6 +733,30 @@ func (c *Coordinator) LastError(id model.AccountID) error {
 	return nil
 }
 
+// Pace is a kind of wait the coordinator makes between two runs of its work.
+type Pace int
+
+const (
+	// PaceAction is ActionDelay, from a change queued to its queue sent.
+	PaceAction Pace = iota
+	// PacePoll is PollInterval, between two refreshes of everything.
+	PacePoll
+	// PaceWatch is WatchInterval, between two passes of the watch set's polling.
+	PaceWatch
+	// PaceClock is ClockInterval, between two looks at the clock.
+	PaceClock
+	// PaceHold is a held send's wait, from its run of the queue to its release time (Undo send).
+	PaceHold
+)
+
+// after fires once the wait of kind k, d long, has passed (CoordinatorConfig.After).
+func (c *Coordinator) after(k Pace, d time.Duration) <-chan time.Time {
+	if c.cfg.After != nil {
+		return c.cfg.After(k, d)
+	}
+	return time.After(d)
+}
+
 // Changed is the cue that a change was queued for the account: its queue is sent ActionDelay
 // from now, with whatever else is queued by then. Before Start it does nothing (Start sends it).
 func (c *Coordinator) Changed(id model.AccountID) {
@@ -665,12 +774,10 @@ func (c *Coordinator) Changed(id model.AccountID) {
 	// Under c.mu: the goroutine that ends the coordinator takes it last, so this never adds to
 	// a WaitGroup already waited out.
 	c.wg.Go(func() {
-		t := time.NewTimer(c.cfg.ActionDelay)
-		defer t.Stop()
 		select {
 		case <-run.Done():
 			return
-		case <-t.C:
+		case <-c.after(PaceAction, c.cfg.ActionDelay):
 		}
 		c.mu.Lock()
 		e, ok := c.entries[id]
@@ -680,6 +787,37 @@ func (c *Coordinator) Changed(id model.AccountID) {
 			return
 		}
 		c.sendQueue(run, id, e.syncer)
+	})
+}
+
+// wakeHeld runs the account's queue at until, a held send's release time: one wait per account,
+// for the earliest asked. A wait already set for that time or before stands; the run it starts sets
+// the next. Before Start, and once the run ends, it does nothing.
+func (c *Coordinator) wakeHeld(id model.AccountID, until time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	run := c.run
+	if run == nil || run.Err() != nil {
+		return
+	}
+	if at, ok := c.wakes[id]; ok && !at.After(until) {
+		return
+	}
+	c.wakes[id] = until
+	d := max(until.Sub(c.cfg.Now()), 0)
+	// Under c.mu, as Changed's.
+	c.wg.Go(func() {
+		select {
+		case <-run.Done():
+			return
+		case <-c.after(PaceHold, d):
+		}
+		c.mu.Lock()
+		if at, ok := c.wakes[id]; ok && at.Equal(until) {
+			delete(c.wakes, id)
+		}
+		c.mu.Unlock()
+		c.Changed(id)
 	})
 }
 
@@ -724,6 +862,10 @@ func (c *Coordinator) RefreshAll(ctx context.Context) {
 // its sign-in alone.
 func (c *Coordinator) refreshAll(ctx context.Context, background bool) {
 	ctx = model.BackgroundOf(ctx)
+	if background {
+		// Nobody waits for the poll: its requests are spaced on a server that asked to wait.
+		ctx = retry.Paced(ctx)
+	}
 	comp := c.cfg.Companion
 	if comp != nil {
 		comp.Tick(ctx)
@@ -734,11 +876,19 @@ func (c *Coordinator) refreshAll(ctx context.Context, background bool) {
 		wg.Go(func() { comp.RefreshShared(ctx) })
 	}
 	for id, s := range c.current(ctx) {
-		if _, held := c.heldForSignIn(id); background && held {
+		if _, held := c.heldFor(id); background && held {
 			continue
 		}
+		if !background {
+			// The owner's own sync: their sending held is tried again, and their calendars and
+			// contacts held are asked again too.
+			c.liftSendHold(id)
+			if comp != nil {
+				comp.Release(id)
+			}
+		}
 		wg.Go(func() {
-			c.begin(ctx, id)
+			t := c.begin(ctx, id)
 			err := c.refresh(ctx, id, s)
 			c.journalSync(ctx, id, err)
 			if comp != nil && ctx.Err() == nil {
@@ -747,12 +897,17 @@ func (c *Coordinator) refreshAll(ctx context.Context, background bool) {
 				if err == nil {
 					err = derr
 				} else if derr != nil {
-					c.log.Warn("sync failed", append([]any{"account", string(id)}, asSync(derr).logged()...)...)
+					c.logFailure(id, asSync(derr), 0)
 				}
 			}
-			c.record(ctx, id, err)
+			c.end(ctx, t, err)
 			accountDone(ctx, id, err)
+			c.afterRefresh(ctx, id)
 		})
+	}
+	// An account turned off here syncs no mail, but what its hooks carry (the setup) still goes.
+	for id := range c.offHere(ctx) {
+		c.afterRefresh(ctx, id)
 	}
 	wg.Wait()
 	if comp != nil && ctx.Err() == nil {
@@ -770,9 +925,10 @@ func (c *Coordinator) refreshInboxFirst(ctx context.Context, id model.AccountID,
 	return c.refreshIn(ctx, id, s, []model.FolderKind{model.FolderInbox, model.FolderSent, model.FolderDrafts})
 }
 
-// refreshInbox brings the account's Inbox in step and no other folder; the folders are found
-// first while no Inbox is known.
-func (c *Coordinator) refreshInbox(ctx context.Context, id model.AccountID, s mailSyncer) error {
+// refreshAlerting brings the account's Inbox in step, then each folder whose new mail alerts
+// (store.AlertFolders), and no other folder; the folders are found first while no Inbox is known.
+// It answers the folders it brought in step, the Inbox first.
+func (c *Coordinator) refreshAlerting(ctx context.Context, id model.AccountID, s mailSyncer) ([]model.FolderID, error) {
 	inbox := func() (model.Folder, bool, error) {
 		folders, err := c.cfg.Store.Folders(ctx, id)
 		if err != nil {
@@ -786,17 +942,45 @@ func (c *Coordinator) refreshInbox(ctx context.Context, id model.AccountID, s ma
 	}
 	f, ok, err := inbox()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !ok {
 		if err := c.syncFolderList(ctx, id, s); err != nil {
-			return err
+			return nil, err
 		}
 		if f, ok, err = inbox(); err != nil || !ok {
-			return err
+			return nil, err
 		}
 	}
-	return c.syncFolder(ctx, id, s, f)
+	if err := c.syncFolder(ctx, id, s, f); err != nil {
+		return nil, err
+	}
+	synced := []model.FolderID{f.ID}
+	alerting, err := c.cfg.Store.AlertFolders(ctx, id)
+	if err != nil {
+		return synced, storeErr(err)
+	}
+	// One folder failing (gone from the server, refused) costs the others nothing: the first
+	// failure is answered once every folder had its turn.
+	var failed error
+	for _, fid := range alerting {
+		if ctx.Err() != nil {
+			return synced, ctx.Err()
+		}
+		folder, err := c.cfg.Store.Folder(ctx, fid)
+		if errors.Is(err, store.ErrNoSuchFolder) {
+			continue
+		}
+		if err != nil {
+			return synced, storeErr(err)
+		}
+		if err := c.syncFolder(ctx, id, s, folder); err != nil {
+			failed = cmp.Or(failed, err)
+			continue
+		}
+		synced = append(synced, fid)
+	}
+	return synced, failed
 }
 
 // refreshIn is refresh with the folders of order's kinds first, in that order: of the folders kept
@@ -819,6 +1003,9 @@ func (c *Coordinator) refreshIn(ctx context.Context, id model.AccountID, s mailS
 		}
 		c.mu.Unlock()
 		c.prefetchSoon(id)
+		// Blocked senders that did not reach the server are tried again with each sync.
+		c.blocks.flushDue(context.WithoutCancel(ctx), id)
+		c.autoReplies.flushDue(context.WithoutCancel(ctx), id)
 	}()
 	if err := c.syncFolderList(ctx, id, s); err != nil {
 		return err
@@ -910,12 +1097,15 @@ func (c *Coordinator) syncFolderOn(ctx context.Context, id model.AccountID, s ma
 // runQueue sends the account's queue when something waits in it (a turn that talks to the
 // server), and records how it went; nothing queued is no turn and tells nothing.
 func (c *Coordinator) runQueue(ctx context.Context, id model.AccountID, s mailSyncer) error {
+	// Blocked senders not yet on the server go behind the queue, whether or not it holds anything.
+	c.blocks.flushDue(ctx, id)
+	c.autoReplies.flushDue(ctx, id)
 	if n, err := c.cfg.Store.PendingCount(ctx, id); err == nil && n == 0 {
 		return nil
 	}
-	c.begin(ctx, id)
+	t := c.begin(ctx, id)
 	err := c.sendActions(ctx, id, s)
-	c.record(ctx, id, err)
+	c.end(ctx, t, err)
 	return err
 }
 
@@ -943,8 +1133,8 @@ func (c *Coordinator) RefreshShown(ctx context.Context, scope Scope) {
 	var wg sync.WaitGroup
 	for _, t := range c.targets(ctx, scope) {
 		wg.Go(func() {
-			c.begin(ctx, t.account)
-			c.record(ctx, t.account, c.syncFolder(ctx, t.account, t.syncer, t.folder))
+			begun := c.begin(ctx, t.account)
+			c.end(ctx, begun, c.syncFolder(ctx, t.account, t.syncer, t.folder))
 		})
 	}
 	wg.Wait()
@@ -1308,11 +1498,36 @@ func (c *Coordinator) order(ctx context.Context) []model.AccountID {
 // current brings the syncers in step with the store's accounts (see AccountsChanged) and
 // answers them; when the store cannot answer, the syncers there are.
 func (c *Coordinator) current(ctx context.Context) map[model.AccountID]mailSyncer {
-	list, err := c.cfg.Store.Accounts(ctx)
+	var list []model.Account
+	var err error
+	var stopped map[model.AccountID]bool
 	c.mu.Lock()
+	// A pass that read the accounts while another brought the syncers in step with newer ones reads
+	// them again: applying what it read would put an account back as it was (the old mailbox's
+	// syncer, or the old protocol's). Each pass of another is one more try, a few at most.
+	exhausted := false
+	for try := 0; ; try++ {
+		seen := c.reconciled
+		c.mu.Unlock()
+		list, err = c.cfg.Store.Accounts(ctx)
+		stopped = c.offHere(ctx)
+		if hook := c.afterAccountsRead; hook != nil {
+			hook(ctx)
+		}
+		c.mu.Lock()
+		if err != nil || c.reconciled == seen {
+			break
+		}
+		if try >= 8 {
+			// Out of tries: what was read is old, so none of it is applied; the next pass applies the list.
+			exhausted = true
+			break
+		}
+	}
 	var gone, moved []model.AccountID
-	if err == nil {
-		gone, moved = c.reconcile(list)
+	if err == nil && !exhausted {
+		gone, moved = c.reconcile(list, stopped)
+		c.reconciled++
 	}
 	out := make(map[model.AccountID]mailSyncer, len(c.entries))
 	for id, e := range c.entries {
@@ -1356,11 +1571,24 @@ func (c *Coordinator) tellMoved(ctx context.Context, moved []model.AccountID) {
 	}
 }
 
+// offHere is the accounts turned off on this device: those not synced here. None when the store
+// cannot say. Nothing waits in their queues (store.ErrUnsentWork, store.ErrAccountOff).
+func (c *Coordinator) offHere(ctx context.Context) map[model.AccountID]bool {
+	off, err := c.cfg.Store.OffAccounts(ctx)
+	if err != nil {
+		return nil
+	}
+	return off
+}
+
 // reconcile, with c.mu held; the accounts no longer synced, and those now signed in to another
-// mailbox (model.SameMailbox).
-func (c *Coordinator) reconcile(list []model.Account) (gone, moved []model.AccountID) {
+// mailbox (model.SameMailbox). Those stopped (turned off on this device) are not synced.
+func (c *Coordinator) reconcile(list []model.Account, stopped map[model.AccountID]bool) (gone, moved []model.AccountID) {
 	carried := list[:0:0]
 	for _, a := range list {
+		if stopped[a.ID] {
+			continue
+		}
 		if c.cfg.Accounts == nil || c.cfg.Accounts.Providers == nil || c.cfg.Accounts.Providers.Carries(a) {
 			carried = append(carried, a)
 		}
@@ -1375,21 +1603,25 @@ func (c *Coordinator) reconcile(list []model.Account) (gone, moved []model.Accou
 		delete(c.entries, id)
 		delete(c.lastErrors, id)
 		delete(c.unreachable, id)
+		delete(c.failedInRow, id)
+		for _, area := range []string{AreaMail, AreaCalendar, AreaContacts} {
+			delete(c.failLogged, logKey{account: id, area: area})
+		}
 		delete(c.told, id)
 		delete(c.syncedAt, id)
 		delete(c.settled, id)
 		delete(c.turns, id)
 		delete(c.looked, id)
-		delete(c.journaled, id)
 		delete(c.kicks, id)
 		delete(c.refused, id)
 		delete(c.refusals, id)
 		delete(c.probed, id)
 		delete(c.remailed, id)
 		delete(c.unfitPauses, id)
+		delete(c.sendHolds, id)
 		c.aheadBackoff.Answered(string(id))
 		delete(c.aheadSignIn, id)
-		c.releaseSignIn(id)
+		c.release(id)
 		delete(c.aheadNoted, id)
 		// Its bodies went with it: what the bodies held come to is read again.
 		c.bodyBytesDeleted = true
@@ -1407,36 +1639,48 @@ func (c *Coordinator) reconcile(list []model.Account) (gone, moved []model.Accou
 			old.syncer.Update(a)
 			continue
 		}
-		e := &entry{account: a, syncer: c.newSyncer(a)}
-		if ok {
-			c.retire(old)
-			// The old syncer's connections still out count in the new one's budget until they
-			// are let go.
-			if next, isIMAP := e.syncer.(*Syncer); isIMAP {
-				if prev, wasIMAP := old.syncer.(*Syncer); wasIMAP {
-					next.succeed(prev)
-				}
+		if !ok {
+			c.entries[a.ID] = &entry{account: a, syncer: c.newSyncer(a)}
+			if c.looked[a.ID] == nil {
+				c.looked[a.ID] = map[model.FolderID]uint32{}
 			}
-			if !model.SameMailbox(old.account, a) {
-				// What was looked at of the old mailbox is no news of this one: its mail is all
-				// fetched anew, never told as new mail. Its server is asked anew which protocol it
-				// offers, and what the old one refused counts for nothing.
-				c.opened.dropAccount(a.ID)
-				delete(c.looked, a.ID)
-				delete(c.probed, a.ID)
-				delete(c.refusals, a.ID)
-				c.remailed[a.ID] = true
-				moved = append(moved, a.ID)
-			}
+			continue
 		}
-		if c.looked[a.ID] == nil {
-			// What a replaced syncer looked at stays looked at: the new one sees the same folders.
-			c.looked[a.ID] = map[model.FolderID]uint32{}
+		anew := !model.SameMailbox(old.account, a)
+		c.renew(old, a, anew)
+		if anew {
+			moved = append(moved, a.ID)
 		}
-		c.entries[a.ID] = e
 	}
 	c.watchNew()
 	return gone, moved
+}
+
+// renew gives the account a new syncer in place of old's, which is retired; with c.mu held. anew
+// is for a mailbox held anew (another one, or this one reset): what was looked at of it is no
+// news, so its mail is all fetched anew and never told as new mail, and its server is asked anew
+// which protocol it offers, what it refused before counting for nothing.
+func (c *Coordinator) renew(old *entry, a model.Account, anew bool) {
+	e := &entry{account: a, syncer: c.newSyncer(a)}
+	c.retire(old)
+	// The old syncer's connections still out count in the new one's budget until they are let go.
+	if next, isIMAP := e.syncer.(*Syncer); isIMAP {
+		if prev, wasIMAP := old.syncer.(*Syncer); wasIMAP {
+			next.succeed(prev)
+		}
+	}
+	if anew {
+		c.opened.dropAccount(a.ID)
+		delete(c.looked, a.ID)
+		delete(c.probed, a.ID)
+		delete(c.refusals, a.ID)
+		c.remailed[a.ID] = true
+	}
+	if c.looked[a.ID] == nil {
+		// What a replaced syncer looked at stays looked at: the new one sees the same folders.
+		c.looked[a.ID] = map[model.FolderID]uint32{}
+	}
+	c.entries[a.ID] = e
 }
 
 // newSyncer is a syncer of the account over its mail's protocol: Graph for an account whose mail
@@ -1447,13 +1691,17 @@ func (c *Coordinator) newSyncer(a model.Account) mailSyncer {
 	cfg := Config{
 		Account: a, Store: c.cfg.Store, Accounts: c.cfg.Accounts, Lock: c.cfg.Locks.For(a.ID), Budget: c.cfg.Budget,
 		Now: c.cfg.Now, IdleTimeout: c.cfg.IdleTimeout, Journal: c.cfg.Journal,
-		Changes: func(ch Change) { c.mailChanged(id, ch) }, Protections: c.cfg.Protections, aheadClock: c.cfg.AheadClock,
-		idleTimer: c.cfg.idleTimer,
+		Changes: func(ch Change) { c.mailChanged(id, ch) }, Protections: c.cfg.Protections, Blocks: c.blocks, aheadClock: c.cfg.AheadClock,
+		Reserved: c.cfg.Reserved, idleTimer: c.cfg.idleTimer, log: c.log, batch: c.cfg.batch, batchPiece: c.cfg.batchPiece, sendHold: c.sendHoldOf(id), waits: c.cfg.waits,
+		Held: func(until time.Time) { c.wakeHeld(id, until) },
 		FoldersChanged: func(added, changed, removed []model.FolderID) {
 			if c.cfg.Events != nil {
 				c.cfg.Events.Folders(id, added, changed, removed)
 			}
 		},
+	}
+	if c.cfg.shape != nil {
+		c.cfg.shape(&cfg)
 	}
 	if a.MailVia == model.MailViaGraph {
 		base := ""
@@ -1466,6 +1714,16 @@ func (c *Coordinator) newSyncer(a model.Account) mailSyncer {
 		return NewJMAPSyncer(cfg)
 	}
 	return NewSyncer(cfg)
+}
+
+// sendHoldOf is the account's sending hold, made on first ask. With c.mu held.
+func (c *Coordinator) sendHoldOf(id model.AccountID) *sendHold {
+	h, ok := c.sendHolds[id]
+	if !ok {
+		h = &sendHold{}
+		c.sendHolds[id] = h
+	}
+	return h
 }
 
 // retire stops an entry's watch and its syncer at once, without waiting for a server that
@@ -1510,16 +1768,17 @@ func (c *Coordinator) watch(ctx context.Context, id model.AccountID, s mailSynce
 	piece := c.cfg.Board.Start(id, activity.KindWatch, 0)
 	defer func() { piece.End(endReason(ctx, nil), 0, 0) }()
 	for ctx.Err() == nil {
-		if held, ok := c.heldForSignIn(id); ok && !c.waitForSignIn(ctx, piece, held) {
+		if held, ok := c.heldFor(id); ok && !c.waitForOwner(ctx, piece, held) {
 			// A watch started anew (a network change, a wake) for an account held asks nothing
 			// either.
 			return
 		}
-		// inTurn is whether a turn begun is still to be recorded.
+		// inTurn is whether a turn begun (begun) is still to be recorded.
 		inTurn := false
+		var begun turn
 		err := func() error {
 			if needsSync {
-				c.begin(ctx, id)
+				begun = c.begin(ctx, id)
 				inTurn = true
 			}
 			inbox, err := s.Inbox(ctx)
@@ -1532,7 +1791,7 @@ func (c *Coordinator) watch(ctx context.Context, id model.AccountID, s mailSynce
 				}
 				needsSync = false
 				// The server answered: an earlier failure is over now, not when the IDLE ends.
-				c.record(ctx, id, nil)
+				c.end(ctx, begun, nil)
 				inTurn = false
 				c.journalSync(ctx, id, nil)
 			}
@@ -1541,7 +1800,7 @@ func (c *Coordinator) watch(ctx context.Context, id model.AccountID, s mailSynce
 				return err
 			}
 			for _, f := range told {
-				c.begin(ctx, id)
+				begun = c.begin(ctx, id)
 				inTurn = true
 				if err := c.syncFolder(ctx, id, s, f); err != nil {
 					if sw, ok := s.(setWatcher); ok {
@@ -1549,15 +1808,15 @@ func (c *Coordinator) watch(ctx context.Context, id model.AccountID, s mailSynce
 					}
 					return err
 				}
-				c.record(ctx, id, nil)
+				c.end(ctx, begun, nil)
 				inTurn = false
 			}
 			if changed {
-				c.begin(ctx, id)
+				begun = c.begin(ctx, id)
 				inTurn = true
 				err := c.syncFolder(ctx, id, s, inbox)
 				if err == nil {
-					c.record(ctx, id, nil)
+					c.end(ctx, begun, nil)
 					inTurn = false
 				}
 				return err
@@ -1566,19 +1825,19 @@ func (c *Coordinator) watch(ctx context.Context, id model.AccountID, s mailSynce
 			if n, err := c.cfg.Store.PendingCount(ctx, id); err == nil && n == 0 {
 				return nil
 			}
-			c.begin(ctx, id)
+			begun = c.begin(ctx, id)
 			inTurn = true
 			if err := c.sendActions(ctx, id, s); err != nil {
 				return err
 			}
-			c.record(ctx, id, nil)
+			c.end(ctx, begun, nil)
 			inTurn = false
 			return nil
 		}()
 		if ctx.Err() != nil {
 			if inTurn {
 				// Ends the turn, telling nothing.
-				c.record(ctx, id, err)
+				c.end(ctx, begun, err)
 			}
 			return
 		}
@@ -1586,17 +1845,18 @@ func (c *Coordinator) watch(ctx context.Context, id model.AccountID, s mailSynce
 			delay = c.cfg.BackoffMin
 			continue
 		}
-		var held <-chan struct{}
+		var held *mailHold
 		if inTurn {
-			held = c.record(ctx, id, err)
+			held = c.end(ctx, begun, err)
 		} else {
 			held = c.recordFailure(ctx, id, err)
 		}
 		c.journalSync(ctx, id, err)
 		needsSync = true
 		if held != nil {
-			// Refused: nothing is asked again until the owner acts or a sync signs in.
-			if !c.waitForSignIn(ctx, piece, held) {
+			// Refused, or the owner's to settle: nothing is asked again until the owner acts or a
+			// sync goes through.
+			if !c.waitForOwner(ctx, piece, held) {
 				return
 			}
 			delay = c.cfg.BackoffMin
@@ -1611,38 +1871,105 @@ func (c *Coordinator) watch(ctx context.Context, id model.AccountID, s mailSynce
 	}
 }
 
-// heldForSignIn is the channel closed when the account's hold for a refused sign-in is lifted;
-// false for an account not held.
-func (c *Coordinator) heldForSignIn(id model.AccountID) (<-chan struct{}, bool) {
+// mailHold is an account's mail waiting for the owner: lifted is closed once the hold is lifted,
+// and wait is what the watch shows it waits on.
+type mailHold struct {
+	lifted chan struct{}
+	wait   activity.Wait
+}
+
+// holdOf is what the account's mail waits on after se, and whether se holds it at all: the mail's
+// own failure (a calendar's or the contacts' leaves the mail alone) that asks the owner to sign in
+// (activity.WaitSignIn), or that only the owner can settle (activity.WaitOwner): mail its
+// organization blocks, a server that cannot be reached safely, and a BAD to the IMAP sign-in.
+// Anything else (a server name
+// that does not exist among them, which a device with no network is told too) is tried again on
+// its own.
+func holdOf(se *SyncError) (activity.Wait, bool) {
+	if cmp.Or(se.Area, AreaMail) != AreaMail {
+		return "", false
+	}
+	if stateOf(se) == StateSignInNeeded {
+		return activity.WaitSignIn, true
+	}
+	if se.Kind == KindGraph && se.Detail == DetailMailBlocked || unsafeConnection(se) || badSignIn(se) {
+		return activity.WaitOwner, true
+	}
+	return "", false
+}
+
+// unsafeConnection is a server the mail comes from that cannot be reached safely (no STARTTLS
+// offered, a certificate that does not verify, data sent before TLS): the account's setup, or
+// someone in the middle, which trying again does not mend. Over HTTP (JMAP, Graph, the sign-in
+// server) it is a certificate. The submission server's is the sending's alone (sendHold).
+func unsafeConnection(se *SyncError) bool {
+	var ie *imap.Error
+	var ge *graph.Error
+	switch {
+	case se.Kind == KindSignInServer:
+		return errors.Is(se.Err, oauth.ErrCertificate)
+	case se.Kind == KindJMAP:
+		return errors.Is(se.Err, jmap.ErrCertificate)
+	case se.Kind == KindGraph && errors.As(se.Err, &ge):
+		return ge.Kind == graph.KindCertificate
+	case se.Kind == KindIMAP && errors.As(se.Err, &ie):
+		switch ie.Kind {
+		case imap.KindStartTLSNotOffered, imap.KindCertificate, imap.KindDataBeforeTLS:
+			return true
+		}
+	}
+	return false
+}
+
+// badSignIn is a BAD to the IMAP sign-in (LOGIN or AUTHENTICATE): the owner's to settle, as a
+// server that will not take the sign-in as it is made, never the credential sent again on a timer.
+func badSignIn(se *SyncError) bool {
+	var ie *imap.Error
+	return se.Kind == KindIMAP && errors.As(se.Err, &ie) && ie.Kind == imap.KindBad && imap.SignInCommand(ie.Command)
+}
+
+// liftSendHold lets the account's held sending go again (the owner acted).
+func (c *Coordinator) liftSendHold(id model.AccountID) {
+	c.mu.Lock()
+	h := c.sendHolds[id]
+	c.mu.Unlock()
+	h.lift()
+}
+
+// heldFor is the account's hold, while its mail waits for the owner; false for an account not
+// held.
+func (c *Coordinator) heldFor(id model.AccountID) (*mailHold, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	held, ok := c.signInHeld[id]
+	held, ok := c.holds[id]
 	return held, ok
 }
 
-// waitForSignIn waits, shown on piece, until the account's hold for a refused sign-in is lifted;
-// false when ctx ended first.
-func (c *Coordinator) waitForSignIn(ctx context.Context, piece *activity.Piece, held <-chan struct{}) bool {
+// waitForOwner waits, shown on piece, until the account's hold is lifted; false when ctx ended
+// first.
+func (c *Coordinator) waitForOwner(ctx context.Context, piece *activity.Piece, held *mailHold) bool {
 	select {
-	case <-held:
+	case <-held.lifted:
 		return true
 	default:
 	}
-	piece.Wait(activity.WaitSignIn)
+	piece.Wait(held.wait)
 	select {
 	case <-ctx.Done():
 		return false
-	case <-held:
+	case <-held.lifted:
 		piece.Resume()
 		return true
 	}
 }
 
-// releaseSignIn lifts the account's hold for a refused sign-in, if it has one. With c.mu held.
-func (c *Coordinator) releaseSignIn(id model.AccountID) {
-	if held, ok := c.signInHeld[id]; ok {
-		close(held)
-		delete(c.signInHeld, id)
+// release lifts the account's hold, if it has one, and counts the act that lifted it (acted). With
+// c.mu held.
+func (c *Coordinator) release(id model.AccountID) {
+	if held, ok := c.holds[id]; ok {
+		c.acted[id]++
+		close(held.lifted)
+		delete(c.holds, id)
 	}
 }
 
@@ -1699,13 +2026,15 @@ func (c *Coordinator) idleOn(ctx context.Context, id model.AccountID, s mailSync
 // poll refreshes everything at once, then every PollInterval, and again soon after the accounts
 // changed, until ctx ends.
 func (c *Coordinator) poll(ctx context.Context) {
-	t := time.NewTimer(0)
-	defer t.Stop()
+	// The first refresh is at once.
+	now := make(chan time.Time, 1)
+	now <- time.Time{}
+	var next <-chan time.Time = now
 	for first := true; ; first = false {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-next:
 		case <-c.poke:
 		}
 		if !first {
@@ -1714,7 +2043,7 @@ func (c *Coordinator) poll(ctx context.Context) {
 			c.decideProtocols(nil)
 		}
 		c.refreshAll(ctx, true)
-		t.Reset(c.cfg.PollInterval)
+		next = c.after(PacePoll, c.cfg.PollInterval)
 	}
 }
 
@@ -1740,7 +2069,8 @@ func (c *Coordinator) mailChanged(id model.AccountID, ch Change) {
 	if c.cfg.Events == nil {
 		return
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), storeTime)
+	defer cancel()
 	if ch.Synced && len(ch.Added) > 0 {
 		f, err := c.cfg.Store.Folder(ctx, ch.Folder)
 		c.mu.Lock()
@@ -1780,14 +2110,31 @@ func (c *Coordinator) mailChanged(id model.AccountID, ch Change) {
 
 // begin tells that a turn talking to the account's server has started; record ends it. The turn
 // counts until then even when ctx ended, so every begin has its record.
-func (c *Coordinator) begin(ctx context.Context, id model.AccountID) {
+func (c *Coordinator) begin(ctx context.Context, id model.AccountID) turn {
 	c.mu.Lock()
 	c.turns[id]++
-	c.mu.Unlock()
-	if ctx.Err() != nil {
-		return
+	if c.turns[id] == 1 {
+		c.begunAt[id] = c.cfg.Now()
 	}
-	c.tell(ctx, id, StateSyncing)
+	t := turn{account: id, acted: c.acted[id]}
+	c.mu.Unlock()
+	if ctx.Err() == nil {
+		c.tell(ctx, id, StateSyncing)
+	}
+	return t
+}
+
+// turn is a turn begun (begin): its account, and the owner's acts counted as it began (acted).
+type turn struct {
+	account model.AccountID
+	acted   uint64
+}
+
+// end records how the turn t went, as record does; a refusal ending a turn begun before the owner
+// acted, or before a sync lifted the account's hold, was tried with what has since been put right:
+// it holds nothing, says nothing and leaves the account in the state it settled in.
+func (c *Coordinator) end(ctx context.Context, t turn, err error) *mailHold {
+	return c.recordTurn(ctx, t.account, err, &t.acted)
 }
 
 // tell tells the account's state ("" keeps the one told) and its pending count, when either
@@ -1819,6 +2166,10 @@ func (c *Coordinator) tellLocked(ctx context.Context, id model.AccountID, state 
 		c.mu.Unlock()
 		return
 	}
+	if state == StateSynced && c.comingBack[id] {
+		// Another part went through while one is still to be synced again.
+		state = StateSyncing
+	}
 	if state != StateSyncing {
 		c.settled[id] = state
 		if c.turns[id] > 0 {
@@ -1844,16 +2195,44 @@ func (c *Coordinator) tellLocked(ctx context.Context, id model.AccountID, state 
 // decides): the state settled before it is told again. From the second on it is kept, and the
 // account is offline. A ctx that ended, or a turn that was cancelled, tells nothing.
 //
-// It returns the account's hold for a refused sign-in when err is one (signInHeld): a channel
-// closed once the hold is lifted, already closed when it was lifted meanwhile; nil otherwise.
-func (c *Coordinator) record(ctx context.Context, id model.AccountID, err error) <-chan struct{} {
+// It returns the account's hold when err holds its mail (holdOf): its lifted channel is closed
+// once the hold is lifted, already closed when it was lifted meanwhile; nil otherwise.
+func (c *Coordinator) record(ctx context.Context, id model.AccountID, err error) *mailHold {
+	return c.recordTurn(ctx, id, err, nil)
+}
+
+// recordTurn is record, and end when acted is the turn's count of the owner's acts.
+func (c *Coordinator) recordTurn(ctx context.Context, id model.AccountID, err error, acted *uint64) *mailHold {
 	c.mu.Lock()
+	// A turn that never began (no begin) has no duration: 0 logs none.
+	var took time.Duration
+	if begun, ok := c.begunAt[id]; ok {
+		took = c.cfg.Now().Sub(begun)
+	}
+	// The owner acted, or a sync lifted the hold, since the turn began: a refusal now was met by an
+	// attempt with what has been put right since.
+	stale := acted != nil && *acted != c.acted[id]
 	if c.turns[id] > 1 {
 		c.turns[id]--
 	} else {
 		delete(c.turns, id)
+		delete(c.begunAt, id)
 	}
 	c.mu.Unlock()
+	if err != nil && ctx.Err() == nil {
+		c.logFailure(id, asSync(err), took)
+	}
+	if err != nil && stale && ctx.Err() == nil {
+		if _, holds := holdOf(asSync(err)); holds {
+			// Forgotten: the account is left in the state it settled in, as when a server asks
+			// to wait.
+			c.mu.Lock()
+			state := cmp.Or(c.settled[id], StateSynced)
+			c.mu.Unlock()
+			c.tell(ctx, id, state)
+			return nil
+		}
+	}
 	held := c.outcome(ctx, id, err)
 	c.noteRefusal(ctx, id, err)
 	return held
@@ -1861,12 +2240,15 @@ func (c *Coordinator) record(ctx context.Context, id model.AccountID, err error)
 
 // recordFailure keeps a failure met outside a turn (a search, older mail, a watch's IDLE) as
 // record does, and tells the state it leaves the account in.
-func (c *Coordinator) recordFailure(ctx context.Context, id model.AccountID, err error) <-chan struct{} {
+func (c *Coordinator) recordFailure(ctx context.Context, id model.AccountID, err error) *mailHold {
+	if err != nil && ctx.Err() == nil {
+		c.logFailure(id, asSync(err), 0)
+	}
 	return c.outcome(ctx, id, err)
 }
 
 // outcome is record's work past ending the turn, and returns what record does.
-func (c *Coordinator) outcome(ctx context.Context, id model.AccountID, err error) <-chan struct{} {
+func (c *Coordinator) outcome(ctx context.Context, id model.AccountID, err error) *mailHold {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -1877,6 +2259,12 @@ func (c *Coordinator) outcome(ctx context.Context, id model.AccountID, err error
 			return nil
 		}
 	}
+	// A success leaves a calendar's or the contacts' failure recorded while their part still fails:
+	// a sync of the mail alone says nothing of them.
+	partFailing := ""
+	if se == nil && c.cfg.Companion != nil {
+		partFailing, _ = c.cfg.Companion.Failing(id)
+	}
 	c.tellMu.Lock()
 	defer c.tellMu.Unlock()
 	c.mu.Lock()
@@ -1886,15 +2274,18 @@ func (c *Coordinator) outcome(ctx context.Context, id model.AccountID, err error
 		return nil
 	}
 	var state string
-	var held chan struct{}
+	var held *mailHold
 	signedIn := false
 	switch {
 	case se == nil:
+		delete(c.failedInRow, id)
 		signedIn = c.aheadSignIn[id]
 		delete(c.aheadSignIn, id)
-		c.releaseSignIn(id)
+		c.release(id)
 		c.syncedAt[id] = c.cfg.Now()
-		delete(c.lastErrors, id)
+		if last := c.lastErrors[id]; last == nil || cmp.Or(last.Area, AreaMail) != partFailing {
+			delete(c.lastErrors, id)
+		}
 		delete(c.unreachable, id)
 		state = StateSynced
 	case unreachable(se):
@@ -1902,23 +2293,30 @@ func (c *Coordinator) outcome(ctx context.Context, id model.AccountID, err error
 		if c.unreachable[id] < 2 {
 			state = cmp.Or(c.settled[id], StateOffline)
 			c.mu.Unlock()
-			c.log.Info("sync failed", append([]any{"account", string(id)}, se.logged()...)...)
 			c.tellLocked(ctx, id, state)
 			return nil
 		}
 		c.lastErrors[id] = se
 		state = StateOffline
+	case asksToWait(se):
+		// The server answered, and asked to come back later past the client's own tries: no
+		// error, and no sync through either. It is synced again on the backoff (comeBack), the
+		// account syncing until then; with no run to do so, it stays in the state it was in.
+		state = cmp.Or(c.settled[id], StateSynced)
+		if c.comeBackFor(id) {
+			state = StateSyncing
+		}
+		c.mu.Unlock()
+		c.tellLocked(ctx, id, state)
+		return nil
 	default:
 		delete(c.unreachable, id)
 		c.lastErrors[id] = se
 		state = stateOf(se)
-		// Only the mail's own sign-in holds its mail: a calendar or contacts server refusing
-		// leaves the mail alone.
-		if state == StateSignInNeeded && cmp.Or(se.Area, AreaMail) == AreaMail {
-			var ok bool
-			if held, ok = c.signInHeld[id]; !ok {
-				held = make(chan struct{})
-				c.signInHeld[id] = held
+		if wait, ok := holdOf(se); ok {
+			if held, ok = c.holds[id]; !ok {
+				held = &mailHold{lifted: make(chan struct{}), wait: wait}
+				c.holds[id] = held
 			}
 		}
 	}
@@ -1927,42 +2325,128 @@ func (c *Coordinator) outcome(ctx context.Context, id model.AccountID, err error
 		// Fetching ahead held for a refused sign-in goes on now that the account signs in.
 		c.prefetchSoon(id)
 	}
-	if se != nil {
-		c.log.Warn("sync failed", append([]any{"account", string(id)}, se.logged()...)...)
-	}
 	c.tellLocked(ctx, id, state)
 	return held
 }
 
-// stateOf is the state a failure other than an unreachable server leaves the account in. A send
-// refused for good and a change given up are the message's, not the account's: its server
-// answered, and they are in the journal.
+// comeBackFor has the account synced again on the backoff, unless that is under way already, and
+// answers whether it will be; false with no run to do it in. With c.mu held.
+func (c *Coordinator) comeBackFor(id model.AccountID) bool {
+	run := c.run
+	if c.paused || run == nil || run.Err() != nil {
+		return false
+	}
+	if !c.comingBack[id] {
+		c.comingBack[id] = true
+		// Under c.mu: never to a WaitGroup already waited out.
+		c.wg.Go(func() { c.comeBack(run, id) })
+	}
+	return true
+}
+
+// comeBack syncs the account again (its queue, folders, calendars and contacts) after BackoffMin,
+// then twice as long each time up to BackoffMax, for as long as its server still asks to wait.
+func (c *Coordinator) comeBack(run context.Context, id model.AccountID) {
+	done := func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.comingBack, id)
+	}
+	for delay := c.cfg.BackoffMin; c.backOff(run, delay); delay = min(delay*2, c.cfg.BackoffMax) {
+		s, ok := c.Syncer(id)
+		if _, held := c.heldFor(id); !ok || held {
+			break
+		}
+		ctx := retry.Paced(model.BackgroundOf(run))
+		t := c.begin(ctx, id)
+		var err error
+		if n, cerr := c.cfg.Store.PendingCount(ctx, id); cerr != nil || n > 0 {
+			err = c.sendActions(ctx, id, s)
+		}
+		if err == nil {
+			err = c.refresh(ctx, id, s)
+		}
+		c.journalSync(ctx, id, err)
+		if comp := c.cfg.Companion; comp != nil && ctx.Err() == nil {
+			derr := comp.Refresh(ctx, s.Account())
+			if err == nil {
+				err = derr
+			} else if derr != nil {
+				c.logFailure(id, asSync(derr), 0)
+			}
+		}
+		again := err != nil && asksToWait(asSync(err))
+		if !again {
+			done()
+		}
+		c.end(ctx, t, err)
+		if !again {
+			if err == nil {
+				accountDone(ctx, id, nil)
+				c.afterRefresh(ctx, id)
+			}
+			return
+		}
+	}
+	done()
+}
+
+// logKey is an account's part, whose failures are logged once while they stay alike.
+type logKey struct {
+	account model.AccountID
+	area    string
+}
+
+// logFailure logs the account's failure se, met took after its turn began (0: outside a turn),
+// with its protocol, command and code, how long it took and how many failures in a row it makes:
+// once while the part keeps failing alike, again when its code changes or after journalRepeat. A
+// failure that only asks to wait, or reaches no server for the first time, is logged at Info,
+// others at Warn. A sync cut short is not logged.
+func (c *Coordinator) logFailure(id model.AccountID, se *SyncError, took time.Duration) {
+	if se == nil || se.Kind == KindCancelled {
+		return
+	}
+	code, now := se.Code(), c.cfg.Now()
+	key := logKey{account: id, area: cmp.Or(se.Area, AreaMail)}
+	c.mu.Lock()
+	c.failedInRow[id]++
+	attempt := c.failedInRow[id]
+	last, ok := c.failLogged[key]
+	if ok && last.code == code && now.Sub(last.at) < journalRepeat {
+		c.mu.Unlock()
+		return
+	}
+	c.failLogged[key] = note{code: code, at: now}
+	firstUnreachable := unreachable(se) && c.unreachable[id] == 0
+	c.mu.Unlock()
+	attrs := append([]any{"account", string(id)}, se.logged()...)
+	if took > 0 {
+		attrs = append(attrs, "ms", took.Milliseconds())
+	}
+	attrs = append(attrs, "attempt", attempt)
+	if firstUnreachable || asksToWait(se) {
+		c.log.Info("sync failed", attrs...)
+		return
+	}
+	c.log.Warn("sync failed", attrs...)
+}
+
+// stateOf is the state a failure other than an unreachable server, or one asking to wait, leaves
+// the account in: sign-in needed where the failure's class says so (the hold for a refused
+// sign-in reads it too). A send refused for good and a change given up are the message's, not the
+// account's: its server answered, and they are in the journal.
 func stateOf(se *SyncError) string {
-	switch se.Kind {
-	case KindNoPassword, KindNeedsSignIn:
+	if failure.Of(se) == model.FailureSignIn {
 		return StateSignInNeeded
+	}
+	switch se.Kind {
 	case KindActionAbandoned:
 		return StateSynced
-	case KindIMAP:
-		if errors.Is(se.Err, imap.ErrAuthenticationFailed) {
-			return StateSignInNeeded
-		}
-	case KindDAV:
-		if errors.Is(se.Err, dav.ErrUnauthorized) {
-			return StateSignInNeeded
-		}
 	case KindGraph:
 		if graphSendRefusals[se.Detail] {
 			return StateSynced
 		}
-		if graphRefused(se.Err) {
-			return StateSignInNeeded
-		}
 	case KindSMTP:
-		var e *smtp.Error
-		if errors.As(se.Err, &e) && e.Kind == smtp.KindAuthenticationFailed {
-			return StateSignInNeeded
-		}
 		if _, refused := sendRefusal(se.Err); refused {
 			return StateSynced
 		}
@@ -1970,46 +2454,90 @@ func stateOf(se *SyncError) string {
 	return StateError
 }
 
-// unreachable is a failure to reach the account's servers.
+// unreachable is a failure to reach the account's servers: the network, or a server name that
+// does not exist, which a device with no network is told too (Darwin's resolver answers no such
+// host offline). Either keeps its own code.
 func unreachable(e *SyncError) bool {
 	switch e.Kind {
 	case KindIMAP:
-		return errors.Is(e.Err, imap.ErrNet)
+		var ie *imap.Error
+		return errors.Is(e.Err, imap.ErrNet) || errors.As(e.Err, &ie) && ie.Kind == imap.KindUnknownHost
 	case KindSMTP:
 		var se *smtp.Error
-		return errors.As(e.Err, &se) && se.Kind == smtp.KindNet
+		return errors.As(e.Err, &se) && (se.Kind == smtp.KindNet || se.Kind == smtp.KindUnknownHost)
 	case KindDAV:
-		return errors.Is(e.Err, dav.ErrNet)
+		return errors.Is(e.Err, dav.ErrNet) || errors.Is(e.Err, dav.ErrUnknownHost)
 	case KindGraph:
-		return errors.Is(e.Err, graph.ErrNet)
+		return errors.Is(e.Err, graph.ErrNet) || errors.Is(e.Err, graph.ErrUnknownHost)
+	case KindJMAP:
+		return errors.Is(e.Err, jmap.ErrTransport) || errors.Is(e.Err, jmap.ErrTimeout) || errors.Is(e.Err, jmap.ErrUnknownHost)
+	case KindSignInServer:
+		return errors.Is(e.Err, oauth.ErrUnknownHost)
 	}
 	return false
 }
 
 // journalSync notes the account's mail sync by its code ("" when it worked). Every failure is
-// noted, the first unreachable one too, but one the same as the last noted only once per
-// journalRepeat, so a watch that keeps failing does not push everything else out. A ctx that
-// ended notes nothing.
+// noted, the first unreachable one and a repeat too: the journal keeps one entry for failures
+// alike and counts the repeats in it, so a watch that keeps failing does not push everything else
+// out. A ctx that ended notes nothing.
 func (c *Coordinator) journalSync(ctx context.Context, id model.AccountID, err error) {
 	if c.cfg.SyncJournal == nil || ctx.Err() != nil {
 		return
 	}
-	code := ""
+	code, class := "", model.FailureNone
 	if err != nil {
 		se := asSync(err)
 		if se.Kind == KindCancelled {
 			return
 		}
-		code = se.Code()
+		code, class = se.Code(), failure.Of(se)
 	}
-	now := c.cfg.Now()
+	c.cfg.SyncJournal.NoteSync(id, "mail", code, class)
+}
+
+// ResetAccount drops what is held of the account's mail, calendars and contacts
+// (store.ResetAccountTelling) and has all of it synced again from the server, as a mailbox held
+// anew: none of it told as new mail, its server asked again which protocol it offers. It waits for
+// the account's turn, shared by its mail, calendars and contacts, and holds it until its syncers
+// are new: nothing an old one fetched lands after the drop. A change under way outside the turn
+// (a send claimed) is left to it. told hears how far the deletion of its messages has got.
+func (c *Coordinator) ResetAccount(ctx context.Context, id model.AccountID, told func(done, total int)) error {
+	lock := c.cfg.Locks.For(id)
+	if err := lock.AcquireFirst(ctx); err != nil {
+		return err
+	}
+	held := true
+	release := func() {
+		if held {
+			held = false
+			lock.Release()
+		}
+	}
+	defer release()
+	dropped := c.cfg.Store.ResetAccountTelling(ctx, id, lock.Claimed, told)
+	// Stopped partway or not, its sync state is gone: the account is synced anew either way, and
+	// its folders told changed.
 	c.mu.Lock()
-	last, ok := c.journaled[id]
-	if code != "" && ok && last.code == code && now.Sub(last.at) < journalRepeat {
-		c.mu.Unlock()
-		return
+	if old, ok := c.entries[id]; ok {
+		c.renew(old, old.account, true)
+		c.watchNew()
 	}
-	c.journaled[id] = note{code: code, at: now}
+	// Its bodies went: what the bodies held come to is read again. Today's fetching ahead starts
+	// again, as the store's figure does.
+	c.bodyBytesDeleted = true
+	delete(c.aheadSpent, id)
+	delete(c.aheadPaused, id)
 	c.mu.Unlock()
-	c.cfg.SyncJournal.NoteSync(id, "mail", code)
+	if c.cfg.Companion != nil {
+		c.cfg.Companion.Gone(id)
+	}
+	release()
+	after := context.WithoutCancel(ctx)
+	c.tellMoved(after, []model.AccountID{id})
+	changed := c.AccountsChanged(after)
+	if dropped != nil {
+		return storeErr(dropped)
+	}
+	return changed
 }

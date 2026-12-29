@@ -70,11 +70,13 @@ func (c *conn) control(ctx context.Context, session acp.SessionId, req protocol.
 }
 
 // attach streams a job to this session: its events so far, then live until it ends. A question
-// the job waits on is recapped and put to this client too, when it may answer it.
+// the job waits on is recapped (a presence ask to the owner's apps alone) and put to this client
+// too, when it may answer it.
 func (c *conn) attach(ctx context.Context, session acp.SessionId, j *job) {
 	w, pending := j.watch(ctx, c, session)
 	defer j.unwatch(w)
-	if pending != nil && !j.finished() {
+	// A presence ask carries what is to be signed: the owner's apps alone see it at all.
+	if pending != nil && !j.finished() && (pending.ask.Kind != protocol.KindPresence || c.ownersApp()) {
 		q := pending.ask
 		c.emit(ctx, session, protocol.Event{Type: protocol.TypeAsk, JobID: j.id, AskID: q.ID, Question: q.Text,
 			Options: q.Options, Payload: q.Report, AskKind: q.Kind})
@@ -102,11 +104,11 @@ func (c *conn) attach(ctx context.Context, session acp.SessionId, j *job) {
 }
 
 // mayAnswer is whether this client may answer a question of job j: anyone an ordinary one, only
-// the owner's (ownersApp: the owner's own connection or a verified Outwright app) a confirm, and a setup question whoever it is put to
-// (ownerReaches).
+// the owner's (ownersApp: the owner's own connection or a verified Outwright app) a confirm and a
+// presence ask, and a setup question whoever it is put to (ownerReaches).
 func (c *conn) mayAnswer(j *job, q protocol.Ask) bool {
 	switch q.Kind {
-	case protocol.KindConfirm:
+	case protocol.KindConfirm, protocol.KindPresence:
 		return c.ownersApp()
 	case protocol.KindSetup:
 		return j.ownerReaches(c)

@@ -68,7 +68,7 @@ func (r *retrying) RoundTrip(req *http.Request) (*http.Response, error) {
 				attempt.Body = body
 			}
 		}
-		resp, err := r.next.RoundTrip(attempt)
+		resp, err := r.next.RoundTrip(safeAgain(attempt))
 		if err != nil {
 			return nil, err
 		}
@@ -77,8 +77,11 @@ func (r *retrying) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, nil
 		}
 		asked, _ := RetryAfter(resp.Header.Get("Retry-After"), time.Now())
-		r.waits.Busy(r.protocol, server, req.Method, strconv.Itoa(resp.StatusCode), asked)
+		r.waits.BusyIn(ctx, r.protocol, server, req.Method, strconv.Itoa(resp.StatusCode), asked)
 		repeat := resp.StatusCode == http.StatusTooManyRequests || safeToRepeat(req.Method)
+		if replayable && repeat && tries >= retry.Tries {
+			r.waits.GaveUp(ctx, r.protocol, server, req.Method, strconv.Itoa(resp.StatusCode))
+		}
 		if !replayable || !repeat || tries >= retry.Tries {
 			return resp, nil
 		}
@@ -86,9 +89,22 @@ func (r *retrying) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 }
 
-// await waits out server's pause, when it has one: ErrNotSent with the context's error when ctx
-// ends first, or at once when its deadline comes before the pause is over.
+// await waits out server's pause, when it has one, and for a request that can wait (retry.Paced)
+// its place on a paced server: ErrNotSent with the context's error when ctx ends first, or at once
+// when its deadline comes before the pause is over.
 func (r *retrying) await(ctx context.Context, server string) error {
+	if err := r.pause(ctx, server); err != nil || !retry.IsPaced(ctx) {
+		return err
+	}
+	if err := r.waits.Pace(ctx, server); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotSent, err)
+	}
+	// Another request may have been asked to wait meanwhile.
+	return r.pause(ctx, server)
+}
+
+// pause is await's waiting out of the server's pause.
+func (r *retrying) pause(ctx context.Context, server string) error {
 	left := r.waits.Left(server)
 	if left <= 0 {
 		// No pause: a ctx that ended is the request's own end, which sending it says.
@@ -118,6 +134,26 @@ func PauseKey(u *url.URL, authorization string) string {
 
 // safeToRepeat is whether a request of method may be sent twice with no harm (RFC 9110 section
 // 9.2.2, and WebDAV's reads).
+// safeAgain is req marked idempotent to the transport when it is a WebDAV read (PROPFIND, RFC 4918
+// › 9.1; REPORT, RFC 3253 › 3.6), safe like a GET: a kept connection the server closed as it went
+// out sends it again on a new one, which the transport does by itself only for GET, HEAD, OPTIONS
+// and TRACE. The mark is an Idempotency-Key with no value, which is never sent.
+func safeAgain(req *http.Request) *http.Request {
+	if req.Method != "PROPFIND" && req.Method != "REPORT" {
+		return req
+	}
+	if _, marked := req.Header["Idempotency-Key"]; marked {
+		return req
+	}
+	marked := *req
+	marked.Header = req.Header.Clone()
+	if marked.Header == nil {
+		marked.Header = http.Header{}
+	}
+	marked.Header["Idempotency-Key"] = nil
+	return &marked
+}
+
 func safeToRepeat(method string) bool {
 	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete, "PROPFIND", "REPORT":
@@ -134,6 +170,28 @@ func kept(resp *http.Response) *http.Response {
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
 	return resp
+}
+
+// Pace waits for the place of a request nobody waits for (retry.Paced) to u with the
+// Authorization header authorization, sent with h: for work that takes its place before it takes a
+// lock the owner's work waits for, and sends under it unpaced. Nothing waits for a ctx not paced,
+// or an h that does not wait out its servers.
+func Pace(ctx context.Context, h *http.Client, u *url.URL, authorization string) error {
+	if !retry.IsPaced(ctx) || h == nil || u == nil {
+		return nil
+	}
+	rt := h.Transport
+	for range 4 {
+		switch t := rt.(type) {
+		case *retrying:
+			return t.waits.Pace(ctx, PauseKey(u, authorization))
+		case *runsOut:
+			rt = t.next
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 // Unwrap is the transport the requests go out on.

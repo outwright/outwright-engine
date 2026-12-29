@@ -40,6 +40,9 @@ type Companion interface {
 	Replan(ctx context.Context)
 	// Gone is told an account is no longer synced.
 	Gone(id model.AccountID)
+	// Release is told the owner acted on the account (an edit, a password, a sign-in, their own
+	// sync of it): its calendars and contacts held for their own refusal are asked again.
+	Release(id model.AccountID)
 	// Failing is the account's part (AreaContacts or AreaCalendar) whose last sync failed, and
 	// that failure's code; both "" when neither is failing.
 	Failing(id model.AccountID) (area, code string)
@@ -125,13 +128,11 @@ func (c *Coordinator) calendarsBehind(ctx context.Context, a model.Account) {
 
 // clock looks at the clock every ClockInterval until ctx ends.
 func (c *Coordinator) clock(ctx context.Context) {
-	t := time.NewTicker(c.cfg.ClockInterval)
-	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-c.after(PaceClock, c.cfg.ClockInterval):
 			c.cfg.Companion.Tick(ctx)
 		}
 	}
@@ -148,7 +149,7 @@ func (c *Coordinator) sendQueue(ctx context.Context, id model.AccountID, s mailS
 	}
 	a := s.Account()
 	comp.Queued(ctx, a)
-	c.begin(ctx, id)
+	t := c.begin(ctx, id)
 	err := c.sendActions(ctx, id, s)
 	before, cerr := c.cfg.Store.PendingCount(ctx, id)
 	if derr := comp.Changes(ctx, a); err == nil {
@@ -161,6 +162,6 @@ func (c *Coordinator) sendQueue(ctx context.Context, id model.AccountID, s mailS
 			err = rerr
 		}
 	}
-	c.record(ctx, id, err)
+	c.end(ctx, t, err)
 	comp.Replan(ctx)
 }

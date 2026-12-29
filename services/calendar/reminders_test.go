@@ -6,6 +6,7 @@ package calendar
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -215,9 +216,29 @@ func TestRemindersAreHandedToTheNotifier(t *testing.T) {
 			t.Errorf("%+v", r)
 		}
 	}
+
+	// Handed over nearest first, whatever their ids: the system answers one at a time, and a
+	// reminder handed only after it is due is never shown. The soonest is the last one kept, so its
+	// id sorts after the others'.
+	h.lunch("/cal/later.ics", 5)
+	h.lunch("/cal/latest.ics", 6)
+	h.lunch("/cal/soon.ics", 0.5)
+	before := len(h.notifier.Calls())
+	h.must(h.reminders().Replan(h.ctx))
+	soon := ""
+	for id, r := range h.notifier.Pending() {
+		if r.At.Equal(syncNow.Add(30*time.Minute - 15*time.Minute)) {
+			soon = id
+		}
+	}
+	calls := h.notifier.Calls()[before:]
+	if soon == "" || len(calls) == 0 || calls[0] != (fake.NotifierCall{Op: "schedule", ID: soon}) {
+		t.Fatalf("the soonest reminder %q was not handed over first: %+v", soon, calls)
+	}
 }
 
-// The plan's own test: an event deleted before its reminder fired takes the reminder with it.
+// The plan's own test: an event deleted before its reminder fired takes the reminder with it; a
+// reminder that has gone off is the owner's to clear, so a replan after it leaves it shown (#321).
 func TestADeletedEventsReminderIsWithdrawn(t *testing.T) {
 	h := withReminders(t)
 	h.lunch("/cal/l.ics", 2)
@@ -227,6 +248,27 @@ func TestADeletedEventsReminderIsWithdrawn(t *testing.T) {
 	h.must(h.reminders().Replan(h.ctx))
 	if p := h.notifier.Pending(); len(p) != 0 {
 		t.Fatalf("still pending %+v", p)
+	}
+
+	h.lunch("/cal/fired.ics", 2)
+	h.must(h.reminders().Replan(h.ctx))
+	fired := slices.Collect(maps.Keys(h.notifier.Pending()))
+	if len(fired) != 1 {
+		t.Fatalf("pending %v", fired)
+	}
+	h.clock.advance(1)
+	defer h.clock.advance(-1)
+	h.must(h.reminders().Replan(h.ctx))
+	for _, c := range h.notifier.Calls() {
+		if c.Op == "withdraw" && c.ID == fired[0] {
+			t.Fatalf("the reminder that went off was withdrawn: %+v", h.notifier.Calls())
+		}
+	}
+	// Nor is it withdrawn later, at a replan after its event is gone.
+	h.must(h.store.RemoveRemoteEvents(h.ctx, h.cal, []string{"/cal/fired.ics"}))
+	h.must(h.reminders().Replan(h.ctx))
+	if slices.Contains(h.notifier.Calls(), fake.NotifierCall{Op: "withdraw", ID: fired[0]}) {
+		t.Fatalf("withdrawn once its event went: %+v", h.notifier.Calls())
 	}
 }
 

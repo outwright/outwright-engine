@@ -17,6 +17,7 @@ import (
 	"github.com/outwright/outwright-engine/adapters/smtp"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/accounts"
+	"github.com/outwright/outwright-engine/services/failure"
 	"github.com/outwright/outwright-engine/store"
 )
 
@@ -160,7 +161,7 @@ func (o *graphOps) report(gid string, r model.Report, attempts int) error {
 	}
 	var ge *graph.Error
 	if errors.As(err, &ge) && ge.Kind != graph.KindToken && ge.Kind != graph.KindUnauthorized &&
-		(!ge.Retryable() || attempts >= reportTries) {
+		(!failure.Of(ge).Retryable() || attempts >= o.r.s.reportTryLimit()) {
 		return nil
 	}
 	return o.err(err)
@@ -171,7 +172,7 @@ func (o *graphOps) transfer(p store.PendingAction, id model.MessageID, to model.
 	r := o.r
 	dest, err := o.ensureFolder(to, 0)
 	if err != nil {
-		return false, err
+		return false, destinationFailed(err)
 	}
 	gid, ok, err := o.message(p, id)
 	if err != nil || !ok {
@@ -343,6 +344,12 @@ func (o *graphOps) submit(out outbound, sub Submission) (model.SendRefusal, erro
 	if !ok {
 		return model.ProtectedTooLarge, errProtectedTooLarge
 	}
+	pause := smtpPause(at, r.account.User)
+	if r.s.sendHold.on() || r.smtpPaused(pause) {
+		// The sending is held for the owner, or the server asked to come back later: the send
+		// waits.
+		return "", errSendWaits
+	}
 	var err error
 	for try := range 2 {
 		var cred accounts.Credential
@@ -355,7 +362,8 @@ func (o *graphOps) submit(out outbound, sub Submission) (model.SendRefusal, erro
 		case err != nil:
 			return "", credentialErr(err)
 		}
-		err = smtp.Send(r.ctx, at, r.s.accounts.TLS, r.account.User, smtp.Credential(cred), out.Sender.Email, sub.Recipients, sub.Wire)
+		err = smtp.Send(r.ctx, at, r.s.accounts.TLS, r.account.User, cred.SMTP(), out.Sender.Email, sub.Recipients, sub.Wire)
+		r.noteSMTPAnswer(pause, err)
 		var se *smtp.Error
 		if !errors.As(err, &se) || se.Kind != smtp.KindAuthenticationFailed {
 			break
@@ -740,7 +748,7 @@ func (o *graphOps) listing() ([]listedFolder, error) {
 		if err != nil {
 			return nil, o.err(err)
 		}
-		o.listed = listedFolders(listed)
+		o.listed = listedFolders(listed, o.s.reserved)
 	}
 	return o.listed, nil
 }
@@ -806,7 +814,7 @@ func (o *graphOps) ensureFolder(f model.Folder, depth int) (string, error) {
 			return "", err
 		}
 	}
-	made, err := o.c.CreateMailFolder(r.ctx, parent, graphName(f))
+	made, err := o.c.CreateMailFolder(r.ctx, parent, graphName(f), false)
 	o.listed = nil
 	if errors.Is(err, graph.ErrConflict) {
 		// Made meanwhile, by another client or a try whose answer was lost.

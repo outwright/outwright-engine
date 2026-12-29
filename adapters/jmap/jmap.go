@@ -16,15 +16,31 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/httpx"
+	"github.com/outwright/outwright-engine/adapters/lineconn"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 )
+
+// transportErr is a request that never got an answer: ErrCertificate or ErrUnknownHost when the
+// server cannot be reached safely or does not exist, else ErrTransport.
+func transportErr(err error) error {
+	switch lineconn.SetupFault(err) {
+	case lineconn.ErrCertificate:
+		return ErrCertificate
+	case lineconn.ErrUnknownHost:
+		return ErrUnknownHost
+	}
+	return ErrTransport
+}
 
 // Why a JMAP call failed. No error carries a secret.
 var (
@@ -33,7 +49,13 @@ var (
 	ErrRefused   = errors.New("jmap: the server refused the request")
 	ErrNotFound  = errors.New("jmap: the server does not have it")
 	ErrTransport = errors.New("jmap: server unreachable")
-	ErrTimeout   = errors.New("jmap: timed out")
+	// ErrCertificate is a server whose certificate does not verify (lineconn.ErrCertificate):
+	// nothing was sent over it, and trying again sends nothing safer.
+	ErrCertificate = errors.New("jmap: the server's certificate does not verify")
+	// ErrUnknownHost is a server name that does not exist (lineconn.ErrUnknownHost): the
+	// account's setup, never the network.
+	ErrUnknownHost = errors.New("jmap: no such server")
+	ErrTimeout     = errors.New("jmap: timed out")
 	// ErrCancelled is a request whose context ended.
 	ErrCancelled = errors.New("jmap: cancelled")
 	// ErrTooLarge is a blob larger than what was asked for.
@@ -46,14 +68,51 @@ var (
 	ErrCannotCalculate = errors.New("jmap: cannot calculate changes")
 )
 
-// httpError is resp's status as an HTTPError.
+// httpError is resp's status as an HTTPError, with the type of the problem it answers (a 4xx's,
+// read up to maxProblem).
 func httpError(resp *http.Response) *HTTPError {
-	return &HTTPError{Status: resp.StatusCode}
+	e := &HTTPError{Status: resp.StatusCode}
+	if resp.StatusCode >= 400 && resp.StatusCode <= 499 {
+		if body, err := httpx.ReadCapped(resp, maxProblem); err == nil {
+			e.Problem = ProblemType(body)
+		}
+	}
+	return e
+}
+
+// maxProblem is the most of a problem answer read.
+const maxProblem = 8 * 1024
+
+// problemTypes are the request-level errors of RFC 8620 §3.6.1 by their type, in snake case.
+var problemTypes = map[string]string{
+	"urn:ietf:params:jmap:error:unknownCapability": "unknown_capability",
+	"urn:ietf:params:jmap:error:notJSON":           "not_json",
+	"urn:ietf:params:jmap:error:notRequest":        "not_request",
+	"urn:ietf:params:jmap:error:limit":             "limit",
+}
+
+// ProblemType is the request-level error a problem answer's body names (RFC 8620 §3.6.1), in snake
+// case; "" for a body that is no problem or names another type. Nothing else of it is read.
+func ProblemType(body []byte) string {
+	if len(body) > maxProblem {
+		return ""
+	}
+	var p struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(body, &p) != nil {
+		return ""
+	}
+	return problemTypes[p.Type]
 }
 
 // HTTPError is a status the server answered that no other error names.
 type HTTPError struct {
 	Status int
+	// Problem is the request-level error type of a problem answer (RFC 8620 §3.6.1) in snake case:
+	// "limit", "not_json", "not_request", "unknown_capability"; "" when the answer named none of
+	// them. Nothing else of the answer is kept.
+	Problem string
 }
 
 func (e *HTTPError) Error() string { return fmt.Sprintf("jmap: answered HTTP %d", e.Status) }
@@ -159,6 +218,12 @@ type Client struct {
 	waiting atomic.Int32
 	// stale is whether the session is no longer the server's (Stale).
 	stale atomic.Bool
+	// account is the account Open's context named (retry.WithAccount), named with its server's
+	// asks to wait; "" for none.
+	account string
+	// maxResponse is Auth.MaxResponse.
+	maxResponse    int
+	maxAPIResponse int
 }
 
 // Auth is how a session signs in: a password over Basic, or a token (OAuth's access token) over
@@ -167,6 +232,11 @@ type Auth struct {
 	User     string
 	Password model.Secret
 	Token    model.Secret
+	// MaxResponse is the most bytes of the session and of an API answer read; zero is 1 MiB.
+	MaxResponse int
+	// MaxAPIResponse is the most bytes of an API answer read; an answer over it is asked for again in
+	// halves. Zero is 32 MiB.
+	MaxAPIResponse int
 }
 
 // header is the Authorization header's value. It carries the secret: it is never logged.
@@ -204,7 +274,7 @@ func Open(ctx context.Context, h *http.Client, host string, auth Auth) (*Client,
 	if h == nil {
 		h = defaultHTTP()
 	}
-	c := &Client{http: h, e: e, authorization: auth.header()}
+	c := &Client{http: h, e: e, authorization: auth.header(), account: retry.AccountOf(ctx), maxResponse: auth.MaxResponse, maxAPIResponse: auth.MaxAPIResponse}
 	data, identity, err := c.fetch(ctx, "GET", e.wellKnown(), nil, 1)
 	if err != nil {
 		return nil, "", err
@@ -223,6 +293,11 @@ func Open(ctx context.Context, h *http.Client, host string, auth Auth) (*Client,
 	return c, identity, nil
 }
 
+// Pace waits for the place of a paced ctx's requests on the server (httpx.Pace).
+func (c *Client) Pace(ctx context.Context) error {
+	return httpx.Pace(ctx, c.http, c.api, c.authorization)
+}
+
 // Session is the session the client signed in to.
 func (c *Client) Session() Session { return c.session }
 
@@ -234,6 +309,8 @@ const submissionCapability = "urn:ietf:params:jmap:submission"
 const (
 	coreCapability = "urn:ietf:params:jmap:core"
 	mailCapability = "urn:ietf:params:jmap:mail"
+	// sieveCapability is JMAP for Sieve Scripts (RFC 9661).
+	sieveCapability = "urn:ietf:params:jmap:sieve"
 )
 
 // Session is the server's session resource (RFC 8620 §2) as the engine keeps it: where to ask,
@@ -246,6 +323,15 @@ type Session struct {
 	MailAccount string
 	// Submission is the primary account for submission, "" for none.
 	Submission string
+	// SieveAccount is the primary account for Sieve scripts (RFC 9661), "" when the server offers
+	// none.
+	SieveAccount string
+	// SieveExtensions are the Sieve extensions the Sieve account's server takes (its
+	// sieveExtensions), lowercased, at most maxSieveExtensions; none when it gave none.
+	SieveExtensions []string
+	// VacationAccount is the primary account for the vacation response (RFC 8621 §8), "" when
+	// the server offers none.
+	VacationAccount string
 	// State is the session's state.
 	State  string
 	Limits Limits
@@ -298,8 +384,8 @@ func (l Limits) within() Limits {
 }
 
 // readSession is the session as the engine keeps it: its API url on the server's own host, and
-// its other urls when they are on it too ("" otherwise), its mail and submission accounts ("" for
-// none) and its limits kept within bounds. An anonymous session (an empty username, as Stalwart
+// its other urls when they are on it too ("" otherwise), its mail, submission and Sieve accounts
+// ("" for none) and its limits kept within bounds. An anonymous session (an empty username, as Stalwart
 // answers one it did not sign in with) is ErrAuth.
 func readSession(data []byte, e endpoint) (Session, error) {
 	var s struct {
@@ -311,6 +397,9 @@ func readSession(data []byte, e endpoint) (Session, error) {
 		Username        *string                    `json:"username"`
 		PrimaryAccounts map[string]json.RawMessage `json:"primaryAccounts"`
 		Capabilities    map[string]json.RawMessage `json:"capabilities"`
+		Accounts        map[string]struct {
+			AccountCapabilities map[string]json.RawMessage `json:"accountCapabilities"`
+		} `json:"accounts"`
 	}
 	if json.Unmarshal(data, &s) != nil {
 		return Session{}, ErrMalformed
@@ -330,6 +419,15 @@ func readSession(data []byte, e endpoint) (Session, error) {
 	if _, ok := s.Capabilities[mailCapability]; ok {
 		out.MailAccount = primary(s.PrimaryAccounts, mailCapability)
 	}
+	if _, ok := s.Capabilities[sieveCapability]; ok {
+		out.SieveAccount = primary(s.PrimaryAccounts, sieveCapability)
+		if out.SieveAccount != "" {
+			out.SieveExtensions = sieveExtensions(s.Accounts[out.SieveAccount].AccountCapabilities[sieveCapability])
+		}
+	}
+	if _, ok := s.Capabilities[vacationCapability]; ok {
+		out.VacationAccount = primary(s.PrimaryAccounts, vacationCapability)
+	}
 	// Limits' fields read the capability's properties by name (encoding/json matches them
 	// without case).
 	var core Limits
@@ -341,6 +439,26 @@ func readSession(data []byte, e endpoint) (Session, error) {
 }
 
 // primary is the primary account for the capability, "" for none or one no Id can be.
+// sieveExtensions is an account's Sieve capability's sieveExtensions (RFC 9661 §1.3.2), lowercased:
+// its strings of a sane length, at most maxSieveExtensions; none when it lists none.
+func sieveExtensions(raw json.RawMessage) []string {
+	var c struct {
+		Extensions []json.RawMessage `json:"sieveExtensions"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &c) != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range c.Extensions {
+		var name string
+		if len(out) >= maxSieveExtensions || json.Unmarshal(e, &name) != nil || name == "" || len(name) > maxSieveExtension {
+			continue
+		}
+		out = append(out, strings.ToLower(name))
+	}
+	return out
+}
+
 func primary(accounts map[string]json.RawMessage, capability string) string {
 	var id string
 	if raw, ok := accounts[capability]; !ok || json.Unmarshal(raw, &id) != nil || len(id) > maxAccountID {
@@ -537,7 +655,23 @@ func (c *Client) fetch(ctx context.Context, method, target string, body []byte, 
 		contentType = "application/json"
 	}
 	return c.do(ctx, request{method: method, target: target, body: body, contentType: contentType, redirects: redirects,
-		limit: maxResponse, wait: timeout, tooLarge: ErrMalformed})
+		limit: c.responseLimit(), wait: timeout, tooLarge: ErrMalformed})
+}
+
+// responseLimit is the most of the session or a plain answer read: Auth.MaxResponse, else maxResponse.
+func (c *Client) responseLimit() int {
+	if c.maxResponse > 0 {
+		return c.maxResponse
+	}
+	return maxResponse
+}
+
+// apiLimit is the most of an API answer read: Auth.MaxAPIResponse, else maxAPIResponse.
+func (c *Client) apiLimit() int {
+	if c.maxAPIResponse > 0 {
+		return c.maxAPIResponse
+	}
+	return maxAPIResponse
 }
 
 // request is one HTTP request to the server.
@@ -552,13 +686,58 @@ type request struct {
 	wait time.Duration
 }
 
+// errHeadersLate is a request whose answer's headers did not come within headersWait.
+var errHeadersLate = errors.New("jmap: no answer within the headers' wait")
+
+// headersBound is one request's wait for its answer's headers (headersWait): started each time
+// the request is written, stopped once an answer's first byte comes or the request ends.
+type headersBound struct {
+	late func()
+
+	mu      sync.Mutex
+	running func() bool
+}
+
+func (b *headersBound) start() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.running != nil {
+		b.running()
+	}
+	b.running = headersTimer(headersWait, b.late)
+}
+
+func (b *headersBound) stop() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.running != nil {
+		b.running()
+		b.running = nil
+	}
+}
+
 // do makes the request: 200 or 201 answers its body (at most r.limit) and the Server header.
 func (c *Client) do(ctx context.Context, r request) ([]byte, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.wait)
 	defer cancel()
+	// The answer's headers are waited for headersWait at most, whatever the request may take,
+	// counted from when the request's body is written (as http.Transport's ResponseHeaderTimeout
+	// is): neither the body's sending nor a server's pause waited out before a request goes again
+	// is in it.
+	ctx, late := context.WithCancelCause(ctx)
+	defer late(nil)
+	bound := &headersBound{late: func() { late(errHeadersLate) }}
+	defer bound.stop()
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest:         func(httptrace.WroteRequestInfo) { bound.start() },
+		GotFirstResponseByte: bound.stop,
+	})
 	var reader io.Reader
 	if r.body != nil {
 		reader = bytes.NewReader(r.body)
+	}
+	if c.account != "" && retry.AccountOf(ctx) == "" {
+		ctx = retry.WithAccount(ctx, c.account)
 	}
 	req, err := http.NewRequestWithContext(ctx, r.method, r.target, reader)
 	if err != nil {
@@ -580,7 +759,12 @@ func (c *Client) do(ctx context.Context, r request) ([]byte, string, error) {
 		return nil
 	}
 	resp, err := h.Do(req)
+	bound.stop()
 	if err != nil {
+		if errors.Is(context.Cause(ctx), errHeadersLate) {
+			// The server took the request and never answered it: unreachable, as a dropped one is.
+			return nil, "", ErrTransport
+		}
 		if errors.Is(err, httpx.ErrNotSent) && req.Context().Err() == nil {
 			// Ended waiting out the server's pause, never sent, the caller still waiting: the
 			// server asking to wait. A caller that ended is cancelled, below.
@@ -592,7 +776,7 @@ func (c *Client) do(ctx context.Context, r request) ([]byte, string, error) {
 		if errors.Is(err, context.Canceled) {
 			return nil, "", ErrCancelled
 		}
-		return nil, "", ErrTransport
+		return nil, "", transportErr(err)
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {

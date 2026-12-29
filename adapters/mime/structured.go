@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/outwright/outwright-engine/adapters/textcodec"
 )
 
 // maxParams is the most parameters read from one header.
@@ -194,8 +196,8 @@ func percentDecode(s string) []byte {
 	out := make([]byte, 0, len(in))
 	for i := 0; i < len(in); {
 		if in[i] == '%' && i+2 < len(in) {
-			if hi, ok := hexDigit(in[i+1]); ok {
-				if lo, ok := hexDigit(in[i+2]); ok {
+			if hi, ok := textcodec.HexDigit(in[i+1]); ok {
+				if lo, ok := textcodec.HexDigit(in[i+2]); ok {
 					out = append(out, hi<<4|lo)
 					i += 3
 					continue

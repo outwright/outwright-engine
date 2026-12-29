@@ -243,7 +243,7 @@ func (d Deps) newMeeting(ctx context.Context, params map[string]string) (meeting
 	if err != nil {
 		return meetingChange{}, err
 	}
-	guests, err := addresses(params["guests"], own)
+	guests, err := addresses(params["guests"], own, d.limits().MaxGuests)
 	if err != nil {
 		return meetingChange{}, err
 	}
@@ -266,11 +266,11 @@ func (d Deps) newMeeting(ctx context.Context, params map[string]string) (meeting
 // changes it, the guests taken off gone and those invited added; an event with no guests before
 // it and none invited is changed with calendar.update.
 func (d Deps) changedMeeting(ctx context.Context, m meetingChange, own string, before int, params map[string]string) (meetingChange, error) {
-	invite, err := addresses(params["invite"], own)
+	invite, err := addresses(params["invite"], own, d.limits().MaxGuests)
 	if err != nil {
 		return meetingChange{}, err
 	}
-	uninvite, err := addresses(params["uninvite"], own)
+	uninvite, err := addresses(params["uninvite"], own, d.limits().MaxGuests)
 	if err != nil {
 		return meetingChange{}, err
 	}
@@ -315,8 +315,8 @@ func (d Deps) changedMeeting(ctx context.Context, m meetingChange, own string, b
 	for _, u := range m.uninvited {
 		delete(seen, strings.ToLower(u))
 	}
-	if len(seen) > maxGuests {
-		return meetingChange{}, &commands.Failure{Code: protocol.CodeResolveFailed, Msg: fmt.Sprintf("A meeting has at most %d guests.", maxGuests),
+	if len(seen) > d.limits().MaxGuests {
+		return meetingChange{}, &commands.Failure{Code: protocol.CodeResolveFailed, Msg: fmt.Sprintf("A meeting has at most %d guests.", d.limits().MaxGuests),
 			Param: "invite"}
 	}
 	_, movesStart := params["start"]
@@ -329,7 +329,7 @@ func (d Deps) changedMeeting(ctx context.Context, m meetingChange, own string, b
 // addresses reads a list of addresses, "a@b.example" or "Name <a@b.example>", split at commas,
 // semicolons and line breaks; own (the organiser) is left out, and each address is kept once. An
 // entry that is not one address, or more than maxGuests, is resolve_failed.
-func addresses(text, own string) ([]model.Address, error) {
+func addresses(text, own string, most int) ([]model.Address, error) {
 	var out []model.Address
 	seen := map[string]bool{strings.ToLower(own): true}
 	for _, entry := range strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == ';' || r == '\n' || r == '\r' }) {
@@ -345,8 +345,8 @@ func addresses(text, own string) ([]model.Address, error) {
 			seen[key] = true
 			out = append(out, a)
 		}
-		if len(out) > maxGuests {
-			return nil, commands.Fail(protocol.CodeResolveFailed, "A meeting has at most %d guests.", maxGuests)
+		if len(out) > most {
+			return nil, commands.Fail(protocol.CodeResolveFailed, "A meeting has at most %d guests.", most)
 		}
 	}
 	return out, nil

@@ -7,9 +7,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -107,7 +110,13 @@ func openHarnessSealed(t testing.TB, path, driver string, sealer store.Sealer) *
 	return h
 }
 
+// copyFile copies a file; a large one on a Mac as a clone, which takes no time whatever its size.
 func copyFile(from, to string) error {
+	if info, err := os.Stat(from); err == nil && runtime.GOOS == "darwin" && info.Size() > 64<<20 {
+		if exec.Command("cp", "-c", from, to).Run() == nil {
+			return nil
+		}
+	}
 	in, err := os.Open(from)
 	if err != nil {
 		return err
@@ -262,27 +271,31 @@ func (h *harness) ids(t testing.TB) sampleIDs {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The same messages every run, in id order: the first 200, and the first with an attachment
+	// and a body however far it is.
 	longest := 0
-	for _, id := range index {
-		if len(out.messages) >= 200 {
+	for _, id := range slices.Sorted(maps.Values(index)) {
+		if len(out.messages) >= 200 && out.attachment != 0 {
 			break
 		}
 		m, err := h.db.Message(ctx, id)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if m.HasAttachment && m.HasBody && out.attachment == 0 {
+			out.attachment = id
+		}
+		if len(out.messages) >= 200 {
+			continue
+		}
 		out.messages = append(out.messages, id)
 		if m.ThreadCount > longest {
 			longest, out.thread = m.ThreadCount, id
-		}
-		if m.HasAttachment && m.HasBody && out.attachment == 0 {
-			out.attachment = id
 		}
 		if m.HasBody && out.held == 0 {
 			out.held = id
 		}
 	}
-	slices.Sort(out.messages)
 	if len(out.messages) == 0 {
 		t.Fatal("no message in the Inbox")
 	}
@@ -290,7 +303,7 @@ func (h *harness) ids(t testing.TB) sampleIDs {
 		out.held = out.messages[0]
 	}
 	if out.attachment == 0 {
-		out.attachment = out.held
+		t.Fatal("no message in the Inbox with an attachment and a body")
 	}
 	return out
 }

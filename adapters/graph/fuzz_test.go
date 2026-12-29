@@ -52,3 +52,15 @@ func FuzzMailWriteAnswers(f *testing.F) {
 	mailWriteAnswersSeeds(f, func(data []byte) { f.Add(data) })
 	f.Fuzz(checkMailWriteAnswers)
 }
+
+// FuzzFolderMessages reads arbitrary bytes as a page of folders with their messages' ids.
+func FuzzFolderMessages(f *testing.F) {
+	folderMessagesSeeds(f, func(data []byte) { f.Add(data) })
+	f.Fuzz(checkFolderMessages)
+}
+
+// FuzzFileListing reads arbitrary bytes as a listing of a message's attachments.
+func FuzzFileListing(f *testing.F) {
+	fileListingSeeds(f, func(data []byte) { f.Add(data) })
+	f.Fuzz(checkFileListing)
+}

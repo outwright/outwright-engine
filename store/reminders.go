@@ -5,9 +5,7 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 
@@ -44,7 +42,7 @@ type HandedReminder struct {
 // its id: what a daemon started again compares its plan with.
 func (s *Store) HandedReminders(ctx context.Context) (map[string]HandedReminder, error) {
 	var text sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT value FROM calendar_meta WHERE key = ?`, handedKey).Scan(&text)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT value FROM calendar_meta WHERE key = ?`, handedKey).Scan(&text)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !text.Valid) {
 		return map[string]HandedReminder{}, nil
 	}
@@ -72,83 +70,84 @@ func (s *Store) SetHandedReminders(ctx context.Context, handed map[string]Handed
 	return wrap("set handed reminders", err)
 }
 
-// EventStamps is a stamp of each of the account's events (account "": the subscribed calendars'),
-// one that changes whenever anything a client shows of the event changes: comparing two tells the
-// events added, changed and removed between them.
-func (s *Store) EventStamps(ctx context.Context, account model.AccountID) (map[model.EventID]string, error) {
+// StampMark is where the events' and contacts' changes stand now: EventsChangedSince and
+// ContactsChangedSince read what changed after it. Each change a client is told of (anything it
+// shows of an event or a contact) moves it on as it is written.
+func (s *Store) StampMark(ctx context.Context) (int64, error) {
+	var mark int64
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT value FROM stamp_count`).Scan(&mark)
+	return mark, wrap("stamp mark", err)
+}
+
+// Changed is what changed of an account's events or contacts since a mark, each in id order.
+type Changed[ID ~int64] struct {
+	Added, Changed, Removed []ID
+	// Calendars is the calendar of each event told (none for contacts).
+	Calendars map[ID]model.CalendarID
+}
+
+// Any is whether anything changed.
+func (c Changed[ID]) Any() bool { return len(c.Added)+len(c.Changed)+len(c.Removed) > 0 }
+
+// EventsChangedSince is what changed of the account's events (account "": the subscribed
+// calendars') since mark: made, changed, or removed, as many of each as maxStamped.
+func (s *Store) EventsChangedSince(ctx context.Context, account model.AccountID, mark int64) (Changed[model.EventID], error) {
 	filter, args := "account = ?", []any{string(account)}
 	if account == "" {
 		filter, args = "account IS NULL", nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, coalesce(etag, ''), series_json, coalesce(pending_json, ''),
-		coalesce(conflict_json, ''), change_failed, hidden, coalesce(failed_reply_json, ''), coalesce(server_replied_json, ''),
-		revision FROM event WHERE `+filter+` ORDER BY id LIMIT ?`, append(args, maxStamped)...)
-	if err != nil {
-		return nil, wrap("event stamps", err)
-	}
-	return stamps[model.EventID](rows, 9, "event stamps")
+	return changedSince[model.EventID](ctx, s.readDB(ctx), "event", filter, args, mark)
 }
 
-// EventCalendars is the calendar of each of the account's events ("" for the subscribed
-// calendars), as many as EventStamps holds.
-func (s *Store) EventCalendars(ctx context.Context, account model.AccountID) (map[model.EventID]model.CalendarID, error) {
-	filter, args := "account = ?", []any{string(account)}
-	if account == "" {
-		filter, args = "account IS NULL", nil
+// ContactsChangedSince is EventsChangedSince of the account's contacts.
+func (s *Store) ContactsChangedSince(ctx context.Context, account model.AccountID, mark int64) (Changed[model.ContactID], error) {
+	return changedSince[model.ContactID](ctx, s.readDB(ctx), "contact", "account = ?", []any{string(account)}, mark)
+}
+
+// changedSince reads the rows of table (event or contact) stamped after mark, and those removed
+// after it that were there at mark.
+func changedSince[ID ~int64](ctx context.Context, db execer, table, filter string, args []any, mark int64) (Changed[ID], error) {
+	op := table + " changes"
+	calendar := "0"
+	if table == "event" {
+		calendar = "calendar"
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, calendar FROM event WHERE `+filter+` ORDER BY id LIMIT ?`, append(args, maxStamped)...)
+	out := Changed[ID]{Calendars: map[ID]model.CalendarID{}}
+	rows, err := db.QueryContext(ctx, `SELECT id, `+calendar+`, born > ? FROM `+table+` WHERE `+filter+` AND stamp > ?
+		ORDER BY id LIMIT ?`, append(append([]any{mark}, args...), mark, maxStamped)...)
 	if err != nil {
-		return nil, wrap("event calendars", err)
+		return Changed[ID]{}, wrap(op, err)
 	}
 	defer rows.Close()
-	out := map[model.EventID]model.CalendarID{}
 	for rows.Next() {
-		var id, calendar int64
-		if err := rows.Scan(&id, &calendar); err != nil {
-			return nil, wrap("event calendars", err)
+		var id, cal int64
+		var born bool
+		if err := rows.Scan(&id, &cal, &born); err != nil {
+			return Changed[ID]{}, wrap(op, err)
 		}
-		out[model.EventID(id)] = model.CalendarID(calendar)
+		if born {
+			out.Added = append(out.Added, ID(id))
+		} else {
+			out.Changed = append(out.Changed, ID(id))
+		}
+		out.Calendars[ID(id)] = model.CalendarID(cal)
 	}
-	return out, wrap("event calendars", rows.Err())
-}
-
-// ContactStamps is a stamp of each of the account's contacts, as EventStamps.
-func (s *Store) ContactStamps(ctx context.Context, account model.AccountID) (map[model.ContactID]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, coalesce(etag, ''), details_json, coalesce(pending_change, ''),
-		coalesce(conflict_json, ''), change_failed, photo_failed, coalesce(length(photo), 0), revision
-		FROM contact WHERE account = ? LIMIT ?`, string(account), maxStamped)
+	if err := rows.Err(); err != nil {
+		return Changed[ID]{}, wrap(op, err)
+	}
+	gone, err := db.QueryContext(ctx, `SELECT id, calendar FROM stamp_gone WHERE kind = ? AND `+filter+` AND stamp > ? AND born <= ?
+		ORDER BY id LIMIT ?`, append(append([]any{table}, args...), mark, mark, maxStamped)...)
 	if err != nil {
-		return nil, wrap("contact stamps", err)
+		return Changed[ID]{}, wrap(op, err)
 	}
-	return stamps[model.ContactID](rows, 8, "contact stamps")
-}
-
-// stamps reads rows of an id and n columns as the id's hash of the columns.
-func stamps[ID ~int64](rows *sql.Rows, n int, op string) (map[ID]string, error) {
-	defer rows.Close()
-	out := map[ID]string{}
-	values := make([]sql.RawBytes, n)
-	targets := make([]any, n+1)
-	var id int64
-	targets[0] = &id
-	for i := range values {
-		targets[i+1] = &values[i]
-	}
-	for rows.Next() {
-		if err := rows.Scan(targets...); err != nil {
-			return nil, wrap(op, err)
+	defer gone.Close()
+	for gone.Next() {
+		var id, cal int64
+		if err := gone.Scan(&id, &cal); err != nil {
+			return Changed[ID]{}, wrap(op, err)
 		}
-		h := sha256.New()
-		for _, v := range values {
-			// Each column with its length first, so no two rows hash alike by where a column ends.
-			var size [8]byte
-			for i, l := 0, len(v); i < 8; i, l = i+1, l>>8 {
-				size[i] = byte(l)
-			}
-			h.Write(size[:])
-			h.Write(v)
-		}
-		out[ID(id)] = hex.EncodeToString(h.Sum(nil)[:16])
+		out.Removed = append(out.Removed, ID(id))
+		out.Calendars[ID(id)] = model.CalendarID(cal)
 	}
-	return out, wrap(op, rows.Err())
+	return out, wrap(op, gone.Err())
 }

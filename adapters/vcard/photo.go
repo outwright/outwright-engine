@@ -25,13 +25,12 @@ const MaxPhotoSide = 8_000
 // claiming more pixels than a picture of a person needs (a decompression bomb) is refused before
 // memory follows the claim.
 func SafePhoto(data []byte) bool {
-	width, height, ok := photoSize(data)
-	return ok && width <= MaxPhotoSide && height <= MaxPhotoSide
+	return SafePhotoWithin(data, DefaultLimits())
 }
 
 // inlinePhoto is the photo a PHOTO property holds inline (a base64 data: URI, or ENCODING=b);
 // false for one at an address or past the cap.
-func inlinePhoto(p Property) ([]byte, bool) {
+func inlinePhoto(p Property, maxBytes int) ([]byte, bool) {
 	value := p.Value
 	var payload string
 	switch {
@@ -51,7 +50,7 @@ func inlinePhoto(p Property) ([]byte, bool) {
 	default:
 		return nil, false
 	}
-	if len(payload) > MaxPhotoBytes/3*4+16 {
+	if len(payload) > maxBytes/3*4+16 {
 		return nil, false
 	}
 	// Characters outside the base64 alphabet are ignored, as line breaks and spaces in it are.
@@ -62,7 +61,7 @@ func inlinePhoto(p Property) ([]byte, bool) {
 		return -1
 	}, payload)
 	data, err := base64.StdEncoding.DecodeString(payload)
-	if err != nil || len(data) > MaxPhotoBytes {
+	if err != nil || len(data) > maxBytes {
 		return nil, false
 	}
 	return data, true
@@ -72,7 +71,7 @@ func inlinePhoto(p Property) ([]byte, bool) {
 // before it) over the inline photo read, else over any other PHOTO; none removes the inline one.
 func (c Card) withPhoto(photo []byte, props []Property) []Property {
 	inline := slices.IndexFunc(props, func(p Property) bool {
-		_, ok := inlinePhoto(p)
+		_, ok := inlinePhoto(p, MaxPhotoBytes)
 		return p.Name == "PHOTO" && ok
 	})
 	if len(photo) == 0 {
@@ -102,4 +101,10 @@ func (c Card) withPhoto(photo []byte, props []Property) []Property {
 	p.Group = props[place].Group
 	props[place] = p
 	return props
+}
+
+// SafePhotoWithin is SafePhoto under limits.
+func SafePhotoWithin(data []byte, limits Limits) bool {
+	width, height, ok := photoSize(data)
+	return ok && width <= limits.MaxPhotoSide && height <= limits.MaxPhotoSide
 }

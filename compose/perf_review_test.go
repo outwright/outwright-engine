@@ -28,7 +28,7 @@ var slowPathsStore = storegen.Options{Seed: 7, Messages: 25_000, Accounts: 3, Bo
 // RUN=TestSlowPathsOfTheReview prints the figures, for a fix's before and after.
 func TestSlowPathsOfTheReview(t *testing.T) {
 	ctx := context.Background()
-	path := cachedCopy(t, upkept(t, generatedStore(t, slowPathsStore)))
+	path := cachedCopy(t, cachedStore(t, slowPathsStore))
 	var report strings.Builder
 	median := func(name string, params map[string]string) {
 		h := openHarness(t, path, "sqlite")

@@ -95,7 +95,7 @@ func (s *Store) SuggestedWords(ctx context.Context, prefix string, limit int) ([
 	if n := len([]rune(last)); n < 2 || n > 64 {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT term FROM (SELECT term, doc FROM message_vocab WHERE term >= ?1 AND term < ?2 LIMIT ?3)
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT term FROM (SELECT term, doc FROM message_vocab WHERE term >= ?1 AND term < ?2 LIMIT ?3)
 		WHERE term != ?1 ORDER BY doc DESC, term LIMIT ?4`, last, last+"\U0010FFFF", maxSuggestTerms+1, clampLimit(limit, maxSuggestions))
 	if err != nil {
 		return nil, wrap("suggested words", err)
@@ -188,7 +188,7 @@ func (s *Store) SearchEvents(ctx context.Context, text string, now time.Time, li
 					ids = append(ids, int64(id))
 				}
 				page := min(2*(wanted-len(found))+8, maxEventMatches-read)
-				rows, err := tx.QueryContext(ctx, occurrenceSelect+` WHERE `+walk.where+` AND e.hidden = 0`+filter+`
+				rows, err := tx.QueryContext(ctx, occurrenceSelect+` WHERE `+walk.where+` AND e.hidden = 0 AND `+listedEvent+filter+`
 					AND +o.id IN (SELECT rowid FROM occurrence_fts WHERE occurrence_fts MATCH ?)
 					AND +o.event NOT IN (SELECT value FROM json_each(?))
 					ORDER BY `+walk.order+` LIMIT ?`,
@@ -237,7 +237,7 @@ func (s *Store) SearchContacts(ctx context.Context, text string, books []model.A
 	}
 	// Walked in the order of the names shown (contact_name) until the page is full: a page of a
 	// common word reads about a page, and a rare one at most the contacts held.
-	query := `SELECT ` + contactColumns + ` FROM contact INDEXED BY contact_name WHERE ` + shownContact
+	query := `SELECT ` + contactColumns + ` FROM contact INDEXED BY contact_name WHERE ` + listedContact
 	if len(conditions) > 0 {
 		query += ` AND (` + strings.Join(conditions, " OR ") + `)`
 	}
@@ -256,14 +256,14 @@ func (s *Store) SearchContacts(ctx context.Context, text string, books []model.A
 func (s *Store) fillNameKeys(ctx context.Context) error {
 	// A store at a schema before the key (a test of an old migration) has nothing to fill.
 	var has int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('contact') WHERE name = 'name_key'`).Scan(&has); err != nil {
+	if err := s.readDB(ctx).QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('contact') WHERE name = 'name_key'`).Scan(&has); err != nil {
 		return wrap("fill name keys", err)
 	}
 	if has == 0 {
 		return nil
 	}
 	for range maxRows {
-		rows, err := s.db.QueryContext(ctx, `SELECT id, details_json FROM contact WHERE name_key IS NULL LIMIT 500`)
+		rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT id, details_json FROM contact WHERE name_key IS NULL LIMIT 500`)
 		if err != nil {
 			return wrap("fill name keys", err)
 		}

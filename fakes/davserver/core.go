@@ -107,7 +107,11 @@ type core struct {
 	redirects map[string]string
 	// beforeNextPut runs once as the next authorised PUT arrives, before it is answered.
 	beforeNextPut func()
-	requests      []Request
+	// beforeNext runs once as the next request of any kind arrives, before it is answered.
+	beforeNext func()
+	requests   []Request
+	// token is the OAuth access token taken as Bearer beside the password; none when "".
+	token string
 }
 
 func newCore(o Options, wellKnown string) *core {
@@ -138,6 +142,13 @@ func (c *core) serve(h host, w http.ResponseWriter, r *http.Request) {
 	if err != nil || len(data) > maxBody {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
+	}
+	c.mu.Lock()
+	before := c.beforeNext
+	c.beforeNext = nil
+	c.mu.Unlock()
+	if before != nil {
+		before()
 	}
 	path, _, _ := strings.Cut(r.RequestURI, "?")
 	req := request{method: r.Method, path: path, header: r.Header, body: string(data)}
@@ -176,7 +187,7 @@ func (c *core) respond(h host, r request) answer {
 		}
 		return respond(http.StatusMovedPermanently, [2]string{"Location", target})
 	}
-	if auth != "Basic "+base64.StdEncoding.EncodeToString([]byte(c.user+":"+c.password)) {
+	if auth != "Basic "+base64.StdEncoding.EncodeToString([]byte(c.user+":"+c.password)) && (c.token == "" || auth != "Bearer "+c.token) {
 		return respond(http.StatusUnauthorized, [2]string{"WWW-Authenticate", `Basic realm="fake"`})
 	}
 	if r.method == http.MethodPut && c.beforeNextPut != nil {
@@ -230,6 +241,22 @@ func (c *core) URL(path string) *url.URL {
 	return u
 }
 
+// AcceptToken takes this OAuth access token as a Bearer credential from now on, beside the
+// password, replacing any earlier one.
+func (c *core) AcceptToken(token string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.token = token
+}
+
+// AcceptPassword makes password the account's from now on: a password changed on the server, the
+// one the client keeps refused.
+func (c *core) AcceptPassword(password string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.password = password
+}
+
 // Requests are the requests so far: method, path and Authorization.
 func (c *core) Requests() []Request {
 	c.mu.Lock()
@@ -256,6 +283,13 @@ func (c *core) Redirect(path, target string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.redirects[path] = target
+}
+
+// BeforeNext runs action once, as the next request of any kind arrives and before it is answered.
+func (c *core) BeforeNext(action func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.beforeNext = action
 }
 
 // BeforeNextPut runs action once as the next PUT arrives, before it is answered (the owner
@@ -305,11 +339,14 @@ func locateMember(path, suffix string) (collection, uid string, ok bool) {
 	return path[:slash+1], name, true
 }
 
+// needPrivileges is a write's refusal for want of a privilege (RFC 3744 §7.1.1).
+const needPrivileges = `<d:error xmlns:d="DAV:"><d:need-privileges/></d:error>`
+
 // putRefusal is the refusal of a PUT: a read-only collection, a stale If-Match, or
 // If-None-Match: * over a resource that exists.
 func putRefusal(r request, etag string, exists, readOnly bool) (answer, bool) {
 	if readOnly {
-		return respond(http.StatusForbidden), true
+		return xmlAnswer(http.StatusForbidden, needPrivileges), true
 	}
 	if match, ok := r.value("If-Match"); ok && (!exists || match != etag) {
 		return respond(http.StatusPreconditionFailed), true
@@ -323,7 +360,7 @@ func putRefusal(r request, etag string, exists, readOnly bool) (answer, bool) {
 // deleteRefusal is the refusal of a DELETE of a resource that has etag.
 func deleteRefusal(r request, etag string, readOnly bool) (answer, bool) {
 	if readOnly {
-		return respond(http.StatusForbidden), true
+		return xmlAnswer(http.StatusForbidden, needPrivileges), true
 	}
 	if match, ok := r.value("If-Match"); ok && match != etag {
 		return respond(http.StatusPreconditionFailed), true

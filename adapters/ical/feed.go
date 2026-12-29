@@ -37,13 +37,17 @@ const FeedNameLength = 200
 
 // ReadFeed cuts one published VCALENDAR (RFC 5545) into one calendar object per UID. Only
 // VEVENTs are kept; VALARMs are dropped (a file someone else publishes does not ring the phone).
-func ReadFeed(data []byte) (FeedSplit, error) {
-	calendar, err := ReadPublished(data)
+func ReadFeed(data []byte) (FeedSplit, error) { return ReadFeedWith(data, DefaultLimits()) }
+
+// ReadFeedWith is ReadFeed within limits.
+func ReadFeedWith(data []byte, limits Limits) (FeedSplit, error) {
+	limits = limits.orDefaults()
+	calendar, err := ReadPublishedWith(data, limits)
 	if err != nil {
 		return FeedSplit{}, err
 	}
-	zones := writtenZones(calendar)
-	g, err := grouped(calendar)
+	zones := writtenZones(calendar, limits)
+	g, err := grouped(calendar, limits)
 	if err != nil {
 		return FeedSplit{}, err
 	}
@@ -65,11 +69,11 @@ func ReadFeed(data []byte) (FeedSplit, error) {
 		out = append(out, closing...)
 		parts.Components = append(parts.Components, events...)
 		written += len(out)
-		if written > MaxFeedOutputBytes {
+		if written > limits.MaxFeedOutputBytes {
 			return FeedSplit{}, ErrTooLarge
 		}
 		item := FeedObject{Href: "uid:" + uid, ETag: digest(out), Data: out}
-		if fitsOneResource(out, parts) {
+		if fitsOneResource(out, parts, limits) {
 			split.Objects = append(split.Objects, item)
 		} else {
 			split.Refused = append(split.Refused, FeedObject{Href: item.Href, ETag: item.ETag})
@@ -92,7 +96,7 @@ type writtenZone struct {
 
 // writtenZones is the file's zones by TZID, each written once: every object naming it carries
 // these bytes. A zone past its cap is left out.
-func writtenZones(calendar Component) map[string]writtenZone {
+func writtenZones(calendar Component, limits Limits) map[string]writtenZone {
 	zones := map[string]writtenZone{}
 	for _, zone := range calendar.Components {
 		if zone.Name != "VTIMEZONE" {
@@ -105,7 +109,7 @@ func writtenZones(calendar Component) map[string]writtenZone {
 		if _, seen := zones[id.Value]; seen {
 			continue
 		}
-		if data := Write(zone); len(data) <= MaxFeedZoneBytes {
+		if data := Write(zone); len(data) <= limits.MaxFeedZoneBytes {
 			zones[id.Value] = writtenZone{component: zone, data: data}
 		}
 	}
@@ -120,7 +124,7 @@ type groups struct {
 
 // grouped is the VEVENTs (VALARMs dropped) by UID in first-seen order, and those without a UID
 // refused.
-func grouped(calendar Component) (groups, error) {
+func grouped(calendar Component, limits Limits) (groups, error) {
 	g := groups{groups: map[string][]Component{}}
 	for _, event := range calendar.Components {
 		if event.Name != "VEVENT" {
@@ -138,7 +142,7 @@ func grouped(calendar Component) (groups, error) {
 		}
 		_, known := g.groups[uid]
 		isNew := uid == "" || !known
-		if isNew && len(g.order)+len(g.refused) >= MaxFeedObjects {
+		if isNew && len(g.order)+len(g.refused) >= limits.MaxFeedObjects {
 			return groups{}, ErrTooLarge
 		}
 		if uid == "" {
@@ -181,8 +185,8 @@ func zoneNames(events []Component, zones map[string]writtenZone) []string {
 // fitsOneResource reports whether an object is within one CalDAV resource's caps as Read reads
 // them: its bytes and its components. Lines, depth and properties were capped alike when the
 // file was read.
-func fitsOneResource(data []byte, calendar Component) bool {
-	if len(data) > MaxBytes {
+func fitsOneResource(data []byte, calendar Component, limits Limits) bool {
+	if len(data) > limits.MaxBytes {
 		return false
 	}
 	components := 0
@@ -191,7 +195,7 @@ func fitsOneResource(data []byte, calendar Component) bool {
 		next := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		components++
-		if components > MaxComponents {
+		if components > limits.MaxComponents {
 			return false
 		}
 		stack = append(stack, next.Components...)

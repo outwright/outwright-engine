@@ -335,18 +335,32 @@ const errUnknownCTE = "UNKNOWN-CTE"
 // and every section from a server without BINARY or one that cannot decode a part's encoding
 // (NO [UNKNOWN-CTE]), as the message has it.
 func (c *Client) Parts(ctx context.Context, uid uint32, sections []string) (map[string]SectionPart, error) {
+	return c.partsUpTo(ctx, uid, sections, -1)
+}
+
+// PartsUpTo is Parts with each part's body fetched no further than its first n bytes
+// (BODY.PEEK[<section>]<0.n>, BINARY.PEEK[<section>]<0.n>): a server that keeps to the range asked
+// sends no more of a longer part, whatever size its BODYSTRUCTURE tells. A MIME header is fetched
+// whole.
+func (c *Client) PartsUpTo(ctx context.Context, uid uint32, sections []string, n int) (map[string]SectionPart, error) {
+	return c.partsUpTo(ctx, uid, sections, max(n, 0))
+}
+
+// partsUpTo is Parts, each part's body no further than upTo bytes when upTo is not negative.
+func (c *Client) partsUpTo(ctx context.Context, uid uint32, sections []string, upTo int) (map[string]SectionPart, error) {
 	binary := c.has("BINARY")
-	got, err := c.sections(ctx, uid, sections, binary)
+	got, err := c.sections(ctx, uid, sections, binary, upTo)
 	var e *Error
 	if binary && errors.As(err, &e) && e.Kind == KindNo && e.Code == errUnknownCTE {
-		return c.sections(ctx, uid, sections, false)
+		return c.sections(ctx, uid, sections, false, upTo)
 	}
 	return got, err
 }
 
 // sections fetches sections of the message in one UID FETCH, each part's body by BINARY when
-// binary; ErrMessageGone when the server answered none.
-func (c *Client) sections(ctx context.Context, uid uint32, sections []string, binary bool) (map[string]SectionPart, error) {
+// binary, and no further than upTo bytes when upTo is not negative; ErrMessageGone when the server
+// answered none.
+func (c *Client) sections(ctx context.Context, uid uint32, sections []string, binary bool, upTo int) (map[string]SectionPart, error) {
 	if len(sections) == 0 || len(sections) > maxSections || !allValid(sections) {
 		return nil, ErrProtocolViolation
 	}
@@ -354,10 +368,14 @@ func (c *Client) sections(ctx context.Context, uid uint32, sections []string, bi
 	items := make([]string, 0, len(sections)+1)
 	items = append(items, "UID")
 	for _, s := range sections {
+		partial := ""
+		if upTo >= 0 && !strings.HasSuffix(s, mimeSuffix) {
+			partial = "<0." + strconv.Itoa(upTo) + ">"
+		}
 		if byBinary(s) {
-			items = append(items, "BINARY.PEEK["+s+"]")
+			items = append(items, "BINARY.PEEK["+s+"]"+partial)
 		} else {
-			items = append(items, "BODY.PEEK["+s+"]")
+			items = append(items, "BODY.PEEK["+s+"]"+partial)
 		}
 	}
 	out := map[string]SectionPart{}

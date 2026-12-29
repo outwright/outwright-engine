@@ -15,6 +15,8 @@ import (
 type metadata struct {
 	offered       bool
 	refusesWrites bool
+	// overAnswers answers every GETMETADATA with every entry, whatever was asked.
+	overAnswers bool
 	// failure answers every GETMETADATA and SETMETADATA NO with its text ("": answered).
 	failure string
 	entries map[string]string
@@ -33,6 +35,14 @@ func (s *Server) RefuseMetadataWrites() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.meta.refusesWrites = true
+}
+
+// OverAnswerMetadata answers every later GETMETADATA with every entry the server has, as a server
+// that does not keep to the names asked (RFC 5464 answers only those).
+func (s *Server) OverAnswerMetadata() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.meta.overAnswers = true
 }
 
 // FailMetadata answers every later GETMETADATA and SETMETADATA NO with text ("": answered again).
@@ -81,6 +91,9 @@ func (s *Server) getMetadata(id int, tag string, arguments []token) {
 		names = []string{text}
 	}
 	found := map[string]string{}
+	if s.meta.overAnswers {
+		maps.Copy(found, s.meta.entries)
+	}
 	for _, name := range names {
 		if v, ok := s.meta.entries[name]; ok {
 			found[name] = v

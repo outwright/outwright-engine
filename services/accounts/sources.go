@@ -29,6 +29,12 @@ type AddressSource interface {
 	Addresses(ctx context.Context, a model.Account) (found []model.SenderAddress, authoritative bool, err error)
 }
 
+// Leaver is a source told of an account about to be removed, while it can still sign in: what it
+// keeps on the account's server it may take away first, or it refuses the removal.
+type Leaver interface {
+	Leaving(ctx context.Context, a model.Account) error
+}
+
 // Suggested is the addresses the account's server knows and the account does not send from yet,
 // from the first source that has a word on the account: no wildcard, none of its own, each once,
 // at most model.MaxSenderAddresses. A source that fails gives no list; the owner types instead.

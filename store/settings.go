@@ -39,12 +39,19 @@ const (
 	// SettingAheadSpent is what fetching ahead took of an account's daily allowance (Gmail's) today:
 	// "2006-01-02 n" (the day, and the bytes taken on it), so a restart goes on from it.
 	SettingAheadSpent = "ahead_spent"
+	// SettingEventSourcePing is the ping, in seconds, an account's JMAP event source is asked for
+	// once a stream of it was cut for being quiet (a proxy's limit on a quiet connection); none is
+	// the engine's own.
+	SettingEventSourcePing = "event_source_ping"
 	// SettingUseJMAP is an account's Use JMAP: its mail over JMAP where its server offers it; on until
 	// turned off.
 	SettingUseJMAP = "use_jmap"
 	// SettingJMAPOffered is whether the account's server offers JMAP, as it last answered (a session
 	// and an Email/get, else a refusal); none until it has.
 	SettingJMAPOffered = "jmap_offered"
+	// SettingOAuthOffer is what the daily check of a password account's servers last found: when it
+	// ran, and whether they offer a sign-in by OAuth covering every side the account uses.
+	SettingOAuthOffer = "oauth_offer"
 	// SettingPushIncluded is whether push is included for the owner (the app's offering, Plus), as
 	// the app last told it: push renewal sets push up again only where it is; off until told.
 	SettingPushIncluded = "push_included"
@@ -55,7 +62,7 @@ const (
 
 // Setting is the daemon's setting under key as its JSON value; ok is false when none is set.
 func (s *Store) Setting(ctx context.Context, key string) (value string, ok bool, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT value FROM setting WHERE key = ?`, key).Scan(&value)
+	err = s.readDB(ctx).QueryRowContext(ctx, `SELECT value FROM setting WHERE key = ?`, key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -101,7 +108,7 @@ func (s *Store) ClearSetting(ctx context.Context, key string) error {
 // AccountSetting is the account's setting under key as its JSON value; ok is false when none is
 // set.
 func (s *Store) AccountSetting(ctx context.Context, account model.AccountID, key string) (value string, ok bool, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT value FROM account_setting WHERE account = ? AND key = ?`,
+	err = s.readDB(ctx).QueryRowContext(ctx, `SELECT value FROM account_setting WHERE account = ? AND key = ?`,
 		string(account), key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
@@ -206,15 +213,35 @@ func (s *Store) SetFocused(ctx context.Context, on bool) error {
 // it is no longer held.
 func (s *Store) DefaultAccount(ctx context.Context) (model.AccountID, error) {
 	id, err := stringSetting(s.Setting(ctx, SettingDefaultAccount))
-	if err != nil || id == "" {
+	if err != nil {
 		return "", err
 	}
-	if _, err := s.Account(ctx, model.AccountID(id)); errors.Is(err, ErrNoSuchAccount) {
+	if id != "" {
+		if _, err := s.Account(ctx, model.AccountID(id)); errors.Is(err, ErrNoSuchAccount) {
+			id = ""
+		} else if err != nil {
+			return "", err
+		}
+	}
+	// One turned off on this device is no one's default here: the first account that is on is,
+	// when the first account is off.
+	off, err := s.OffAccounts(ctx)
+	if err != nil || len(off) == 0 || (id != "" && !off[model.AccountID(id)]) {
+		return model.AccountID(id), err
+	}
+	all, err := s.Accounts(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(all) > 0 && !off[all[0].ID] && id == "" {
 		return "", nil
-	} else if err != nil {
-		return "", err
 	}
-	return model.AccountID(id), nil
+	for _, a := range all {
+		if !off[a.ID] {
+			return a.ID, nil
+		}
+	}
+	return "", nil
 }
 
 // SetDefaultAccount makes a held account the default; "" sets none (the first account).
@@ -346,29 +373,44 @@ func (s *Store) setAhead(ctx context.Context, key, value string) error {
 	})
 }
 
-// SyncWindowDays is how many days back each folder's mail is kept in step.
-func (s *Store) SyncWindowDays(ctx context.Context) (int, error) {
-	v, ok, err := s.Setting(ctx, SettingSyncWindowDays)
+// accountOrDevice is the account's own value of key, else the device's (what every account had
+// before the setting was each account's own, L184); ok is false when neither is set.
+func (s *Store) accountOrDevice(ctx context.Context, account model.AccountID, key string) (string, bool, error) {
+	v, ok, err := s.AccountSetting(ctx, account, key)
+	if err != nil || ok {
+		return v, ok, err
+	}
+	return s.Setting(ctx, key)
+}
+
+// SyncWindowDays is how many days back the account's folders are kept in step.
+func (s *Store) SyncWindowDays(ctx context.Context, account model.AccountID) (int, error) {
+	v, ok, err := s.accountOrDevice(ctx, account, SettingSyncWindowDays)
 	return numberSetting(v, ok, err, DefaultSyncWindowDays, MaxSyncWindowDays)
 }
 
-// SetSyncWindowDays sets the sync window, 1 to MaxSyncWindowDays days.
-func (s *Store) SetSyncWindowDays(ctx context.Context, days int) error {
+// SetSyncWindowDays sets the account's sync window, 1 to MaxSyncWindowDays days.
+func (s *Store) SetSyncWindowDays(ctx context.Context, account model.AccountID, days int) error {
+	return s.setAccountNumber(ctx, account, SettingSyncWindowDays, days, MaxSyncWindowDays)
+}
+
+// SetDeviceSyncWindowDays sets the window of every account that has none of its own.
+func (s *Store) SetDeviceSyncWindowDays(ctx context.Context, days int) error {
 	return s.setNumber(ctx, SettingSyncWindowDays, days, MaxSyncWindowDays)
 }
 
-// FetchAhead is how the window's bodies are fetched ahead now.
-func (s *Store) FetchAhead(ctx context.Context) (FetchAhead, error) {
+// FetchAhead is how the account's bodies are fetched ahead now; TotalMB is the device's.
+func (s *Store) FetchAhead(ctx context.Context, account model.AccountID) (FetchAhead, error) {
 	var f FetchAhead
-	v, ok, err := s.Setting(ctx, SettingFetchAhead)
+	v, ok, err := s.accountOrDevice(ctx, account, SettingFetchAhead)
 	if f.On, err = boolSetting(v, ok, err, true); err != nil {
 		return FetchAhead{}, err
 	}
-	v, ok, err = s.Setting(ctx, SettingFetchAheadMetered)
+	v, ok, err = s.accountOrDevice(ctx, account, SettingFetchAheadMetered)
 	if f.OnMetered, err = boolSetting(v, ok, err, true); err != nil {
 		return FetchAhead{}, err
 	}
-	v, ok, err = s.Setting(ctx, SettingFetchAheadMessageMB)
+	v, ok, err = s.accountOrDevice(ctx, account, SettingFetchAheadMessageMB)
 	if f.MessageMB, err = numberSetting(v, ok, err, DefaultFetchAheadMessageMB, MaxFetchAheadMessageMB); err != nil {
 		return FetchAhead{}, err
 	}
@@ -379,19 +421,70 @@ func (s *Store) FetchAhead(ctx context.Context) (FetchAhead, error) {
 	return f, nil
 }
 
-// SetFetchAheadOn turns fetching ahead on or off.
-func (s *Store) SetFetchAheadOn(ctx context.Context, on bool) error {
+// SetFetchAheadOn turns fetching ahead on or off for the account.
+func (s *Store) SetFetchAheadOn(ctx context.Context, account model.AccountID, on bool) error {
+	return s.setAccountAhead(ctx, account, SettingFetchAhead, jsonOf(on))
+}
+
+// SetDeviceFetchAheadOn turns fetching ahead on or off for every account that has no choice of its own.
+func (s *Store) SetDeviceFetchAheadOn(ctx context.Context, on bool) error {
 	return s.setAhead(ctx, SettingFetchAhead, jsonOf(on))
 }
 
-// SetFetchAheadOnMetered lets bodies be fetched ahead on a metered connection, or not.
-func (s *Store) SetFetchAheadOnMetered(ctx context.Context, on bool) error {
+// SetFetchAheadOnMetered lets the account's bodies be fetched ahead on a metered connection, or not.
+func (s *Store) SetFetchAheadOnMetered(ctx context.Context, account model.AccountID, on bool) error {
+	return s.setAccountAhead(ctx, account, SettingFetchAheadMetered, jsonOf(on))
+}
+
+// SetDeviceFetchAheadOnMetered is SetFetchAheadOnMetered for every account that has no choice of its own.
+func (s *Store) SetDeviceFetchAheadOnMetered(ctx context.Context, on bool) error {
 	return s.setAhead(ctx, SettingFetchAheadMetered, jsonOf(on))
 }
 
-// SetFetchAheadMessageMB sets the largest message fetched ahead, 1 to MaxFetchAheadMessageMB MB.
-func (s *Store) SetFetchAheadMessageMB(ctx context.Context, mb int) error {
+// SetFetchAheadMessageMB sets the account's largest message fetched ahead, 1 to MaxFetchAheadMessageMB MB.
+func (s *Store) SetFetchAheadMessageMB(ctx context.Context, account model.AccountID, mb int) error {
+	return s.setAccountNumber(ctx, account, SettingFetchAheadMessageMB, mb, MaxFetchAheadMessageMB)
+}
+
+// SetDeviceFetchAheadMessageMB is SetFetchAheadMessageMB for every account that has none of its own.
+func (s *Store) SetDeviceFetchAheadMessageMB(ctx context.Context, mb int) error {
 	return s.setNumber(ctx, SettingFetchAheadMessageMB, mb, MaxFetchAheadMessageMB)
+}
+
+func (s *Store) setAccountNumber(ctx context.Context, account model.AccountID, key string, n, most int) error {
+	if n < 1 || n > most {
+		return ErrSettingOutOfRange
+	}
+	return s.setAccountAhead(ctx, account, key, jsonOf(n))
+}
+
+// setAccountAhead keeps the account's own setting of how its mail is fetched ahead, and, when what
+// the account had (its own, else the device's) changed, lets its messages marked unfit be tried
+// again, in one write; the same value again changes nothing. An account not held is
+// ErrNoSuchAccount.
+func (s *Store) setAccountAhead(ctx context.Context, account model.AccountID, key, value string) error {
+	return s.write(ctx, "set "+key, func(tx execer) error {
+		if err := accountExists(ctx, tx, account); err != nil {
+			return err
+		}
+		// What the account had: its own value, else the device's; NULL when neither is set.
+		var was sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(
+			(SELECT value FROM account_setting WHERE account = ? AND key = ?),
+			(SELECT value FROM setting WHERE key = ?))`, string(account), key, key).Scan(&was); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO account_setting (account, key, value) VALUES (?, ?, ?)
+			ON CONFLICT (account, key) DO UPDATE SET value = excluded.value`, string(account), key, value); err != nil {
+			return err
+		}
+		if was.Valid && was.String == value {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE message SET unfit_until = 0, dropped = 0
+			WHERE account = ? AND (unfit_until != 0 OR dropped != 0)`, string(account))
+		return err
+	})
 }
 
 // SetFetchAheadTotalMB sets what the bodies held may come to, 1 to MaxFetchAheadTotalMB MB.

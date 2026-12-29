@@ -195,6 +195,11 @@ func (d Deps) refresh(ctx context.Context, req commands.Request, sink commands.S
 	if err != nil {
 		return commands.Result{}, err
 	}
+	// One turned off on this device is refreshed only when named: its setup still goes.
+	off, err := d.Mail.OffAccounts(ctx)
+	if err != nil {
+		return commands.Result{}, err
+	}
 	ids := make([]model.AccountID, 0, len(accounts))
 	for _, a := range accounts {
 		ids = append(ids, a.ID)
@@ -204,6 +209,8 @@ func (d Deps) refresh(ctx context.Context, req commands.Request, sink commands.S
 			return commands.Result{}, commands.Fail(protocol.CodeNotFound, "you have no such account")
 		}
 		ids = []model.AccountID{named}
+	} else {
+		ids = slices.DeleteFunc(ids, func(id model.AccountID) bool { return off[id] })
 	}
 	var shown []mailservice.Scope
 	switch area {
@@ -268,7 +275,8 @@ func (d Deps) refreshArea(ctx context.Context, req commands.Request, area string
 		}
 		var beside func(context.Context, model.Account) error
 		if d.DAV != nil {
-			beside = d.DAV.Refresh
+			// The owner asked: calendars and contacts held for their own refusal are asked again.
+			beside = func(ctx context.Context, a model.Account) error { return d.DAV.RefreshParts(ctx, a, true, true) }
 		}
 		d.Mail.RefreshAccounts(ctx, ids, true, beside)
 		d.replan(ctx)

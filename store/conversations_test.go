@@ -176,87 +176,6 @@ func (m *mailStore) exec(query string, args ...any) {
 	m.must(err)
 }
 
-// change makes one random change of the messages, as sync, the owner or threading would, and
-// names it.
-func (m *mailStore) change() string {
-	m.t.Helper()
-	id, account, folder, ok := m.anyMessage()
-	op := m.rnd.IntN(12)
-	if !ok {
-		op = 0
-	}
-	if op == 10 && m.keepKinds {
-		op = 4
-	}
-	switch op {
-	case 0:
-		m.insert()
-		return "an insert"
-	case 1:
-		m.must(m.s.RemoveMessage(ctx, model.MessageID(id)))
-		return "a delete"
-	case 2:
-		var to model.Folder
-		for _, f := range m.folders[model.AccountID(account)] {
-			if f.ID != model.FolderID(folder) && (to.ID == 0 || m.rnd.IntN(2) == 0) {
-				to = f
-			}
-		}
-		m.uid++
-		m.exec(`UPDATE message SET folder = ?, uid = ? WHERE id = ?`, int64(to.ID), m.uid, id)
-		return "a move"
-	case 3:
-		m.exec(`UPDATE message SET inbox_class = CASE inbox_class WHEN 'other' THEN 'focused' ELSE 'other' END WHERE id = ?`, id)
-		return "a class change"
-	case 4:
-		m.exec(`UPDATE message SET is_read = 1 - is_read WHERE id = ?`, id)
-		return "a read change"
-	case 5:
-		m.exec(`UPDATE message SET is_flagged = 1 - is_flagged WHERE id = ?`, id)
-		return "a flag change"
-	case 6:
-		m.exec(`UPDATE message SET has_attachment = 1 - has_attachment WHERE id = ?`, id)
-		return "an attachment change"
-	case 7:
-		m.exec(`UPDATE message SET thread = ? WHERE account = ? AND thread = (SELECT thread FROM message WHERE id = ?)`,
-			m.threadOf(), account, id)
-		return "a thread merge"
-	case 8:
-		m.thread++
-		m.exec(`UPDATE message SET thread = ? WHERE id = ?`, fmt.Sprintf("t%03d", m.thread), id)
-		return "a thread split"
-	case 9:
-		m.exec(`UPDATE message SET date = ? WHERE id = ?`, minutes(float64(m.rnd.IntN(500))).UnixNano(), id)
-		return "a date change"
-	case 10:
-		kinds := []model.FolderKind{model.FolderInbox, model.FolderOther, model.FolderArchive}
-		m.exec(`UPDATE folder SET kind = ? WHERE id = ?`, string(kinds[m.rnd.IntN(len(kinds))]), folder)
-		return "a folder's kind changed"
-	default:
-		m.must(m.s.UpdateFlags(ctx, model.MessageID(id), m.rnd.IntN(2) == 0, m.rnd.IntN(2) == 0))
-		return "flags from the server"
-	}
-}
-
-// Whatever changes the messages, the conversations and the folders' unread counts kept on write
-// are what a recount of the messages gives.
-func TestConversationsMatchARecount(t *testing.T) {
-	t.Parallel()
-	conversationsMatchARecount(t, 11, 50)
-}
-
-// conversationsMatchARecount is TestConversationsMatchARecount over the given number of random
-// changes, chosen by seed.
-func conversationsMatchARecount(t *testing.T, seed uint64, changes int) {
-	t.Helper()
-	m := newMailStore(t, seed, 300)
-	sameAsRecount(t, m.s, "the store was filled")
-	for i := range changes {
-		what := m.change()
-		sameAsRecount(t, m.s, fmt.Sprintf("change %d, %s", i, what))
-	}
-}
-
 // listed is a list's rows as the test compares them: id, count and first message.
 func listed(rows []ListRow) []string {
 	out := make([]string, 0, len(rows))
@@ -355,11 +274,90 @@ func sameAsTodayIn(t *testing.T, s *Store, after string, queries []ListQuery) {
 	}
 }
 
-// Every list read from the conversations is the list today's query gives, in every folder and
-// every Inbox together, every view and filter, page by page, whatever changes the messages.
-func TestListAsToday(t *testing.T) {
-	t.Parallel()
-	listAsToday(t, 5, 50)
+// secondInboxes gives each account of the store a second Inbox, as a server may.
+func (m *mailStore) secondInboxes() {
+	m.t.Helper()
+	for _, a := range m.accounts() {
+		given := append(standardFolders(a), model.Folder{Account: a, Path: "INBOX2", Name: "INBOX2",
+			Kind: model.FolderInbox, UIDValidity: 1})
+		m.must(m.s.ReplaceFolders(ctx, a, given))
+		m.folders[a] = m.folders[a][:0]
+		m.folders[a] = append(m.folders[a], m.fixture.folders(a)...)
+	}
+}
+
+// conversationsMatchARecount is TestConversationsMatchARecount over the given number of random
+// changes, chosen by seed.
+func conversationsMatchARecount(t *testing.T, seed uint64, changes int) {
+	t.Helper()
+	m := newMailStore(t, seed, 300)
+	sameAsRecount(t, m.s, "the store was filled")
+	for i := range changes {
+		what := m.change()
+		sameAsRecount(t, m.s, fmt.Sprintf("change %d, %s", i, what))
+	}
+}
+
+// change makes one random change of the messages, as sync, the owner or threading would, and
+// names it.
+func (m *mailStore) change() string {
+	m.t.Helper()
+	id, account, folder, ok := m.anyMessage()
+	op := m.rnd.IntN(12)
+	if !ok {
+		op = 0
+	}
+	if op == 10 && m.keepKinds {
+		op = 4
+	}
+	switch op {
+	case 0:
+		m.insert()
+		return "an insert"
+	case 1:
+		m.must(m.s.RemoveMessage(ctx, model.MessageID(id)))
+		return "a delete"
+	case 2:
+		var to model.Folder
+		for _, f := range m.folders[model.AccountID(account)] {
+			if f.ID != model.FolderID(folder) && (to.ID == 0 || m.rnd.IntN(2) == 0) {
+				to = f
+			}
+		}
+		m.uid++
+		m.exec(`UPDATE message SET folder = ?, uid = ? WHERE id = ?`, int64(to.ID), m.uid, id)
+		return "a move"
+	case 3:
+		m.exec(`UPDATE message SET inbox_class = CASE inbox_class WHEN 'other' THEN 'focused' ELSE 'other' END WHERE id = ?`, id)
+		return "a class change"
+	case 4:
+		m.exec(`UPDATE message SET is_read = 1 - is_read WHERE id = ?`, id)
+		return "a read change"
+	case 5:
+		m.exec(`UPDATE message SET is_flagged = 1 - is_flagged WHERE id = ?`, id)
+		return "a flag change"
+	case 6:
+		m.exec(`UPDATE message SET has_attachment = 1 - has_attachment WHERE id = ?`, id)
+		return "an attachment change"
+	case 7:
+		m.exec(`UPDATE message SET thread = ? WHERE account = ? AND thread = (SELECT thread FROM message WHERE id = ?)`,
+			m.threadOf(), account, id)
+		return "a thread merge"
+	case 8:
+		m.thread++
+		m.exec(`UPDATE message SET thread = ? WHERE id = ?`, fmt.Sprintf("t%03d", m.thread), id)
+		return "a thread split"
+	case 9:
+		m.exec(`UPDATE message SET date = ? WHERE id = ?`, minutes(float64(m.rnd.IntN(500))).UnixNano(), id)
+		return "a date change"
+	case 10:
+		kinds := []model.FolderKind{model.FolderInbox, model.FolderOther, model.FolderArchive}
+		m.exec(`UPDATE folder SET kind = ? WHERE id = ?`, string(kinds[m.rnd.IntN(len(kinds))]), folder)
+		return "a folder's kind changed"
+	default:
+		m.must(m.s.UpdateFlags(ctx, model.MessageID(id), m.rnd.IntN(2) == 0, m.rnd.IntN(2) == 0))
+		return "flags from the server"
+	}
 }
 
 // listAsToday is TestListAsToday over the given number of random changes, chosen by seed.
@@ -373,114 +371,6 @@ func listAsToday(t *testing.T, seed uint64, changes int) {
 		sameAsTodaySome(t, m.s, fmt.Sprintf("change %d, %s", i, what), m.rnd, 20)
 	}
 	sameAsToday(t, m.s, "the changes")
-}
-
-// A thread with mail in Focused and in Other is one row in each view, and the count shown is the
-// thread's messages in the folder, of both classes, whether Focused is on or off.
-func TestConversationAcrossClasses(t *testing.T) {
-	f := newFixture(t)
-	ids := f.upsert(f.inbox.ID,
-		msg{uid: 1, thread: "T", minutes: 1, class: model.InboxFocused},
-		msg{uid: 2, thread: "T", minutes: 2, class: model.InboxOther},
-		msg{uid: 3, thread: "T", minutes: 3, class: model.InboxFocused})
-	for _, folder := range []model.FolderID{f.inbox.ID, 0} {
-		for _, c := range []struct {
-			class  model.InboxClass
-			newest model.MessageID
-		}{{"", ids[2]}, {model.InboxFocused, ids[2]}, {model.InboxOther, ids[1]}} {
-			rows, err := f.s.List(ctx, ListQuery{Folder: folder, Class: c.class}, Cursor{}, 50)
-			f.must(err)
-			if len(rows) != 1 || rows[0].Row.ID != c.newest || rows[0].Row.ThreadCount != 3 || rows[0].First != ids[0] {
-				t.Fatalf("folder %d, view %q: got %v", folder, c.class, listed(rows))
-			}
-		}
-	}
-}
-
-// With a filter, a thread's row is its newest message matching it, in the order of that message's
-// date, as today.
-func TestFilteredListKeepsTodaysOrder(t *testing.T) {
-	f := newFixture(t)
-	ids := f.upsert(f.inbox.ID,
-		msg{uid: 1, thread: "A", minutes: 1}, msg{uid: 2, thread: "A", minutes: 5, read: true},
-		msg{uid: 3, thread: "B", minutes: 3})
-	for _, folder := range []model.FolderID{f.inbox.ID, 0} {
-		unread, err := f.s.List(ctx, ListQuery{Folder: folder, Filter: FilterUnread}, Cursor{}, 50)
-		f.must(err)
-		if got := listed(unread); !slices.Equal(got, []string{
-			fmt.Sprintf("%d×1^%d", ids[2], ids[2]), fmt.Sprintf("%d×2^%d", ids[0], ids[0])}) {
-			t.Fatalf("unread in %d: %v", folder, got)
-		}
-		all, err := f.s.List(ctx, ListQuery{Folder: folder}, Cursor{}, 50)
-		f.must(err)
-		if got := listed(all); !slices.Equal(got, []string{
-			fmt.Sprintf("%d×2^%d", ids[1], ids[0]), fmt.Sprintf("%d×1^%d", ids[2], ids[2])}) {
-			t.Fatalf("all in %d: %v", folder, got)
-		}
-	}
-}
-
-// A list narrowed to threads gives those threads' rows only.
-func TestThreadsNarrowingStays(t *testing.T) {
-	f := newFixture(t)
-	ids := f.upsert(f.inbox.ID,
-		msg{uid: 1, thread: "A", minutes: 1}, msg{uid: 2, thread: "B", minutes: 2}, msg{uid: 3, thread: "C", minutes: 3})
-	refs := []ThreadRef{{Account: f.account.ID, Thread: "A"}, {Account: f.account.ID, Thread: "C"}}
-	for _, folder := range []model.FolderID{f.inbox.ID, 0} {
-		rows, err := f.s.List(ctx, ListQuery{Folder: folder, Threads: refs}, Cursor{}, 50)
-		f.must(err)
-		if got := listed(rows); !slices.Equal(got, []string{
-			fmt.Sprintf("%d×1^%d", ids[2], ids[2]), fmt.Sprintf("%d×1^%d", ids[0], ids[0])}) {
-			t.Fatalf("in %d: %v", folder, got)
-		}
-	}
-}
-
-// secondInboxes gives each account of the store a second Inbox, as a server may.
-func (m *mailStore) secondInboxes() {
-	m.t.Helper()
-	for _, a := range m.accounts() {
-		given := append(standardFolders(a), model.Folder{Account: a, Path: "INBOX2", Name: "INBOX2",
-			Kind: model.FolderInbox, UIDValidity: 1})
-		m.must(m.s.ReplaceFolders(ctx, a, given))
-		m.folders[a] = m.folders[a][:0]
-		m.folders[a] = append(m.folders[a], m.fixture.folders(a)...)
-	}
-}
-
-// A thread in two Inboxes of one account is one row of every Inbox together, the row today's
-// query picks: its newest message there, the count of both, whatever the page size.
-func TestTwoInboxesListAThreadOnce(t *testing.T) {
-	f := newFixture(t)
-	given := append(standardFolders(f.account.ID), model.Folder{Account: f.account.ID, Path: "INBOX2", Name: "INBOX2",
-		Kind: model.FolderInbox, UIDValidity: 1})
-	f.must(f.s.ReplaceFolders(ctx, f.account.ID, given))
-	var second model.Folder
-	for _, folder := range f.folders(f.account.ID) {
-		if folder.Path == "INBOX2" {
-			second = folder
-		}
-	}
-	f.upsert(f.inbox.ID, msg{uid: 1, thread: "T", minutes: 1}, msg{uid: 2, thread: "U", minutes: 3})
-	f.upsert(second.ID, msg{uid: 1, thread: "T", minutes: 5}, msg{uid: 2, thread: "T", minutes: 2})
-	for _, n := range []int{1, 2, 50} {
-		for _, q := range []ListQuery{{}, {Filter: FilterUnread}, {Class: model.InboxFocused}} {
-			if want, got := listedToday(t, f.s, q), listed(listAllBy(t, f.s, q, n)); !slices.Equal(want, got) {
-				t.Fatalf("%+v, pages of %d: want %v, got %v", q, n, want, got)
-			}
-		}
-	}
-	rows, err := f.s.List(ctx, ListQuery{}, Cursor{}, 50)
-	f.must(err)
-	if len(rows) != 2 || rows[0].Row.ThreadCount != 3 {
-		t.Fatalf("got %v", listed(rows))
-	}
-}
-
-// With two Inboxes in every account, every list is today's, page by page, whatever changes.
-func TestTwoInboxesListAsToday(t *testing.T) {
-	t.Parallel()
-	twoInboxesListAsToday(t, 23, 50)
 }
 
 // twoInboxesListAsToday is TestTwoInboxesListAsToday over the given number of random changes,

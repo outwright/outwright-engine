@@ -108,17 +108,25 @@ func ownAnswer(event Component, own Own) string {
 }
 
 // updated is an update of old: the owner's answer kept unless the time moved, the owner's alarms
-// kept.
+// kept. The update is the organiser's, so an answer not kept is asked again.
 func updated(event, old Component, own Own) Component {
-	answered := ownAnswer(old, own)
-	var result Component
-	if sameTiming(event, old) && answered != "" {
+	result, kept := keepingAnswer(event, old, own)
+	if !kept {
+		result = withOwnPartstat(result, "NEEDS-ACTION", own, false)
+	}
+	return result
+}
+
+// keepingAnswer is event with old's alarms and, while its timing is old's, the owner's answer in
+// old; kept is whether that answer was kept.
+func keepingAnswer(event, old Component, own Own) (result Component, kept bool) {
+	result = event
+	if answered := ownAnswer(old, own); sameTiming(event, old) && answered != "" {
 		result = withOwnPartstat(event, answered, own, answered != "NEEDS-ACTION")
-	} else {
-		result = withOwnPartstat(event, "NEEDS-ACTION", own, false)
+		kept = true
 	}
 	result.Components = withAlarmsOf(event.Components, old)
-	return result
+	return result, kept
 }
 
 // withAlarmsOf is components without their VALARMs, and old's after them.
@@ -206,6 +214,46 @@ func SettingPartstat(partstat string, calendar Component, own Own, recurrenceID 
 	return result
 }
 
+// Joining is the calendar with guest an ATTENDEE (NEEDS-ACTION) where it is not one yet: on every
+// VEVENT for the whole meeting (recurrenceID nil), else on the occurrence's override, made from
+// the series when there is none. Someone the meeting was forwarded to joins it this way when they
+// answer (RFC 5546 › 3.2.3); SettingPartstat then sets their answer.
+func Joining(calendar Component, guest string, recurrenceID *Property) Component {
+	who := address(guest)
+	if who == "" {
+		return calendar
+	}
+	line := NewProperty("ATTENDEE", "mailto:"+who, Parameter{Name: "PARTSTAT", Values: []string{"NEEDS-ACTION"}})
+	join := func(e Component) Component {
+		if slices.ContainsFunc(e.All("ATTENDEE"), func(a Property) bool { return address(a.Value) == who }) {
+			return e
+		}
+		out := e
+		out.Properties = append(slices.Clone(e.Properties), line)
+		return out
+	}
+	result := calendar
+	result.Components = slices.Clone(calendar.Components)
+	if recurrenceID == nil {
+		for i, c := range result.Components {
+			if c.Name == "VEVENT" {
+				result.Components[i] = join(c)
+			}
+		}
+		return result
+	}
+	if i := overrideIndex(result, recurrenceID); i >= 0 {
+		result.Components[i] = join(result.Components[i])
+		return result
+	}
+	series, ok := seriesEvent(calendar)
+	if !ok {
+		return calendar
+	}
+	result.Components = append(result.Components, join(occurrence(series, *recurrenceID)))
+	return result
+}
+
 // withOwnPartstat is event with the owner's ATTENDEE at partstat, through Replacing; unchanged
 // without one. The PARTSTAT keeps its place among the parameters.
 func withOwnPartstat(event Component, partstat string, own Own, dropRSVP bool) Component {
@@ -244,11 +292,20 @@ func occurrence(series Component, recurrenceID Property) Component {
 	if !ok1 || !ok2 {
 		return out
 	}
-	from, _, ok1 := parseICalTime(fromP.Value)
-	to, _, ok2 := parseICalTime(toP.Value)
+	from, fromForm, ok1 := parseICalTime(fromP.Value)
+	to, toForm, ok2 := parseICalTime(toP.Value)
 	first, form, ok3 := parseICalTime(recurrenceID.Value)
 	if !ok1 || !ok2 || !ok3 {
 		return out
+	}
+	// Two written alike (one zone, one form) are measured as their digits say, on the wall clock,
+	// so an occurrence keeps its length across a change of daylight saving time. Start and end in
+	// different zones or forms are measured as instants when both name one (RFC 5545 § 3.3.5).
+	alike := fromForm == toForm && fromP.Param("TZID") == toP.Param("TZID")
+	if fromAt, ok := instantOf(fromP); ok && !alike {
+		if toAt, ok := instantOf(toP); ok {
+			from, to = fromAt, toAt
+		}
 	}
 	length := max(to.Sub(from), 0)
 	endParams := params

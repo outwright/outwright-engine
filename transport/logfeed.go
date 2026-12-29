@@ -72,7 +72,7 @@ func (s *Server) sendTail(c *conn) {
 	if err != nil {
 		return
 	}
-	c.emit(context.Background(), c.broadcastSession, protocol.Event{Type: protocol.TypeLogs, Payload: b})
+	c.emit(c.life, c.broadcastSession, protocol.Event{Type: protocol.TypeLogs, Payload: b})
 }
 
 // feedHandler passes every record to the log and to the feed.

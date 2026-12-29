@@ -121,9 +121,29 @@ func Requests(calendar Component, guests []string, now time.Time) []ITIPMail {
 		for _, i := range gr.indices {
 			event := sharedEvent(meeting[i]).Replacing("DTSTAMP", stamp)
 			event.Components = nil
+			if !hasProp(event, "RECURRENCE-ID") {
+				event.Properties = append(event.Properties, leftOut(meeting, gr.indices)...)
+			}
 			sent = append(sent, event)
 		}
 		out = append(out, ITIPMail{Guests: gr.guests, Calendar: newMessage(MethodRequest, sent, calendar)})
+	}
+	return out
+}
+
+// leftOut is an EXDATE (RFC 5545 › 3.8.5.1) for each override of meeting that is not among
+// sent: an occurrence the guests were taken off stays off for them when a client reads the
+// series REQUEST as the whole meeting (RFC 5546 › 3.2.2), with no CANCEL each time. The
+// RECURRENCE-ID's value and form; a RANGE is the override's own and not carried.
+func leftOut(meeting []Component, sent []int) []Property {
+	var out []Property
+	for i, e := range meeting {
+		id, ok := e.First("RECURRENCE-ID")
+		if !ok || slices.Contains(sent, i) {
+			continue
+		}
+		id = sharedProperty(id)
+		out = append(out, Property{Name: "EXDATE", Params: withoutParams(id.Params, "RANGE"), Value: id.Value})
 	}
 	return out
 }
@@ -144,8 +164,10 @@ func sameUID(calendar Component, uid string) []Component {
 
 // OccurrenceCancels is the CANCELs of single occurrences (RFC 5546 › 3.2.5): a guest of the
 // series that an override no longer lists is told that occurrence is off for them, with its
-// RECURRENCE-ID and SEQUENCE. One per override, to every such guest among guests.
-func OccurrenceCancels(calendar Component, guests []string, now time.Time) []ITIPMail {
+// RECURRENCE-ID and SEQUENCE. One per override, to every such guest among guests. before is the
+// meeting as the guests were last told it (nil for a new one): a guest already left out of that
+// occurrence there, while on its series, has had the CANCEL and is not sent it again.
+func OccurrenceCancels(calendar Component, before *Component, guests []string, now time.Time) []ITIPMail {
 	series, ok := seriesEvent(calendar)
 	if !ok {
 		return nil
@@ -161,16 +183,34 @@ func OccurrenceCancels(calendar Component, guests []string, now time.Time) []ITI
 			invited = append(invited, a)
 		}
 	}
+	// The overrides the guests were told, by their RECURRENCE-ID's key.
+	told := map[string]Component{}
+	var toldSeries Component
+	if before != nil {
+		if s, ok := seriesEvent(*before); ok {
+			if u, ok := s.First("UID"); ok && u.Value == uid.Value {
+				toldSeries = s
+				for _, e := range sameUID(*before, uid.Value) {
+					if k, ok := recurrenceKey(e); ok {
+						told[k] = e
+					}
+				}
+			}
+		}
+	}
 	var out []ITIPMail
 	for _, o := range sameUID(calendar, uid.Value) {
-		if !hasProp(o, "RECURRENCE-ID") {
+		k, ok := recurrenceKey(o)
+		if !ok {
 			continue
 		}
+		was, wasTold := told[k]
 		var off []string
 		for _, g := range invited {
-			if !lists(o, g) {
-				off = append(off, g)
+			if lists(o, g) || wasTold && lists(toldSeries, g) && !lists(was, g) {
+				continue
 			}
+			off = append(off, g)
 		}
 		if len(off) == 0 {
 			continue

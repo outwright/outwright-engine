@@ -6,6 +6,7 @@ package mail
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/mail/writing"
@@ -42,6 +43,14 @@ func (c *Coordinator) Compose(ctx context.Context, r writing.Request, limit int)
 	return d, accountErr(err)
 }
 
+// unixOrZero is t in Unix seconds (t is whole seconds), 0 for the zero time.
+func unixOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.Unix()
+}
+
 // accountErr is a store's error with an account no longer there as ErrNoSuchAccount, and its
 // other errors as SyncErrors; writing's own errors stand.
 func accountErr(err error) error {
@@ -61,18 +70,26 @@ func accountErr(err error) error {
 // another account moves there, the old one deleted through the queue. A draft queued to be sent
 // is not written again (ErrSendPending): what goes is what the owner confirmed.
 func (c *Coordinator) KeepDraft(ctx context.Context, d writing.Draft, send bool) (model.MessageID, error) {
+	id, _, err := c.KeepDraftHeld(ctx, d, send, 0)
+	return id, err
+}
+
+// KeepDraftHeld is KeepDraft whose send waits hold (at most model.MaxHold) before it goes, so the
+// owner may take it back meanwhile (Undo send: DiscardSend), and that also answers the id of the
+// change queued (0 when none was).
+func (c *Coordinator) KeepDraftHeld(ctx context.Context, d writing.Draft, send bool, hold time.Duration) (model.MessageID, int64, error) {
 	ctx = ownersOwn(ctx)
 	st := c.cfg.Store
 	account, err := st.Account(ctx, d.Account)
 	if err != nil {
 		if errors.Is(err, store.ErrNoSuchAccount) {
-			return 0, ErrNoSuchAccount
+			return 0, 0, ErrNoSuchAccount
 		}
-		return 0, storeErr(err)
+		return 0, 0, storeErr(err)
 	}
 	drafts, err := c.draftsOf(ctx, d.Account)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	from := d.From
 	if from.Email == "" {
@@ -91,11 +108,11 @@ func (c *Coordinator) KeepDraft(ctx context.Context, d writing.Draft, send bool)
 		case errors.Is(err, store.ErrNoSuchMessage):
 			// Gone meanwhile: kept as a new draft.
 		case err != nil:
-			return 0, storeErr(err)
+			return 0, 0, storeErr(err)
 		default:
 			oldDrafts, err := c.draftsOf(ctx, old.Account)
 			if err != nil || old.Folder != oldDrafts {
-				return 0, ErrNotADraft
+				return 0, 0, ErrNotADraft
 			}
 			if old.Account == d.Account {
 				row.ID, row.UID = old.ID, old.UID
@@ -112,18 +129,29 @@ func (c *Coordinator) KeepDraft(ctx context.Context, d writing.Draft, send bool)
 	// The thread of the message the draft takes the place of, before it goes.
 	leavingThreads, err := st.ThreadsLeaving(ctx, []model.MessageID{leaving.ID})
 	if err != nil {
-		return 0, storeErr(err)
+		return 0, 0, storeErr(err)
 	}
-	id, err := st.KeepDraft(ctx, store.Draft{
+	var until time.Time
+	if send && hold > 0 {
+		// Rounded up to the second the queue counts in: the send never goes before the owner's
+		// Undo, which the app counts from its answer, has ended.
+		at := c.cfg.Now().Add(min(hold, model.MaxHold))
+		until = at.Truncate(time.Second)
+		if until.Before(at) {
+			until = until.Add(time.Second)
+		}
+	}
+	id, queued, err := st.KeepDraftQueued(ctx, store.Draft{
 		Row: row, Body: d.Raw, Facts: facts, Protection: d.Protection, Then: then, Leaving: leaving.ID,
+		HoldUntil: unixOrZero(until),
 	})
 	switch {
 	case errors.Is(err, store.ErrSendPending):
-		return 0, ErrSendPending
+		return 0, 0, ErrSendPending
 	case errors.Is(err, store.ErrNoSuchMessage):
-		return 0, ErrNotADraft
+		return 0, 0, ErrNotADraft
 	case err != nil:
-		return 0, storeErr(err)
+		return 0, 0, storeErr(err)
 	}
 	if row.ID == 0 {
 		c.mailChanged(d.Account, Change{Folder: drafts, Added: []model.MessageID{id}})
@@ -134,8 +162,11 @@ func (c *Coordinator) KeepDraft(ctx context.Context, d writing.Draft, send bool)
 		c.Queue().tellEffect(ctx, leaving, leavingThreads)
 		c.Changed(leaving.Account)
 	}
+	if !until.IsZero() {
+		c.wakeHeld(d.Account, until)
+	}
 	c.Changed(d.Account)
-	return id, nil
+	return id, queued, nil
 }
 
 // draftsOf is the account's Drafts folder.

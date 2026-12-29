@@ -207,7 +207,7 @@ func canRespond(readOnly bool, s model.EventSeries, own []string) bool {
 // invitation, anything else only on an own event.
 func allows(e model.EventEdit, readOnly bool, s model.EventSeries, own []string) bool {
 	switch e.Kind {
-	case model.EditRespond, model.EditOwnReminder, model.EditOrganiserChange:
+	case model.EditRespond, model.EditOwnReminder, model.EditOrganiserChange, model.EditForward:
 		return canRespond(readOnly, s, own)
 	default:
 		return canEditSeries(readOnly, s, own)
@@ -385,7 +385,7 @@ func scanCalendar(r scanner) (model.CalendarInfo, error) {
 }
 
 func (s *Store) calendarsWhere(ctx context.Context, op, query string, args ...any) ([]model.CalendarInfo, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readDB(ctx).QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, wrap(op, err)
 	}
@@ -411,7 +411,7 @@ func (s *Store) Calendars(ctx context.Context, account model.AccountID) ([]model
 // ones.
 func (s *Store) AllCalendars(ctx context.Context) ([]model.CalendarInfo, error) {
 	return s.calendarsWhere(ctx, "all calendars", `SELECT `+calendarColumns+` FROM calendar c LEFT JOIN account a ON a.id = c.account
-		WHERE c.gone = 0 ORDER BY c.account IS NULL, a.sort_order, a.email, c.name, c.id LIMIT ?`, maxRows)
+		WHERE c.gone = 0 AND (c.account IS NULL OR c.account NOT IN `+hiddenAccounts+`) ORDER BY c.account IS NULL, a.sort_order, a.email, c.name, c.id LIMIT ?`, maxRows)
 }
 
 // CalendarListing is a calendar as the server lists it; Color nil is the palette's.
@@ -570,7 +570,7 @@ func (s *Store) DefaultCalendar(ctx context.Context) (model.CalendarInfo, bool, 
 		`SELECT ` + calendarColumns + ` FROM calendar c JOIN account a ON a.id = c.account
 			WHERE c.gone = 0 AND c.is_read_only = 0 ORDER BY a.sort_order, a.email, c.id LIMIT 1`,
 	} {
-		c, err := scanCalendar(s.db.QueryRowContext(ctx, query))
+		c, err := scanCalendar(s.readDB(ctx).QueryRowContext(ctx, query))
 		if err == nil {
 			return c, true, nil
 		}
@@ -584,7 +584,7 @@ func (s *Store) DefaultCalendar(ctx context.Context) (model.CalendarInfo, bool, 
 // CalendarSyncToken is the calendar's last sync token; "" for none.
 func (s *Store) CalendarSyncToken(ctx context.Context, id model.CalendarID) (string, error) {
 	var token sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT sync_token FROM calendar WHERE id = ?`, int64(id)).Scan(&token)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT sync_token FROM calendar WHERE id = ?`, int64(id)).Scan(&token)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -601,7 +601,7 @@ func (s *Store) SetCalendarSyncToken(ctx context.Context, id model.CalendarID, t
 // before any listing.
 func (s *Store) WindowListedFrom(ctx context.Context, id model.CalendarID) (int, error) {
 	var day sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT window_listed_from FROM calendar WHERE id = ?`, int64(id)).Scan(&day)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT window_listed_from FROM calendar WHERE id = ?`, int64(id)).Scan(&day)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -624,7 +624,7 @@ func (s *Store) ClearCalendars(ctx context.Context, account model.AccountID) err
 // PendingEventChangeCount is how many of the account's events have changes not on the server yet.
 func (s *Store) PendingEventChangeCount(ctx context.Context, account model.AccountID) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM event WHERE account = ? AND pending_json IS NOT NULL`, string(account)).Scan(&n)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT count(*) FROM event WHERE account = ? AND pending_json IS NOT NULL`, string(account)).Scan(&n)
 	return n, wrap("pending event change count", err)
 }
 
@@ -678,7 +678,7 @@ func (s *Store) ReexpandAll(ctx context.Context, w Window, day int) error {
 // LaidOut is the day (yyyymmdd) and zone the events were last laid out for; 0 and "" before any.
 func (s *Store) LaidOut(ctx context.Context) (int, string, error) {
 	var day, zone sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT (SELECT value FROM calendar_meta WHERE key = 'laidOutDay'),
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT (SELECT value FROM calendar_meta WHERE key = 'laidOutDay'),
 		(SELECT value FROM calendar_meta WHERE key = 'laidOutZone')`).Scan(&day, &zone)
 	if err != nil {
 		return 0, "", wrap("laid out", err)
@@ -829,7 +829,7 @@ func (s *Store) OccurrencesMatching(ctx context.Context, text string, from, to t
 				[]any{unixFloor(from.Add(-timed)), to.Unix(), from.Unix(), from.Unix()}},
 		}
 		for _, r := range reads {
-			rows, err := tx.QueryContext(ctx, occurrenceSelect+` WHERE `+r.where+` AND e.hidden = 0`+filter+`
+			rows, err := tx.QueryContext(ctx, occurrenceSelect+` WHERE `+r.where+` AND e.hidden = 0 AND `+listedEvent+filter+`
 				ORDER BY o.start_utc, o.end_utc, o.event LIMIT ?`, append(append(r.args, extra...), maxOccurrenceRows-len(out))...)
 			if err != nil {
 				return err
@@ -864,7 +864,10 @@ func unixCeil(t time.Time) int64 {
 
 // read runs body on one connection, so what it reads is one moment's.
 func (s *Store) read(ctx context.Context, op string, body func(tx execer) error) error {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if w := s.reads.Load(); w != nil {
+		(*w)(op)
+	}
+	tx, err := s.readDB(ctx).BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return wrap(op, err)
 	}
@@ -909,7 +912,7 @@ const ownByUID = "o.event IN (SELECT id FROM event WHERE account = ? AND uid = ?
 // is held or it cannot be read.
 func (s *Store) Series(ctx context.Context, id model.EventID) (model.EventSeries, bool, error) {
 	var text sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT series_json FROM event WHERE id = ?`, int64(id)).Scan(&text)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT series_json FROM event WHERE id = ?`, int64(id)).Scan(&text)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.EventSeries{}, false, nil
 	}

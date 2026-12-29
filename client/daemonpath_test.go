@@ -20,9 +20,9 @@ func touch(t *testing.T, path string) {
 	}
 }
 
-// A CLI reached through a link (a Homebrew link onto the PATH, a hand-made ln -s) starts the
-// daemon beside the program the link points at, not beside the link.
-func TestALinkedClientFindsTheDaemonBesideItsTarget(t *testing.T) {
+// Finding the daemon a client starts: beside the program a link points at, the installed one for
+// a copied client, the app's helper folder, and an error when there is none.
+func TestFindingTheDaemon(t *testing.T) {
 	dir := t.TempDir()
 	app := filepath.Join(dir, "Outwright.app", "Contents", "Helpers")
 	touch(t, filepath.Join(app, "outwright"))
@@ -34,58 +34,51 @@ func TestALinkedClientFindsTheDaemonBesideItsTarget(t *testing.T) {
 	if err := os.Symlink(filepath.Join(app, "outwright"), link); err != nil {
 		t.Fatal(err)
 	}
-	got, err := daemonFor(link, "darwin", filepath.Join(dir, "none"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, _ := filepath.EvalSymlinks(filepath.Join(app, "outwrightd"))
-	if got != want {
-		t.Fatalf("daemon %q, want %q", got, want)
-	}
-}
-
-// A copied CLI with no daemon beside it (the mcpb's server/outwright) falls back to the
-// installed app's daemon on macOS.
-func TestACopiedClientFallsBackToTheInstalledDaemon(t *testing.T) {
-	dir := t.TempDir()
-	self := filepath.Join(dir, "server", "outwright")
-	touch(t, self)
+	copied := filepath.Join(dir, "server", "outwright")
+	touch(t, copied)
 	installed := filepath.Join(dir, "Applications", "outwrightd")
 	touch(t, installed)
-	got, err := daemonFor(self, "darwin", installed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != installed {
-		t.Fatalf("daemon %q, want %q", got, installed)
-	}
-}
-
-// With no daemon anywhere, Dial fails with ErrNoDaemon instead of running a missing program.
-func TestNoDaemonAnywhereIsAnError(t *testing.T) {
-	dir := t.TempDir()
-	self := filepath.Join(dir, "outwright")
-	touch(t, self)
-	for _, goos := range []string{"darwin", "linux"} {
-		if _, err := daemonFor(self, goos, filepath.Join(dir, "missing")); !errors.Is(err, ErrNoDaemon) {
-			t.Fatalf("%s: %v", goos, err)
-		}
-	}
-}
-
-// A copied CLI resolves to the Mac app's helper folder when the app is installed there.
-func TestDaemonForFallsBackToTheAppsHelper(t *testing.T) {
-	dir := t.TempDir()
-	self := filepath.Join(dir, "server", "outwright")
-	touch(t, self)
-	apps := filepath.Join(dir, "Applications")
+	alone := filepath.Join(dir, "alone", "outwright")
+	touch(t, alone)
+	apps := filepath.Join(dir, "Apps")
 	helper := filepath.Join(apps, "Outwright.app", "Contents", "Helpers", "outwrightd")
 	touch(t, helper)
-	got, err := daemonFor(self, "darwin", installedDaemonIn(apps))
-	if err != nil {
-		t.Fatal(err)
+
+	if !t.Run("a client reached through a link finds the daemon beside the program the link points at", func(t *testing.T) {
+		got, err := daemonFor(link, "darwin", filepath.Join(dir, "none"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, _ := filepath.EvalSymlinks(filepath.Join(app, "outwrightd"))
+		if got != want {
+			t.Fatalf("daemon %q, want %q", got, want)
+		}
+	}) {
+		return
 	}
-	if got != helper {
-		t.Fatalf("daemon %q, want %q", got, helper)
+	if !t.Run("a copied client with no daemon beside it falls back to the installed one", func(t *testing.T) {
+		got, err := daemonFor(copied, "darwin", installed)
+		if err != nil || got != installed {
+			t.Fatalf("daemon %q, want %q (%v)", got, installed, err)
+		}
+	}) {
+		return
+	}
+	if !t.Run("with no daemon anywhere the dial fails with ErrNoDaemon", func(t *testing.T) {
+		for _, goos := range []string{"darwin", "linux"} {
+			if _, err := daemonFor(alone, goos, filepath.Join(dir, "missing")); !errors.Is(err, ErrNoDaemon) {
+				t.Fatalf("%s: %v", goos, err)
+			}
+		}
+	}) {
+		return
+	}
+	if !t.Run("a copied client resolves to the app's helper folder when the app is installed there", func(t *testing.T) {
+		got, err := daemonFor(copied, "darwin", installedDaemonIn(apps))
+		if err != nil || got != helper {
+			t.Fatalf("daemon %q, want %q (%v)", got, helper, err)
+		}
+	}) {
+		return
 	}
 }

@@ -244,7 +244,7 @@ func (d Deps) edit(ctx context.Context, req commands.Request, _ commands.Sink) (
 		if strings.EqualFold(a.Email, det.Organizer) {
 			continue
 		}
-		if len(out.Attendees) == maxGuests {
+		if len(out.Attendees) == d.limits().MaxGuests {
 			// Beyond what is listed: counted, so a save that leaves the guests out keeps them.
 			out.AttendeesMore++
 			continue
@@ -357,10 +357,10 @@ func (d Deps) saveChange(ctx context.Context, params map[string]string) (saveCha
 		form.End = keptTime(form.End, s.o.details.End, zones, phone)
 	}
 	if guests, given := params["guests"]; given || s.o == nil {
-		if err := cleaned(&form, guests, own); err != nil {
+		if err := cleaned(&form, guests, own, d.limits().MaxGuests); err != nil {
 			return saveChange{}, err
 		}
-	} else if err := invited(&form, params["invite"], params["uninvite"], own); err != nil {
+	} else if err := invited(&form, params["invite"], params["uninvite"], own, d.limits().MaxGuests); err != nil {
 		return saveChange{}, err
 	}
 	s.details = form
@@ -447,8 +447,8 @@ func (d Deps) fillForm(dst *model.EventDetails, params map[string]string, zones 
 // cleaned makes the guests the details' attendees: the organiser's own line kept, each guest once,
 // one already invited keeping their line (and answer), a new one asked to answer. An event with
 // guests and no organiser is organised by own, the calendar's account.
-func cleaned(dst *model.EventDetails, guestsText, own string) error {
-	guests, err := addresses(guestsText, own)
+func cleaned(dst *model.EventDetails, guestsText, own string, most int) error {
+	guests, err := addresses(guestsText, own, most)
 	if err != nil {
 		return err
 	}
@@ -486,12 +486,12 @@ func cleaned(dst *model.EventDetails, guestsText, own string) error {
 // leaves `guests` out, of a meeting whose guests the editor did not all list): those of uninvite
 // taken off, those of invite asked to answer. An event given guests and no organiser is organised
 // by own.
-func invited(dst *model.EventDetails, inviteText, uninviteText, own string) error {
-	invite, err := addresses(inviteText, own)
+func invited(dst *model.EventDetails, inviteText, uninviteText, own string, most int) error {
+	invite, err := addresses(inviteText, own, most)
 	if err != nil {
 		return err
 	}
-	uninvite, err := addresses(uninviteText, own)
+	uninvite, err := addresses(uninviteText, own, most)
 	if err != nil {
 		return err
 	}

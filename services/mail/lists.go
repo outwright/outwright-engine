@@ -192,7 +192,7 @@ func (c *Coordinator) MarkAllRead(ctx context.Context, folder model.FolderID) (i
 		return 0, storeErr(err)
 	}
 	// The page the owner sees first, in one transaction; the rest after it, in groups.
-	first, err := c.cfg.Store.UnreadMessages(ctx, folder, store.FirstPage)
+	first, err := c.cfg.Store.UnreadMessages(ctx, folder, c.cfg.Store.FirstPageRows())
 	if err != nil {
 		return 0, storeErr(err)
 	}

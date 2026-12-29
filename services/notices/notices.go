@@ -28,7 +28,7 @@ const IDPrefix = "outwright.mail."
 // Store is the new mail to claim and what decides how it is shown.
 type Store interface {
 	MarkedAccounts(ctx context.Context, kind string) ([]model.AccountID, error)
-	ClaimNewInbox(ctx context.Context, account model.AccountID, kind string, now time.Time) ([]model.MessageRow, error)
+	ClaimNew(ctx context.Context, account model.AccountID, kind string, now time.Time) ([]model.MessageRow, error)
 	Account(ctx context.Context, id model.AccountID) (model.Account, error)
 	Focused(ctx context.Context) (bool, error)
 	DoNotDisturb(ctx context.Context) (time.Time, error)
@@ -43,6 +43,8 @@ type Config struct {
 	Now func() time.Time
 	// Log takes what failed; nil logs nothing.
 	Log *slog.Logger
+	// Limit is the most messages of one account shown each its own; zero is Limit.
+	Limit int
 }
 
 // Announcer claims and shows new mail: once per AnnounceOnce, or after each Kick while Run runs.
@@ -87,9 +89,10 @@ func (a *Announcer) Run(ctx context.Context) {
 	}
 }
 
-// AnnounceOnce claims the new Inbox mail of the accounts with notifications on and shows it: none
-// under Do Not Disturb, only the Focused while Focused Inbox is on, and a chime alone while the
-// owner's app is in front. What is claimed is never shown later, shown or not.
+// AnnounceOnce claims the new mail (the Inbox's and the alerting folders') of the accounts with
+// notifications on and shows it: none under Do Not Disturb, only the Focused while Focused Inbox
+// is on, and a chime alone while the owner's app is in front. What is claimed is never shown
+// later, shown or not.
 func (a *Announcer) AnnounceOnce(ctx context.Context) error {
 	now := a.cfg.Now()
 	accounts, err := a.cfg.Store.MarkedAccounts(ctx, store.MarkNotices)
@@ -102,7 +105,7 @@ func (a *Announcer) AnnounceOnce(ctx context.Context) error {
 	}
 	var planned []platform.Notice
 	for _, id := range accounts {
-		rows, err := a.cfg.Store.ClaimNewInbox(ctx, id, store.MarkNotices, now)
+		rows, err := a.cfg.Store.ClaimNew(ctx, id, store.MarkNotices, now)
 		if err != nil {
 			return err
 		}
@@ -116,7 +119,7 @@ func (a *Announcer) AnnounceOnce(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		planned = append(planned, Plan(rows, accountName(account), a.cfg.Locale.Locale())...)
+		planned = append(planned, Plan(rows, accountName(account), a.cfg.Locale.Locale(), a.cfg.Limit)...)
 	}
 	if len(planned) == 0 {
 		return nil
@@ -149,9 +152,12 @@ func accountName(a model.Account) string {
 }
 
 // Plan is the notices of one account's new mail, oldest first as claimed, in posting order: the
-// summary of those past Limit first, then the newest Limit, each under its sender with its
+// summary of those past the limit (Limit when zero) first, then the newest ones, each under its sender with its
 // subject; words in the locale's language (Swedish for "sv", else English).
-func Plan(rows []model.MessageRow, accountName, locale string) []platform.Notice {
+func Plan(rows []model.MessageRow, accountName, locale string, limit int) []platform.Notice {
+	if limit <= 0 {
+		limit = Limit
+	}
 	if len(rows) == 0 {
 		return nil
 	}
@@ -159,13 +165,13 @@ func Plan(rows []model.MessageRow, accountName, locale string) []platform.Notice
 	account := string(newest.Account)
 	prefix := IDPrefix + account + "."
 	var out []platform.Notice
-	if len(rows) > Limit {
-		out = append(out, platform.Notice{ID: prefix + "more." + newest.ID.Wire(), Title: more(len(rows)-Limit, locale),
+	if len(rows) > limit {
+		out = append(out, platform.Notice{ID: prefix + "more." + newest.ID.Wire(), Title: more(len(rows)-limit, locale),
 			Thread: account, Info: map[string]string{"account": account}})
 	}
 	shown := rows
-	if len(shown) > Limit {
-		shown = shown[len(shown)-Limit:]
+	if len(shown) > limit {
+		shown = shown[len(shown)-limit:]
 	}
 	for _, r := range shown {
 		out = append(out, platform.Notice{ID: prefix + r.ID.Wire(), Title: sender(r, accountName), Body: Subject(r, locale),

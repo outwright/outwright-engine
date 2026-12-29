@@ -86,6 +86,13 @@ func ReadSecret(secrets platform.Secrets, key string, a model.Account) (model.Se
 	return secret, true, nil
 }
 
+// neverKept is whether nothing at all is held under key: not a secret kept for other servers, and
+// not a store that could not be read.
+func neverKept(secrets platform.Secrets, key string) bool {
+	_, held, err := secrets.Get(key)
+	return err == nil && !held
+}
+
 // KeepSecret keeps v under key, bound to the account's servers as they are now.
 func KeepSecret(secrets platform.Secrets, key string, a model.Account, v model.Secret) error {
 	record, err := json.Marshal(boundSecret{V: boundVersion, Secret: v.Reveal(), IMAP: a.IMAP.Host, SMTP: a.SMTP.Host,

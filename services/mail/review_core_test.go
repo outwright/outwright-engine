@@ -18,7 +18,6 @@ import (
 	"github.com/outwright/outwright-engine/fakes/wait"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/activity"
-	"github.com/outwright/outwright-engine/store"
 )
 
 // keepDead fills the broker's pool with n kept connections and closes each under it, as a server
@@ -254,8 +253,8 @@ func TestARunEndingInAnErrorStopsItsUploadLane(t *testing.T) {
 	var handed atomic.Bool
 	reread, proceed := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	h.store.WatchGate(func(e store.GateEvent) {
-		if e.Op != "pending" || e.Leave || !handed.Load() {
+	h.store.WatchReads(func(op string) {
+		if op != "pending" || !handed.Load() {
 			return
 		}
 		once.Do(func() {
@@ -263,7 +262,7 @@ func TestARunEndingInAnErrorStopsItsUploadLane(t *testing.T) {
 			<-proceed
 		})
 	})
-	t.Cleanup(func() { h.store.WatchGate(nil) })
+	t.Cleanup(func() { h.store.WatchReads(nil) })
 	var lane *uploadLane
 	ran := make(chan error, 1)
 	go func() {
@@ -697,12 +696,12 @@ func TestFetchingAheadHeldOffBySettingsSaysSo(t *testing.T) {
 	h.hold(heldRow{kind: model.FolderInbox, uid: 1, days: 1})
 	board := activity.New(time.Now, nil, nil)
 	c, _ := h.coordinator(func(cfg *CoordinatorConfig) { cfg.Board = board })
-	must(t, h.store.SetFetchAheadOn(ctx(), false))
+	must(t, h.store.SetDeviceFetchAheadOn(ctx(), false))
 	c.prefetch(ctx(), s)
 	if w, ok := workOf(board, h.account.ID, activity.KindFetchAhead); !ok || w.Waiting != activity.WaitSetting {
 		t.Errorf("fetching ahead turned off said %+v", board.Work(h.account.ID))
 	}
-	must(t, h.store.SetFetchAheadOn(ctx(), true))
+	must(t, h.store.SetDeviceFetchAheadOn(ctx(), true))
 	c.prefetch(ctx(), s)
 	if w, ok := workOf(board, h.account.ID, activity.KindFetchAhead); ok {
 		t.Errorf("fetching ahead turned on again still waits: %+v", w)

@@ -15,7 +15,7 @@ import (
 // Notices is where the new Inbox mail of the accounts with notifications on is claimed, each
 // message once (the store's marks).
 type Notices interface {
-	ClaimNewInbox(ctx context.Context, account model.AccountID, kind string, now time.Time) ([]model.MessageRow, error)
+	ClaimNew(ctx context.Context, account model.AccountID, kind string, now time.Time) ([]model.MessageRow, error)
 	MarkedAccounts(ctx context.Context, kind string) ([]model.AccountID, error)
 }
 
@@ -69,7 +69,7 @@ func (d Deps) newNotices(ctx context.Context, req commands.Request, _ commands.S
 	out := NoticesAnswer{Notices: []Notice{}}
 	now := time.Now()
 	for _, a := range accounts {
-		rows, err := d.Notices.ClaimNewInbox(ctx, a, kind, now)
+		rows, err := d.Notices.ClaimNew(ctx, a, kind, now)
 		if err != nil {
 			return commands.Result{}, err
 		}

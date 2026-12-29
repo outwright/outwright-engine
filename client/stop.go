@@ -63,12 +63,15 @@ func Stop(home string) error { return StopWith(home, false, false) }
 // StopWith stops the daemon of home through daemon.stop (force, whenDone as StopDaemon's) and,
 // unless whenDone, waits for it to go. A daemon from before daemon.stop, or one that doesn't
 // answer, is stopped by its signal.
-func StopWith(home string, force, whenDone bool) error {
-	ctx, cancel := context.WithTimeout(context.Background(), stopTime)
+func StopWith(home string, force, whenDone bool) error { return stopWithin(home, force, whenDone, 0) }
+
+// stopWithin is StopWith with its waits limit long, or the usual ones when limit is zero.
+func stopWithin(home string, force, whenDone bool, limit time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), within(limit, stopTime))
 	defer cancel()
 	c, err := Dial(ctx, home, NoStart(), JobControl())
 	if err != nil {
-		return signalStop(home)
+		return signalStop(home, within(limit, startWait))
 	}
 	err = c.StopDaemon(ctx, force, whenDone)
 	_ = c.Close()
@@ -76,9 +79,9 @@ func StopWith(home string, force, whenDone bool) error {
 	case err == nil && whenDone:
 		return nil
 	case err == nil:
-		return waitStopped(home, stopTime)
+		return waitStopped(home, within(limit, stopTime))
 	case fallsBackToSignal(err):
-		return signalStop(home)
+		return signalStop(home, within(limit, startWait))
 	}
 	return err
 }

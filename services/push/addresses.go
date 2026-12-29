@@ -21,7 +21,7 @@ func (s *Service) Address(ctx context.Context, account model.AccountID) *url.URL
 	if i, ok := s.issued(ctx, account); ok {
 		return i.address.URL
 	}
-	if r, ok := s.registrationOf(ctx, account); ok {
+	if r, ok, _ := s.registrationOf(ctx, account); ok {
 		return r.Address
 	}
 	return nil
@@ -32,7 +32,7 @@ func (s *Service) IsAddressActive(ctx context.Context, account model.AccountID) 
 	if _, ok := s.issued(ctx, account); ok {
 		return false
 	}
-	r, ok := s.registrationOf(ctx, account)
+	r, ok, _ := s.registrationOf(ctx, account)
 	return ok && r.Address != nil
 }
 
@@ -47,8 +47,9 @@ func (s *Service) AddressDropped(ctx context.Context, account model.AccountID) b
 // IssueAddress hands out the account's address: a new one, or with joining the one a sender
 // already posts to. An address already issued or on is answered as it is, unless another is
 // joined; text that is not one of the method's addresses is refused before the relay is asked.
-func (s *Service) IssueAddress(ctx context.Context, a model.Account, joining *url.URL) (*url.URL, error) {
-	if !s.acquireFirst(ctx) {
+func (s *Service) IssueAddress(ctx context.Context, a model.Account, joining *url.URL) (_ *url.URL, err error) {
+	defer func() { s.reportFault(err) }()
+	if !s.acquire(ctx) {
 		return nil, ctx.Err()
 	}
 	defer s.release()
@@ -106,18 +107,23 @@ func (s *Service) IssueAddress(ctx context.Context, a model.Account, joining *ur
 
 // RemoveAddress ends the account's address, whether push is on with it or it is only issued;
 // push through another method stays.
-func (s *Service) RemoveAddress(ctx context.Context, account model.AccountID) error {
-	if !s.acquireFirst(ctx) {
+func (s *Service) RemoveAddress(ctx context.Context, account model.AccountID) (err error) {
+	defer func() { s.reportFault(err) }()
+	if !s.acquire(ctx) {
 		return ctx.Err()
 	}
 	defer s.release()
-	err := s.removeAddressHeld(ctx, account)
+	err = s.removeAddressHeld(ctx, account)
 	_ = s.cfg.Store.SetPushDropped(ctx, account, false)
 	return err
 }
 
 func (s *Service) removeAddressHeld(ctx context.Context, account model.AccountID) error {
-	if r, ok := s.registrationOf(ctx, account); ok && r.Address != nil {
+	r, ok, err := s.registrationOf(ctx, account)
+	if err != nil {
+		return ErrStorage
+	}
+	if ok && r.Address != nil {
 		return s.disableHeld(ctx, account)
 	}
 	s.removeIssuedHeld(ctx, account)
@@ -156,6 +162,12 @@ func (s *Service) enableIssued(ctx context.Context, a model.Account, i issuedAdd
 		s.dropIssued(ctx, a.ID)
 		return ErrUnknownAddress
 	}
+	// What the address takes over from, read before the server is asked: one not read is never
+	// left on beside it.
+	previous, err := s.registrationsOf(ctx, a.ID)
+	if err != nil {
+		return ErrStorage
+	}
 	address := i.address
 	handle, err := m.Subscribe(ctx, s.setup(a, i.relay, device, &address))
 	if isGoneAtRelay(err) {
@@ -165,12 +177,12 @@ func (s *Service) enableIssued(ctx context.Context, a model.Account, i issuedAdd
 	if err != nil {
 		return err
 	}
-	previous := s.registrationsOf(ctx, a.ID)
 	err = func() error {
 		if err := s.startRenewals(ctx, i.relay.ID); err != nil {
 			return err
 		}
-		if err := s.save(ctx, Registration{Account: a, Relay: i.relay, Method: m.Kind(), Handle: handle, Address: address.URL}); err != nil {
+		reg := Registration{Account: a, Relay: i.relay, Method: m.Kind(), Handle: handle, Address: address.URL}
+		if err := s.save(ctx, s.folded(ctx, reg, s.access(i.relay, device))); err != nil {
 			return err
 		}
 		return s.retrying(ctx, func() error { return s.cfg.Relay.Activate(ctx, i.relay, device) })
@@ -246,6 +258,7 @@ func (s *Service) rejoin(ctx context.Context, r Registration, m AddressedMethod,
 				stored = &d
 			}
 			s.dropAddressed(ctx, r, stored)
+			s.tell(r.Account.ID, StateFailed, err)
 			return false
 		}
 		if ctx.Err() == nil && s.failed(ctx, r.Account.ID, err) {
@@ -268,7 +281,8 @@ func (s *Service) rejoin(ctx context.Context, r Registration, m AddressedMethod,
 		if err := s.startRenewals(ctx, sub.ID); err != nil {
 			return err
 		}
-		if err := s.save(ctx, Registration{Account: r.Account, Relay: sub, Method: m.Kind(), Handle: address.Handle, Address: r.Address}); err != nil {
+		reg := Registration{Account: r.Account, Relay: sub, Method: m.Kind(), Handle: address.Handle, Address: r.Address}
+		if err := s.save(ctx, s.folded(ctx, reg, s.access(sub, device))); err != nil {
 			return err
 		}
 		return s.retrying(ctx, func() error { return s.cfg.Relay.Activate(ctx, sub, device) })
@@ -281,6 +295,7 @@ func (s *Service) rejoin(ctx context.Context, r Registration, m AddressedMethod,
 		if ctx.Err() == nil && isFinalRefusal(err) {
 			s.noteFailure(r.Account.ID, err)
 			s.dropAddressed(ctx, r, &device)
+			s.tell(r.Account.ID, StateFailed, err)
 			return false
 		}
 		if ctx.Err() == nil && s.failed(ctx, r.Account.ID, err) {
@@ -292,6 +307,7 @@ func (s *Service) rejoin(ctx context.Context, r Registration, m AddressedMethod,
 	s.succeeded(ctx, r.Account.ID)
 	s.unsubscribe(ctx, r.Relay, device)
 	_ = s.removeRegistration(ctx, r.Relay.ID)
+	s.tell(r.Account.ID, StateOn, nil)
 	return false
 }
 

@@ -391,6 +391,8 @@ func (s *Syncer) fetchSet(ctx context.Context, f model.Folder, set []model.Messa
 	// writing is how long the set's writes took (the account's turn waited for, and the write):
 	// left out of the time the set is measured by, which is its network's.
 	var writing time.Duration
+	// unkept is a group write's failure: the pass ends with it, its group's messages told it.
+	var unkept error
 	flush := func() error {
 		if len(group) == 0 {
 			return nil
@@ -404,16 +406,23 @@ func (s *Syncer) fetchSet(ctx context.Context, f model.Folder, set []model.Messa
 			ks, err = s.keepAhead(ctx, f.Kind, group)
 			return err
 		})
-		if err != nil {
-			return err
-		}
+		// A write that failed part of the way kept what it wrote; the rest is told the failure.
 		for i, b := range group {
-			if len(ks[i].ids) > 0 {
+			switch {
+			case i < len(ks) && len(ks[i].ids) > 0:
 				fetched++
+				tell(b.row.ID, ks[i], nil)
+			case err != nil:
+				tell(b.row.ID, kept{}, err)
+			case i < len(ks):
+				tell(b.row.ID, ks[i], nil)
 			}
-			tell(b.row.ID, ks[i], nil)
 		}
 		group, flushed = nil, s.aheadNow()
+		if err != nil {
+			unkept = err
+			return err
+		}
 		if !mayGoOn(ctx) {
 			halted = true
 		}
@@ -503,6 +512,10 @@ func (s *Syncer) fetchSet(ctx context.Context, f model.Folder, set []model.Messa
 		if !stopped && !ask.each(t.id, t.k, t.err) {
 			stopped = true
 		}
+	}
+	if unkept != nil {
+		// The store cannot keep what comes: no more is fetched to be thrown away.
+		return fetched, unkept
 	}
 	if err == nil || errors.Is(err, errAheadStopped) {
 		s.measured(bytes, network)

@@ -12,6 +12,6 @@ const DaemonService = "app.outwright.daemon"
 // composition's and never the open code's; the open build passes none and verifies no app.
 func Services(team string) platform.Services {
 	notify := NewNotifier()
-	return platform.Services{Alert: Alert{}, Peers: NewPeers(team), Secrets: Secrets(DaemonService), Notify: notify,
-		Announce: notify, Browser: NewBrowser(), Neighbours: Neighbours{}, Locale: Locale{}}
+	return platform.Services{Alert: Alert{}, Peers: NewPeers(team), Secrets: Secrets(DaemonService),
+		Notify: notify, Announce: notify, Browser: NewBrowser(), Neighbours: Neighbours{}, Locale: Locale{}, Backups: Backups{}}
 }

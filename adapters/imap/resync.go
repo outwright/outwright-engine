@@ -72,7 +72,7 @@ func (c *Client) enableResync() error {
 func (c *Client) PresentUIDs(ctx context.Context, uids []uint32) (map[uint32]bool, error) {
 	present := map[uint32]bool{}
 	err := c.perform(ctx, func() error {
-		for _, chunk := range chunks(uids, storeChunk) {
+		for _, chunk := range chunks(uids, c.timing.storeChunkSize()) {
 			asked := uidSetOf(chunk)
 			found, err := c.search(word("UID"), word(uidSetText(chunk)))
 			if err != nil {

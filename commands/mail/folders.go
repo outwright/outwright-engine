@@ -32,6 +32,8 @@ const (
 	// CodeFolderChanged: the folder to delete gained or lost a subfolder or mail while the owner was
 	// asked; nothing was deleted, and the owner is asked again by running it again.
 	CodeFolderChanged = "folder_changed"
+	// CodeTooManyAlerts: alerts on for one folder more than the most an account may have.
+	CodeTooManyAlerts = "too_many_alerts"
 )
 
 // folderTrusted are a folder row's fields that are ours: its name is the owner's.
@@ -213,10 +215,12 @@ func (d Deps) folderRename(ctx context.Context, req commands.Request, _ commands
 	if err != nil {
 		return commands.Result{}, err
 	}
+	tell := d.tellsAlerts(ctx, id)
 	f, err := d.Mail.RenameFolder(ctx, id, req.Params["name"])
 	if err != nil {
 		return commands.Result{}, folderFailure(err)
 	}
+	tell()
 	return d.folderAnswer(ctx, f, "Renamed the folder.")
 }
 
@@ -229,10 +233,12 @@ func (d Deps) folderMove(ctx context.Context, req commands.Request, _ commands.S
 	if err != nil {
 		return commands.Result{}, err
 	}
+	tell := d.tellsAlerts(ctx, id)
 	f, err := d.Mail.MoveFolder(ctx, id, parent)
 	if err != nil {
 		return commands.Result{}, folderFailure(err)
 	}
+	tell()
 	return d.folderAnswer(ctx, f, "Moved the folder.")
 }
 
@@ -253,9 +259,11 @@ func (d Deps) folderDelete(ctx context.Context, req commands.Request, _ commands
 			return commands.Result{}, commands.Fail(CodeFolderChanged, "the folder changed while you were asked, so nothing was deleted; run it again to be asked anew")
 		}
 	}
+	tell := d.tellsAlerts(ctx, id)
 	if err := d.Mail.DeleteFolder(ctx, id); err != nil {
 		return commands.Result{}, folderFailure(err)
 	}
+	tell()
 	return commands.Result{Payload: map[string]string{"id": id.Wire()},
 		Answer: "Deleted the folder and the mail in it. The server follows with the account's other changes."}, nil
 }
@@ -362,13 +370,42 @@ func (d Deps) folderSync(ctx context.Context, req commands.Request, _ commands.S
 		return commands.Result{}, commands.Fail(protocol.CodeInvalidInput, "say what to change: mode, alerts or both")
 	}
 	f, err := d.Mail.SetFolderSync(ctx, id, mode, alerts)
+	if errors.Is(err, mailservice.ErrTooManyAlerts) {
+		return commands.Result{}, commands.Fail(CodeTooManyAlerts, "at most %d folders besides the Inbox alert", mailservice.MaxAlertFolders)
+	}
 	if errors.Is(err, mailservice.ErrInboxAlwaysKept) {
 		return commands.Result{}, commands.Fail(CodeSpecialFolder, "the Inbox is always kept up to date and its new mail told")
 	}
 	if err != nil {
 		return commands.Result{}, failure(err)
 	}
+	if d.Push != nil && (alerts != nil || d.alerts(ctx, f)) {
+		d.Push.TellAlerts(f.Account)
+	}
 	return d.folderAnswer(ctx, f, "The folder's sync is set.")
+}
+
+// tellsAlerts is what tells push the alerting folders after an edit of the folder (a rename, a move
+// or a delete changes their paths, or takes one away): nothing unless any of the account's folders
+// alerts before the edit.
+func (d Deps) tellsAlerts(ctx context.Context, id model.FolderID) func() {
+	if d.Push == nil {
+		return func() {}
+	}
+	f, err := d.Mail.Folder(ctx, id)
+	if err != nil {
+		return func() {}
+	}
+	if alerting, err := d.Mail.AlertFolders(ctx, f.Account); err != nil || len(alerting) == 0 {
+		return func() {}
+	}
+	return func() { d.Push.TellAlerts(f.Account) }
+}
+
+// alerts is whether the folder's alerts are on (false when that does not read).
+func (d Deps) alerts(ctx context.Context, f model.Folder) bool {
+	syncs, err := d.Mail.FolderSyncs(ctx, f.Account)
+	return err == nil && syncs[f.ID].Alerts
 }
 
 // folderFailure is a folder change's refusal as its code.

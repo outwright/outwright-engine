@@ -49,7 +49,7 @@ func (s *Service) setOn(ctx context.Context, id model.AccountID, calendars, on b
 		s.LookForDAVAgain(id)
 		return nil
 	}
-	return s.clear(ctx, id, calendars)
+	return s.clearInTurn(ctx, id, calendars)
 }
 
 // SetCalendarVia is which protocol the account's calendars come over: Graph only where its
@@ -96,7 +96,7 @@ func (s *Service) setVia(ctx context.Context, id model.AccountID, calendars bool
 		return err
 	}
 	s.LookForDAVAgain(id)
-	return s.clear(ctx, id, calendars)
+	return s.clearInTurn(ctx, id, calendars)
 }
 
 // SideChanged is what follows an account kept with another CalDAV (calendars) or CardDAV address
@@ -107,7 +107,10 @@ func (s *Service) SideChanged(ctx context.Context, a model.Account, calendars bo
 	if inUse, _, off := davSide(&a, calendars); *inUse == "" && !*off {
 		s.LookForDAVAgain(a.ID)
 	}
-	return s.dropIfOff(ctx, a, calendars)
+	if leftOff(a, calendars) {
+		return s.clearInTurn(ctx, a.ID, calendars)
+	}
+	return nil
 }
 
 // ConfirmDAV is the owner's answer to the CalDAV (calendars) or CardDAV address found off the
@@ -137,7 +140,10 @@ func (s *Service) ConfirmDAV(ctx context.Context, id model.AccountID, calendars,
 	if err != nil {
 		return model.Account{}, err
 	}
-	return kept, s.dropIfOff(ctx, kept, calendars)
+	if leftOff(kept, calendars) {
+		return kept, s.clearInTurn(ctx, id, calendars)
+	}
+	return kept, nil
 }
 
 // davSide is the account's address in use, the one waiting for a yes, and whether the side is
@@ -149,16 +155,25 @@ func davSide(a *model.Account, calendars bool) (inUse, waiting *string, off *boo
 	return &a.CardDAV, &a.CardDAVUnconfirmed, &a.CardDAVOff
 }
 
-// dropIfOff drops what the side held here when it is left without an address in use, or off. A
-// side that comes over Graph keeps what Graph brought: its DAV address is not what it syncs with.
-// Idempotent: a side with nothing held drops nothing.
-func (s *Service) dropIfOff(ctx context.Context, a model.Account, calendars bool) error {
+// leftOff is whether what the side holds here goes: it is left without an address in use, or off.
+// A side that comes over Graph keeps what Graph brought: its DAV address is not what it syncs with.
+// Dropping is idempotent: a side with nothing held drops nothing.
+func leftOff(a model.Account, calendars bool) bool {
 	inUse, _, off := davSide(&a, calendars)
 	overGraph := (calendars && a.CalendarVia == model.CalendarViaGraph) || (!calendars && a.ContactsVia == model.ContactsViaGraph)
-	if (*inUse != "" && !*off) || overGraph {
-		return nil
+	return (*inUse == "" || *off) && !overGraph
+}
+
+// clearInTurn is clear in the account's turn, as the owner's own work: a sync of the side under
+// way (its old syncer) finishes the step it is in first, so nothing it takes in is kept after the
+// drop.
+func (s *Service) clearInTurn(ctx context.Context, id model.AccountID, calendars bool) error {
+	lock := s.cfg.Locks.For(id)
+	if err := lock.AcquireFirst(ctx); err != nil {
+		return err
 	}
-	return s.clear(ctx, a.ID, calendars)
+	defer lock.Release()
+	return s.clear(ctx, id, calendars)
 }
 
 // clear drops what the side held here.

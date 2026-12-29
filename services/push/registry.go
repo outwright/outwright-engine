@@ -29,7 +29,8 @@ func asRegistration(r store.PushRegistration) (Registration, bool) {
 	if err != nil || u.Host == "" {
 		return Registration{}, false
 	}
-	out := Registration{Account: r.Account, Relay: relay.Subscription{ID: r.Subscription, PushURL: u}, Method: r.Method, Handle: r.Handle}
+	out := Registration{Account: r.Account, Relay: relay.Subscription{ID: r.Subscription, PushURL: u}, Method: r.Method, Handle: r.Handle,
+		CoversFolders: r.CoversFolders}
 	if r.Address != "" {
 		a, err := url.Parse(r.Address)
 		if err != nil {
@@ -40,46 +41,55 @@ func asRegistration(r store.PushRegistration) (Registration, bool) {
 	return out, true
 }
 
-// registrations is every registration that reads.
-func (s *Service) registrations(ctx context.Context) []Registration {
+// registrations is every registration that reads; an error when the store cannot be read.
+func (s *Service) registrations(ctx context.Context) ([]Registration, error) {
 	rows, err := s.cfg.Store.PushRegistrations(ctx)
 	if err != nil {
-		return nil
+		s.cfg.Log.Warn("push registrations", "error", err.Error())
+		return nil, ErrStorage
 	}
-	return readable(rows)
+	return s.readable(rows), nil
 }
 
-func readable(rows []store.PushRegistration) []Registration {
+// readable is the rows that read as registrations; each that does not is skipped, and logged
+// once per subscription in this process (every status asks for the registrations).
+func (s *Service) readable(rows []store.PushRegistration) []Registration {
 	var out []Registration
 	for _, row := range rows {
-		if r, ok := asRegistration(row); ok {
-			out = append(out, r)
+		r, ok := asRegistration(row)
+		if !ok {
+			if _, logged := s.unreadable.LoadOrStore(row.Subscription, true); !logged {
+				s.cfg.Log.Warn("push registration skipped", "account", string(row.Account.ID), "error", "unreadable")
+			}
+			continue
 		}
+		out = append(out, r)
 	}
 	return out
 }
 
-// registrationsOf is the account's registrations.
-func (s *Service) registrationsOf(ctx context.Context, account model.AccountID) []Registration {
+// registrationsOf is the account's registrations; an error when the store cannot be read.
+func (s *Service) registrationsOf(ctx context.Context, account model.AccountID) ([]Registration, error) {
 	rows, err := s.cfg.Store.PushRegistrationsOf(ctx, account)
 	if err != nil {
-		return nil
+		s.cfg.Log.Warn("push registrations", "account", string(account), "error", err.Error())
+		return nil, ErrStorage
 	}
-	return readable(rows)
+	return s.readable(rows), nil
 }
 
-// registrationOf is the account's registration.
-func (s *Service) registrationOf(ctx context.Context, account model.AccountID) (Registration, bool) {
-	regs := s.registrationsOf(ctx, account)
-	if len(regs) == 0 {
-		return Registration{}, false
+// registrationOf is the account's registration; an error when the store cannot be read.
+func (s *Service) registrationOf(ctx context.Context, account model.AccountID) (Registration, bool, error) {
+	regs, err := s.registrationsOf(ctx, account)
+	if err != nil || len(regs) == 0 {
+		return Registration{}, false, err
 	}
-	return regs[0], true
+	return regs[0], true, nil
 }
 
 func (s *Service) save(ctx context.Context, r Registration) error {
 	row := store.PushRegistration{Subscription: r.Relay.ID, PushURL: r.Relay.PushURL.String(), Account: r.Account,
-		Method: r.Method, Handle: r.Handle}
+		Method: r.Method, Handle: r.Handle, CoversFolders: r.CoversFolders}
 	if r.Address != nil {
 		row.Address = r.Address.String()
 	}
@@ -156,12 +166,10 @@ func (s *Service) setDevice(ctx context.Context, d relay.Device, token []byte) e
 	return nil
 }
 
-// forgetDevice forgets the relay device and its App Attest key: the next registration attests a
-// new key.
+// forgetDevice forgets the relay device: the next subscription registers again.
 func (s *Service) forgetDevice(ctx context.Context) error {
 	if s.cfg.Store.ForgetPushDevice(ctx) != nil || s.cfg.Secrets.Remove(deviceKey) != nil {
 		return ErrStorage
 	}
-	s.cfg.Attest.ForgetKey(ctx)
 	return nil
 }

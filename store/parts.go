@@ -54,7 +54,7 @@ func (s *Store) SetParts(ctx context.Context, message model.MessageID, parts []P
 
 // Parts is the message's parts held, by section.
 func (s *Store) Parts(ctx context.Context, message model.MessageID) ([]Part, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT section, data, decoded FROM message_part WHERE message = ? ORDER BY rowid LIMIT ?`,
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT section, data, decoded FROM message_part WHERE message = ? ORDER BY rowid LIMIT ?`,
 		int64(message), maxParts)
 	if err != nil {
 		return nil, wrap("parts", err)
@@ -113,7 +113,7 @@ func (s *Store) SetAttachmentLists(ctx context.Context, lists map[model.MessageI
 
 // Attachments is the message's attachments as its structure names them, in its order.
 func (s *Store) Attachments(ctx context.Context, message model.MessageID) ([]Attachment, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT section, type, name, size, inline FROM message_attachment WHERE message = ?
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT section, type, name, size, inline FROM message_attachment WHERE message = ?
 		ORDER BY rowid LIMIT ?`, int64(message), maxAttachments)
 	if err != nil {
 		return nil, wrap("attachments", err)

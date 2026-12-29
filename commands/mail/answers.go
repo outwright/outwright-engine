@@ -236,6 +236,22 @@ type Message struct {
 	// Unicode (model.PictureSenderShown); omitted when they are the keys themselves. Never matched by.
 	PicturesAddressShown string `json:"pictures_address_shown,omitempty"`
 	PicturesDomainShown  string `json:"pictures_domain_shown,omitempty"`
+	// Unsubscribe is how it offers to leave its list (taken from the message, so not trusted);
+	// omitted where it offers none, and in Junk, Sent and Drafts.
+	Unsubscribe *Unsubscribe `json:"unsubscribe,omitempty"`
+}
+
+// Unsubscribe is a message's way to leave its list: oneClick and mail are done by
+// mail.unsubscribe, link is a page the owner opens. List is the list as the message names it;
+// Done: the owner left that list on this account already.
+type Unsubscribe struct {
+	Kind string `json:"kind"`
+	List string `json:"list"`
+	// Key is the list's key (List-Id's id, else the sender's address, lowercased): messages with
+	// the same key are of the same list, whatever name they show.
+	Key  string `json:"key"`
+	Link string `json:"link,omitempty"`
+	Done bool   `json:"done,omitempty"`
 }
 
 // HeaderField is one header field of a message as it came.

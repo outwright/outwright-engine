@@ -5,6 +5,7 @@ package darwin
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/platform"
@@ -93,4 +94,44 @@ func (m migrating) RemoveAll() error {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// Add keeps v under key in the group only when neither keeps one: platform.ErrSecretExists when one does.
+func (m migrating) Add(key string, v model.Secret) error {
+	// A secret the login keychain kept moves into the group here, and is the one kept.
+	if _, ok, err := m.Get(key); err != nil {
+		return err
+	} else if ok {
+		return platform.ErrSecretExists
+	}
+	adder, ok := m.group.(platform.SecretAdder)
+	if !ok {
+		return errors.New("darwin: a keychain that cannot add")
+	}
+	return adder.Add(key, v)
+}
+
+// List is every key in the group or the login keychain, once each.
+func (m migrating) List() ([]string, error) {
+	var keys []string
+	for i, store := range []platform.Secrets{m.group, m.login} {
+		l, ok := store.(platform.SecretLister)
+		if !ok {
+			return nil, errors.New("darwin: a keychain that cannot list")
+		}
+		some, err := l.List()
+		var ke *KeychainError
+		if i == 1 && errors.As(err, &ke) && ke.Unreachable() {
+			continue // a login keychain out of reach holds nothing to list
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range some {
+			if !slices.Contains(keys, k) {
+				keys = append(keys, k)
+			}
+		}
+	}
+	return keys, nil
 }

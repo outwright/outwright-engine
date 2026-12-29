@@ -8,6 +8,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/outwright/outwright-engine/adapters/textcodec"
 )
 
 // Which attributes of a quoted original are kept (QuoteAttributes.swift): those allowed
@@ -291,8 +293,8 @@ func contentID(value string) (string, bool) {
 		if i+2 >= len(rest) {
 			return "", false
 		}
-		hi, ok1 := hexValue(rest[i+1])
-		lo, ok2 := hexValue(rest[i+2])
+		hi, ok1 := textcodec.HexDigit(rest[i+1])
+		lo, ok2 := textcodec.HexDigit(rest[i+2])
 		if !ok1 || !ok2 {
 			return "", false
 		}
@@ -303,18 +305,6 @@ func contentID(value string) (string, bool) {
 		return "", false
 	}
 	return strings.ToLower(string(out)), true
-}
-
-func hexValue(c byte) (byte, bool) {
-	switch {
-	case c >= '0' && c <= '9':
-		return c - '0', true
-	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10, true
-	case c >= 'A' && c <= 'F':
-		return c - 'A' + 10, true
-	}
-	return 0, false
 }
 
 // styleContentIDs are the Content-IDs a style shows, with url(cid:…) or as a bare string in an
@@ -432,7 +422,7 @@ func cssDecoded(text string) string {
 		after := rest[slash+1:]
 		hex := 0
 		for hex < len(after) && hex < 6 {
-			if _, ok := hexValue(after[hex]); !ok {
+			if _, ok := textcodec.HexDigit(after[hex]); !ok {
 				break
 			}
 			hex++
@@ -517,7 +507,7 @@ func reference(text string) (rune, string, bool) {
 		n := 0
 		for n < len(digits) {
 			c := digits[n]
-			if _, ok := hexValue(c); (isHex && !ok) || (!isHex && (c < '0' || c > '9')) {
+			if _, ok := textcodec.HexDigit(c); (isHex && !ok) || (!isHex && (c < '0' || c > '9')) {
 				break
 			}
 			n++

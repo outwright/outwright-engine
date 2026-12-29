@@ -9,12 +9,14 @@ package mailtest
 import (
 	"context"
 	"math"
+	"net"
 	"net/url"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/outwright/outwright-engine/adapters/dav"
 	"github.com/outwright/outwright-engine/adapters/doh"
 	"github.com/outwright/outwright-engine/adapters/lineconn"
 	"github.com/outwright/outwright-engine/model"
@@ -79,12 +81,13 @@ func NewWith(t testing.TB, o Options) *Env {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	if !o.FetchAhead {
-		if err := st.SetFetchAheadOn(context.Background(), false); err != nil {
+		if err := st.SetDeviceFetchAheadOn(context.Background(), false); err != nil {
 			t.Fatal(err)
 		}
 	}
 	e := &Env{store: st, secrets: &fake.Secrets{}}
-	e.Accounts = &accounts.Service{Store: st, Secrets: e.secrets, Providers: accounts.NewRegistry(accounts.Standard{})}
+	e.Accounts = &accounts.Service{Store: st, Secrets: e.secrets, Providers: accounts.NewRegistry(accounts.Standard{}),
+		TLS: lineconn.Options{Dial: dialNoNames}}
 	cfg := mail.CoordinatorConfig{Store: st, Accounts: e.Accounts, ActionDelay: time.Hour, PollInterval: time.Hour,
 		Protections: mail.NewProtections(o.Protections...), Events: o.Events, SearchLimit: o.SearchLimit,
 		SearchWithin: o.SearchWithin, Board: o.Board}
@@ -92,7 +95,10 @@ func NewWith(t testing.TB, o Options) *Env {
 		e.NoDAV()
 		e.Notifier = &fake.Notifier{}
 		locks := &accounts.Locks{}
-		e.DAV = davsync.New(davsync.Config{Store: st, Accounts: e.Accounts, Locks: locks, Notifier: e.Notifier, Now: o.Now, Zone: o.Zone})
+		// The calendars and contacts go to the fakes on loopback, and a server named answers no
+		// such host without a name looked up.
+		e.DAV = davsync.New(davsync.Config{Store: st, Accounts: e.Accounts, Locks: locks, Notifier: e.Notifier, Now: o.Now, Zone: o.Zone,
+			HTTP: dav.NewHTTPClient(lineconn.Options{Dial: dialNoNames})})
 		cfg.Locks, cfg.Companion, cfg.ClockInterval, cfg.Now = locks, e.DAV, time.Hour, o.Now
 		// After the coordinator stops, before the store closes.
 		t.Cleanup(func() { _ = e.DAV.PauseReminders(context.Background()) })
@@ -104,6 +110,9 @@ func NewWith(t testing.TB, o Options) *Env {
 
 // Secrets is the secrets the Env keeps, in memory.
 func (e *Env) Secrets() *fake.Secrets { return e.secrets }
+
+// Store is the store the env's coordinator keeps.
+func (e *Env) Store() *store.Store { return e.store }
 
 // Loopback is a plain endpoint on the loopback, as the fake servers listen.
 func Loopback(host string, port uint16) model.Endpoint {
@@ -331,10 +340,33 @@ func (e *Env) Discover(domain, imapHost string, imapPort uint16, smtpHost string
 	e.NoDAV()
 }
 
-// NoDAV makes the accounts service find no calendars or contacts: every lookup is answered with none.
+// NoDAV makes the accounts service find no calendars or contacts, and no offer of a sign-in by
+// OAuth: every lookup is answered with none.
 func (e *Env) NoDAV() {
 	if e.Accounts.DoH == nil {
 		e.Accounts.DoH = dns{}
 	}
 	e.Accounts.Probe = func(context.Context, *url.URL) (*url.URL, bool, bool) { return nil, false, true }
+	e.Accounts.LookupOAuth = func(context.Context, string, accounts.Discovery, string, string, string, bool) (accounts.OAuthOffer, bool) {
+		return accounts.OAuthOffer{}, false
+	}
+}
+
+// dialNoNames connects to an address whose host is an IP address or localhost (a fake on
+// loopback), as a net.Dialer does, and answers any other host with no such host, as a resolver
+// does for a name that does not exist: no test looks a name up (fakes.Dial, which services may not
+// import).
+func dialNoNames(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if host == "localhost" {
+		host, address = "127.0.0.1", net.JoinHostPort("127.0.0.1", port)
+	}
+	if net.ParseIP(host) == nil {
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, network, address)
 }

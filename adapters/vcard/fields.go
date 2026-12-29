@@ -137,7 +137,10 @@ func label(p Property) string {
 }
 
 // Fields reads the fields the app shows.
-func (c Card) Fields() Fields {
+func (c Card) Fields() Fields { return c.FieldsWithin(DefaultLimits()) }
+
+// FieldsWithin is Fields reading a photo no larger than limits allow.
+func (c Card) FieldsWithin(limits Limits) Fields {
 	var f Fields
 	if n, ok := c.first("N"); ok {
 		parts := splitParts(n.Value)
@@ -169,7 +172,7 @@ func (c Card) Fields() Fields {
 	}
 	for _, p := range c.Properties {
 		if p.Name == "PHOTO" {
-			if photo, ok := inlinePhoto(p); ok {
+			if photo, ok := inlinePhoto(p, limits.MaxPhotoBytes); ok {
 				f.Photo = photo
 				break
 			}

@@ -43,6 +43,22 @@ const (
 	maxCandidates = 4 << 20
 )
 
+// dashLimit is the most lines starting with "--" the walker indexes: the limits' own, else maxDashLines.
+func (w *walker) dashLimit() int {
+	if w.limits.DashLines > 0 {
+		return w.limits.DashLines
+	}
+	return maxDashLines
+}
+
+// candidateLimit is the most boundary candidates the walker looks at: the limits' own, else maxCandidates.
+func (w *walker) candidateLimit() int {
+	if w.limits.Candidates > 0 {
+		return w.limits.Candidates
+	}
+	return maxCandidates
+}
+
 func newWalker(buf []byte, l Limits) *walker { return &walker{buf: buf, limits: l, partCount: 1} }
 
 // dashLineStarts are where the lines starting with "--" start, at most limit of them; cut is
@@ -164,14 +180,14 @@ func (w *walker) split(body [2]int, boundary string) ([][2]int, error) {
 	stop := min(body[1], len(w.buf))
 	begin := max(body[0], 0)
 	if !w.haveDash {
-		w.dashLines, w.dashCut = dashLineStarts(w.buf, maxDashLines)
+		w.dashLines, w.dashCut = dashLineStarts(w.buf, w.dashLimit())
 		w.haveDash = true
 	}
 	after := sort.SearchInts(w.dashLines, begin+1)
 	var ranges [][2]int
 	partStart := -1
 	visit := func(cursor int) (bool, error) {
-		if w.candidates++; w.candidates > maxCandidates {
+		if w.candidates++; w.candidates > w.candidateLimit() {
 			return false, ErrTooManyParts
 		}
 		counted("candidate", 1+min(len(delim), stop-cursor))

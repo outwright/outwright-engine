@@ -430,7 +430,7 @@ func (d Deps) set(ctx context.Context, req commands.Request, _ commands.Sink) (c
 		if model.SameMailbox(kept.Was, kept.Account) {
 			d.Push.AccountChanged(ctx, kept.Account)
 		} else {
-			note("push", d.Push.MailboxChanged(ctx, kept.Account))
+			d.Push.MailboxChanged(ctx, kept.Account)
 		}
 	}
 	note("syncers", d.Mail.AccountsChanged(ctx))
@@ -441,9 +441,14 @@ func (d Deps) set(ctx context.Context, req commands.Request, _ commands.Sink) (c
 // request.
 func updateErr(err error) error {
 	var ce *accountservice.CheckError
+	var pe *accountservice.PasswordRefusedError
 	switch {
 	case errors.As(err, &ce):
 		return signInFailure(mailservice.SignInError(err), ce.Server)
+	case errors.As(err, &pe) && errors.Is(err, accountservice.ErrServerUnreachable):
+		return commands.Fail(protocol.CodeServerFailed, "the %s server could not be reached to sign in", pe.Server)
+	case errors.As(err, &pe):
+		return commands.Fail(protocol.CodeSignInNeeded, "the %s server did not take the password", pe.Server)
 	case errors.Is(err, accountservice.ErrChangedMeanwhile):
 		return commands.Fail(CodeChangedMeanwhile, "the account's servers or user name were changed by something else meanwhile; nothing was kept, so try again")
 	case errors.Is(err, accountservice.ErrNoSuchAccount):

@@ -13,12 +13,14 @@ import (
 // type, parameters, encoding and size. An attached message (message/rfc822) is given as a basic
 // part, without its envelope and own structure; enough for what the app reads.
 func bodyStructure(message []byte) string {
-	return structurePart(message, 0)
+	return structurePart(message, 0, -1)
 }
 
 type parameter struct{ name, value string }
 
-func structurePart(data []byte, depth int) string {
+// structurePart is the BODYSTRUCTURE of data at depth, every part's size given as sizeAs when it
+// is not negative.
+func structurePart(data []byte, depth, sizeAs int) string {
 	head, body := split(data)
 	fields := headerFields(head)
 	contentTypeValue, ok := fields["content-type"]
@@ -39,15 +41,19 @@ func structurePart(data []byte, depth int) string {
 			}
 			var children strings.Builder
 			for _, child := range multipartParts(body, p.value) {
-				children.WriteString(structurePart(child, depth+1))
+				children.WriteString(structurePart(child, depth+1, sizeAs))
 			}
 			inner := children.String()
 			if inner == "" {
-				inner = structurePart(nil, depth+1)
+				inner = structurePart(nil, depth+1, sizeAs)
 			}
 			// The extension data: parameters, disposition, language and location.
 			return "(" + inner + " " + quoted(strings.ToUpper(subtype)) + " " + parameterList(parameters) + " NIL NIL NIL)"
 		}
+	}
+	size := len(body)
+	if sizeAs >= 0 {
+		size = sizeAs
 	}
 	list := parameterList(parameters)
 	id := "NIL"
@@ -55,7 +61,7 @@ func structurePart(data []byte, depth int) string {
 		id = quoted(cid)
 	}
 	out := quoted(strings.ToUpper(kind)) + " " + quoted(strings.ToUpper(subtype)) + " " + list + " " + id + " NIL " +
-		quoted(strings.ToUpper(encoding)) + " " + strconv.Itoa(len(body))
+		quoted(strings.ToUpper(encoding)) + " " + strconv.Itoa(size)
 	if kind == "text" {
 		out += " " + strconv.Itoa(strings.Count(string(body), "\n"))
 	}

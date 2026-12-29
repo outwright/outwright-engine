@@ -9,7 +9,7 @@ import (
 )
 
 // SetupService is the DNS-SD service type (RFC 6763) a device showing a setup's pairing code is
-// advertised under, in the local domain (SETUP_FILE.md, "Finding the device").
+// advertised under, in the local domain (the setup file's format, "Finding the device").
 const SetupService = "_outwright-setup._tcp"
 
 // Neighbour is a device found on the local network: the instance name it is advertised under,

@@ -35,6 +35,15 @@ type Options struct {
 	// that read and every one after it; a read bounded by a deadline instead is left alone. Only
 	// tests set it, to run a wait out by hand.
 	RunOut <-chan struct{}
+	// Dial connects to address ("host:port") over network; nil is a net.Dialer's, which looks the
+	// name up with the system's resolver. Only tests set it, to answer a name without asking one.
+	Dial func(ctx context.Context, network, address string) (net.Conn, error)
+	// Clock is the clock the reads' and writes' deadlines are counted on; nil is time.Now. Only
+	// tests set it, to move past a deadline by hand.
+	Clock func() time.Time
+	// Piece is the size of one piece a write is sent in, each with the timeout of its own; zero is
+	// 64 KiB. Only tests set it, to cross a piece with little data.
+	Piece int
 }
 
 // Conn is a connection read by lines and by counts. Reads take turns, and so do writes.
@@ -42,7 +51,9 @@ type Conn struct {
 	host    string
 	rootCAs *x509.CertPool
 	timeout time.Duration
-	runOut  <-chan struct{}
+	// piece is the size a write is sent in.
+	piece  int
+	runOut <-chan struct{}
 
 	rmu   sync.Mutex // reads take turns; StartTLS takes both
 	wmu   sync.Mutex // writes take turns
@@ -73,12 +84,16 @@ func Open(ctx context.Context, e Endpoint, o Options) (*Conn, error) {
 	if e.Security != TLS && e.Security != StartTLS && e.Security != PlainLoopbackOnly {
 		return nil, errors.New("lineconn: no such security")
 	}
-	c := &Conn{host: e.dialHost(), rootCAs: o.RootCAs, timeout: o.Timeout, runOut: o.RunOut}
+	c := &Conn{host: e.dialHost(), rootCAs: o.RootCAs, timeout: o.Timeout, runOut: o.RunOut, piece: pieceOf(o), now: o.Clock}
 	if c.timeout <= 0 {
 		c.timeout = defaultTimeout
 	}
-	d := net.Dialer{Timeout: c.timeout}
-	nc, err := d.DialContext(ctx, "tcp", net.JoinHostPort(c.host, strconv.Itoa(int(e.Port))))
+	dial := o.Dial
+	if dial == nil {
+		d := net.Dialer{Timeout: c.timeout}
+		dial = d.DialContext
+	}
+	nc, err := dial(ctx, "tcp", net.JoinHostPort(c.host, strconv.Itoa(int(e.Port))))
 	if err != nil {
 		return nil, translate(err)
 	}
@@ -91,9 +106,17 @@ func Open(ctx context.Context, e Endpoint, o Options) (*Conn, error) {
 	return c, nil
 }
 
+// pieceOf is the size of a write's pieces: o's, or 64 KiB.
+func pieceOf(o Options) int {
+	if o.Piece > 0 {
+		return o.Piece
+	}
+	return chunk
+}
+
 // wrap is a connection over nc as it is, for tests of the reading.
 func wrap(nc net.Conn, o Options) *Conn {
-	c := &Conn{nc: nc, timeout: o.Timeout, runOut: o.RunOut}
+	c := &Conn{nc: nc, timeout: o.Timeout, runOut: o.RunOut, piece: pieceOf(o), now: o.Clock}
 	if c.timeout <= 0 {
 		c.timeout = defaultTimeout
 	}
@@ -174,7 +197,7 @@ func (c *Conn) Write(b []byte) error {
 		if c.closed.Load() {
 			return ErrClosed
 		}
-		piece := b[:min(chunk, len(b))]
+		piece := b[:min(c.piece, len(b))]
 		nc := c.conn()
 		_ = nc.SetWriteDeadline(c.clock().Add(c.timeout))
 		if _, err := nc.Write(piece); err != nil {
@@ -201,7 +224,9 @@ func (c *Conn) StartTLS() error {
 		_ = c.Close()
 		return ErrDataBeforeTLS
 	}
-	return c.handshake(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	defer cancel()
+	return c.handshake(ctx)
 }
 
 // Compress compresses the connection both ways from here on (raw DEFLATE, RFC 4978's
@@ -260,6 +285,9 @@ func (c *Conn) handshake(ctx context.Context) error {
 	c.ncMu.Unlock()
 	return nil
 }
+
+// Now is the connection's clock: what its deadlines are counted on.
+func (c *Conn) Now() time.Time { return c.clock() }
 
 func (c *Conn) clock() time.Time {
 	if c.now == nil {

@@ -15,8 +15,10 @@ import (
 	"github.com/outwright/outwright-engine/adapters/graph"
 	"github.com/outwright/outwright-engine/adapters/imap"
 	"github.com/outwright/outwright-engine/adapters/jmap"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/activity"
+	"github.com/outwright/outwright-engine/services/failure"
 	"github.com/outwright/outwright-engine/store"
 )
 
@@ -118,9 +120,9 @@ func (c *Coordinator) prefetchSoon(id model.AccountID) {
 	})
 }
 
-// aheadNow is the owner's settings for fetching ahead, and whether they let it run now.
-func (c *Coordinator) aheadNow(ctx context.Context) (store.FetchAhead, bool) {
-	f, err := c.cfg.Store.FetchAhead(ctx)
+// aheadNow is the account's settings for fetching ahead, and whether they let it run now.
+func (c *Coordinator) aheadNow(ctx context.Context, account model.AccountID) (store.FetchAhead, bool) {
+	f, err := c.cfg.Store.FetchAhead(ctx, account)
 	if err != nil || !f.On {
 		return f, false
 	}
@@ -169,23 +171,24 @@ func (c *Coordinator) prefetch(ctx context.Context, s mailSyncer) {
 	// The pass goes on only while the settings and the connection let it, checked between the
 	// ranges of a body too.
 	goOn := func() bool {
-		_, ok := c.aheadNow(ctx)
+		_, ok := c.aheadNow(ctx, a.ID)
 		return ok && ctx.Err() == nil && !c.replaced(a.ID, s)
 	}
-	fetchCtx := withGoOn(ctx, goOn)
+	// Nobody waits for what is fetched ahead: spaced on a server that asked to wait.
+	fetchCtx := retry.Paced(withGoOn(ctx, goOn))
 	for ctx.Err() == nil {
-		settings, ok := c.aheadNow(ctx)
+		settings, ok := c.aheadNow(ctx, a.ID)
 		if !ok {
 			// Held off by the owner's settings (off, or a metered network it may not use): on the
 			// board as waiting on them while there is mail to fetch, until a pass may go on.
-			since := c.cfg.Now().Add(-syncWindow(ctx, c.cfg.Store))
+			since := c.cfg.Now().Add(-syncWindow(ctx, c.cfg.Store, a.ID))
 			if left, err := c.aheadCandidates(ctx, a.ID, since, settings.MessageMB, nil, 1); err == nil && len(left) > 0 {
 				c.waitAheadFor(a.ID, activity.WaitSetting)
 			}
 			return
 		}
 		// The window now (the owner may narrow it), raised by what could find no room.
-		since := c.cfg.Now().Add(-syncWindow(ctx, c.cfg.Store))
+		since := c.cfg.Now().Add(-syncWindow(ctx, c.cfg.Store, a.ID))
 		if floor.After(since) {
 			since = floor
 		}
@@ -226,7 +229,7 @@ func (c *Coordinator) prefetch(ctx context.Context, s mailSyncer) {
 		admit := func(id model.MessageID) aheadVerdict {
 			// The settings now, and the account's syncer still this one (a replaced one's pass
 			// ends, the next goes on the new one; a removed account's ends).
-			if settings, ok = c.aheadNow(ctx); !ok || ctx.Err() != nil || c.replaced(a.ID, s) {
+			if settings, ok = c.aheadNow(ctx, a.ID); !ok || ctx.Err() != nil || c.replaced(a.ID, s) {
 				over = true
 				return aheadStop
 			}
@@ -447,8 +450,8 @@ func (c *Coordinator) settlePass(ctx context.Context, a model.Account, s mailSyn
 	if paused && until.Sub(now) <= unfitBackoff {
 		return
 	}
-	settings, ok := c.aheadNow(ctx)
-	since := now.Add(-syncWindow(ctx, c.cfg.Store))
+	settings, ok := c.aheadNow(ctx, a.ID)
+	since := now.Add(-syncWindow(ctx, c.cfg.Store, a.ID))
 	if floor.After(since) {
 		since = *floor
 	}
@@ -665,14 +668,23 @@ func (c *Coordinator) stopAhead(ctx context.Context, a model.Account, code strin
 		// address blocked: a sync that signs in starts fetching ahead again (outcome).
 		if c.holdForSignIn(a.ID) && c.cfg.SyncJournal != nil && ctx.Err() == nil {
 			c.forgetAheadNoted(a.ID)
-			c.cfg.SyncJournal.NoteSync(a.ID, AreaFetchAhead, code)
+			c.cfg.SyncJournal.NoteSync(a.ID, AreaFetchAhead, code, model.FailureSignIn)
 		}
 		return
 	}
 	if c.pauseAhead(a.ID, code == CodeUnfitAhead) && c.cfg.SyncJournal != nil && ctx.Err() == nil {
 		c.forgetAheadNoted(a.ID)
-		c.cfg.SyncJournal.NoteSync(a.ID, AreaFetchAhead, code)
+		c.cfg.SyncJournal.NoteSync(a.ID, AreaFetchAhead, code, aheadClass(err))
 	}
+}
+
+// aheadClass is how a stop of fetching ahead stands: its failure's class, or refused for a server
+// that gives messages otherwise than whole (no failure of a call).
+func aheadClass(err error) model.FailureClass {
+	if err == nil {
+		return model.FailureRefused
+	}
+	return failure.Of(err)
 }
 
 // forgetAheadNoted has the next pass that goes through noted again: a failure was just noted.
@@ -1002,7 +1014,7 @@ func (c *Coordinator) resumeAhead(id model.AccountID) {
 	c.aheadNoted[id] = true
 	c.mu.Unlock()
 	if (was || !noted) && c.cfg.SyncJournal != nil {
-		c.cfg.SyncJournal.NoteSync(id, AreaFetchAhead, "")
+		c.cfg.SyncJournal.NoteSync(id, AreaFetchAhead, "", model.FailureNone)
 	}
 }
 

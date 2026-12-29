@@ -7,6 +7,7 @@
 package httpx
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -14,11 +15,15 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/retry"
+	"github.com/outwright/outwright-engine/adapters/wiretime"
 )
 
 // Config is how long a client waits, and whom it trusts.
@@ -32,12 +37,22 @@ type Config struct {
 	Total time.Duration
 	// RootCAs is the trust; nil is the system's (set only in tests).
 	RootCAs *x509.CertPool
+	// Control, when set, is asked before each connection with the address it goes to, resolved
+	// ("ip:port"); an error refuses it (net.Dialer's Control).
+	Control func(network, address string, c syscall.RawConn) error
+	// DialContext connects in place of a net.Dialer (Dial and Control then unused); nil is the
+	// dialer's, which looks the name up with the system's resolver. Only tests set it, to answer a
+	// name without asking one.
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 	// Protocol names the protocol the client speaks (jmap, graph, dav, oauth) in the log of a
 	// server's ask to wait.
 	Protocol string
 	// Waits is the servers' pauses a 429 or 503 is waited out with; nil is retry.Shared (tests set
 	// their own).
 	Waits *retry.Waits
+	// RunOut, once closed, ends every request in flight and after it as a timeout, as Total
+	// passing would; nil runs nothing out. Only tests set it, to run a wait out by hand.
+	RunOut <-chan struct{}
 }
 
 // maxHeaderBytes caps an answer's header fields.
@@ -48,25 +63,83 @@ const maxHeaderBytes = 64 << 10
 // itself: each caller decides where a 3xx may go. A server's ask to wait (429 or 503) is waited
 // out and the request sent again (Retrying).
 func New(c Config) *http.Client {
-	dialer := &net.Dialer{Timeout: c.Dial, KeepAlive: 30 * time.Second}
+	dial := c.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: c.Dial, KeepAlive: 30 * time.Second, Control: c.Control}).DialContext
+	}
 	waits := c.Waits
 	if waits == nil {
 		waits = retry.Shared
 	}
+	var transport http.RoundTripper = &retrying{waits: waits, protocol: c.Protocol, next: timed{&http.Transport{
+		Proxy:                  nil,
+		DialContext:            dial,
+		TLSClientConfig:        &tls.Config{RootCAs: c.RootCAs, MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:    c.Dial,
+		ResponseHeaderTimeout:  c.Header,
+		MaxResponseHeaderBytes: maxHeaderBytes,
+		ForceAttemptHTTP2:      true,
+		IdleConnTimeout:        90 * time.Second,
+	}}}
+	if c.RunOut != nil {
+		transport = &runsOut{done: c.RunOut, next: transport}
+	}
 	return &http.Client{
-		Transport: &retrying{waits: waits, protocol: c.Protocol, next: &http.Transport{
-			Proxy:                  nil,
-			DialContext:            dialer.DialContext,
-			TLSClientConfig:        &tls.Config{RootCAs: c.RootCAs, MinVersion: tls.VersionTLS12},
-			TLSHandshakeTimeout:    c.Dial,
-			ResponseHeaderTimeout:  c.Header,
-			MaxResponseHeaderBytes: maxHeaderBytes,
-			ForceAttemptHTTP2:      true,
-			IdleConnTimeout:        90 * time.Second,
-		}},
+		Transport:     transport,
 		Timeout:       c.Total,
 		CheckRedirect: refuseRedirect,
 	}
+}
+
+// timed tells wiretime of each request: its method and server, and the time to its answer's
+// headers (the body is not waited for); failed when it got no answer or a 4xx or 5xx.
+type timed struct{ next http.RoundTripper }
+
+func (t timed) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !wiretime.On() {
+		return t.next.RoundTrip(r)
+	}
+	started := time.Now()
+	resp, err := t.next.RoundTrip(r)
+	status := 0
+	if err == nil {
+		status = resp.StatusCode
+	}
+	wiretime.Observe(wiretime.Request{Protocol: "http", Op: wiretime.Verb(r.Method), Server: serverOf(r.URL),
+		Started: started, Took: time.Since(started), Failed: err != nil || status >= 400, Status: status})
+	return resp, err
+}
+
+// Base is the transport under h's retries and timing (or h's own, or the default when h has none), for a
+// test that checks how it connects.
+func Base(h *http.Client) http.RoundTripper {
+	rt := h.Transport
+	for range 4 {
+		switch t := rt.(type) {
+		case nil:
+			return http.DefaultTransport
+		case *retrying:
+			rt = t.next
+		case timed:
+			rt = t.next
+		case *runsOut:
+			rt = t.next
+		default:
+			return t
+		}
+	}
+	return rt
+}
+
+// serverOf is u's host and port, the scheme's port when u names none.
+func serverOf(u *url.URL) string {
+	if u.Port() != "" {
+		return u.Host
+	}
+	if u.Scheme == "http" {
+		return wiretime.Server(u.Hostname(), 80)
+	}
+	return wiretime.Server(u.Hostname(), 443)
 }
 
 func refuseRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -145,4 +218,65 @@ func RetryAfter(value string, now time.Time) (wait time.Duration, given bool) {
 		return min(max(at.Sub(now), 0), longestRetryAfter), true
 	}
 	return 0, true
+}
+
+// runsOut ends every request as a timeout once done is closed: the one in flight, whose context is
+// cancelled with context.DeadlineExceeded as its cause, and each one after.
+type runsOut struct {
+	done <-chan struct{}
+	next http.RoundTripper
+}
+
+func (r *runsOut) RoundTrip(req *http.Request) (*http.Response, error) {
+	select {
+	case <-r.done:
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, context.DeadlineExceeded
+	default:
+	}
+	ctx, cancel := context.WithCancelCause(req.Context())
+	finished := make(chan struct{})
+	go func() {
+		select {
+		case <-r.done:
+			cancel(context.DeadlineExceeded)
+		case <-finished:
+		}
+	}()
+	resp, err := r.next.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		close(finished)
+		cancel(nil)
+		if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+			return nil, context.DeadlineExceeded
+		}
+		return nil, err
+	}
+	resp.Body = &endsWith{ReadCloser: resp.Body, ctx: ctx, finish: func() { close(finished); cancel(nil) }}
+	return resp, nil
+}
+
+// endsWith is an answer's body that, read after the wait ran out, fails as a timeout, and that
+// releases the request's context when closed.
+type endsWith struct {
+	io.ReadCloser
+	ctx    context.Context
+	finish func()
+	once   sync.Once
+}
+
+func (b *endsWith) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && errors.Is(context.Cause(b.ctx), context.DeadlineExceeded) {
+		return n, context.DeadlineExceeded
+	}
+	return n, err
+}
+
+func (b *endsWith) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(b.finish)
+	return err
 }

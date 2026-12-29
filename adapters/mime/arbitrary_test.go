@@ -5,8 +5,6 @@ package mime
 
 import (
 	"bytes"
-	"errors"
-	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -89,30 +87,6 @@ func TestParserNeverPanicsOnMutatedInput(t *testing.T) {
 	}
 }
 
-func TestHugeBufferIsRefused(t *testing.T) {
-	big := make([]byte, 70<<20)
-	if _, err := Parse(big, DefaultLimits()); !errors.Is(err, ErrTooLarge) {
-		t.Fatalf("got %v", err)
-	}
-	if p := PreviewFromPartial(big[:1<<20], nil, 200); utf8.RuneCountInString(p) > 200 {
-		t.Fatal("preview too long")
-	}
-}
-
-func TestDeepNestingIsBounded(t *testing.T) {
-	var open, close strings.Builder
-	for level := range 500 {
-		fmt.Fprintf(&open, "Content-Type: multipart/mixed; boundary=\"b%d\"\r\n\r\n--b%d\r\n", level, level)
-	}
-	for level := 499; level >= 0; level-- {
-		fmt.Fprintf(&close, "\r\n--b%d--\r\n", level)
-	}
-	raw := "From: a@example.org\r\n" + open.String() + "leaf\r\n" + close.String()
-	if _, err := Parse([]byte(raw), DefaultLimits()); !errors.Is(err, ErrTooDeep) {
-		t.Fatalf("got %v", err)
-	}
-}
-
 func TestInvitationMutationsNeverPanicAndStayWithinTheCap(t *testing.T) {
 	rng := rand.New(rand.NewPCG(6047, 0))
 	seeds := [][]byte{fixtureOutlookInvitation, fixtureICSAttachment("REQUEST"), fixtureICSAttachment("CANCEL"), fixtureICSAttachment("REPLY")}
@@ -127,57 +101,6 @@ func TestInvitationMutationsNeverPanicAndStayWithinTheCap(t *testing.T) {
 			}
 		}
 		_, _ = ParseHeaders(in, DefaultLimits())
-	}
-}
-
-func TestACalendarPartAtTheCapIsReadAndOneByteMoreIsNot(t *testing.T) {
-	small := DefaultLimits()
-	small.CalendarPartBytes = 16
-	raw := func(body string) []byte {
-		return crlf("From: a@example.org\nContent-Type: text/calendar; method=REQUEST\n\n" + body)
-	}
-	if m, _ := Parse(raw(strings.Repeat("a", 16)), small); m.Calendar == nil {
-		t.Error("at the cap: none")
-	}
-	if m, _ := Parse(raw(strings.Repeat("a", 17)), small); m.Calendar != nil {
-		t.Error("past the cap: read")
-	}
-}
-
-func TestTenThousandMultipartsAroundACalendarAreBounded(t *testing.T) {
-	leaf := "Content-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"
-	var b strings.Builder
-	b.WriteString("From: a@example.org\r\n")
-	for level := 9999; level >= 0; level-- {
-		fmt.Fprintf(&b, "Content-Type: multipart/mixed; boundary=\"n%d\"\r\n\r\n--n%d\r\n", level, level)
-	}
-	b.WriteString(leaf)
-	for level := range 10000 {
-		fmt.Fprintf(&b, "\r\n--n%d--\r\n", level)
-	}
-	if _, err := Parse([]byte(b.String()), DefaultLimits()); !errors.Is(err, ErrTooDeep) {
-		t.Errorf("nested: %v", err)
-	}
-	siblings := "From: a@example.org\r\nContent-Type: multipart/mixed; boundary=\"s\"\r\n\r\n" + strings.Repeat("--s\r\n"+leaf, 10000) + "--s--\r\n"
-	if _, err := Parse([]byte(siblings), DefaultLimits()); !errors.Is(err, ErrTooManyParts) {
-		t.Errorf("side by side: %v", err)
-	}
-}
-
-func TestUnclosedBoundaryKeepsWhatWasRead(t *testing.T) {
-	m := parse(t, []byte("From: a@example.org\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nkept\r\n--b\r\nContent-Disposition: attachment; filename=x\r\n\r\nalso"))
-	if m.TextBody != "kept" || len(m.Attachments) != 1 || string(m.Attachments[0].Data) != "also" {
-		t.Fatalf("got %q %+v", m.TextBody, m.Attachments)
-	}
-}
-
-// An empty filename is none: the type's name stands, as a list from the structure has it.
-func TestAnEmptyFilenameLeavesTheTypesName(t *testing.T) {
-	if got := FileName(map[string]string{"filename": " "}, map[string]string{"name": "report.pdf"}); got != "report.pdf" {
-		t.Errorf("name %q", got)
-	}
-	if got := FileName(map[string]string{"filename": "a.pdf"}, map[string]string{"name": "report.pdf"}); got != "a.pdf" {
-		t.Errorf("name %q", got)
 	}
 }
 

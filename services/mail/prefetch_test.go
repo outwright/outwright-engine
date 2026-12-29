@@ -15,6 +15,7 @@ import (
 
 	"github.com/outwright/outwright-engine/adapters/graph"
 	"github.com/outwright/outwright-engine/adapters/imap"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/fakes/wait"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/store"
@@ -37,6 +38,8 @@ type aheadSyncer struct {
 	body []byte
 	// fetchedOnGoOn is whether every fetch was asked under a pass's goOn (withGoOn).
 	fetchedOnGoOn, fetchedOther bool
+	// spaced and atOnce count the fetches asked as requests that can wait (retry.Paced) and not.
+	spaced, atOnce int
 
 	mu     sync.Mutex
 	asked  []model.MessageID
@@ -61,6 +64,11 @@ func (a *aheadSyncer) prefetchBody(ctx context.Context, id model.MessageID, limi
 		a.fetchedOnGoOn = true
 	} else {
 		a.fetchedOther = true
+	}
+	if retry.IsPaced(ctx) {
+		a.spaced++
+	} else {
+		a.atOnce++
 	}
 	a.mu.Unlock()
 	if a.waits != nil {
@@ -166,6 +174,9 @@ func TestTheWindowsBodiesAreFetchedAheadInboxFirstNewestFirst(t *testing.T) {
 	c.prefetch(ctx(), s)
 	if got, want := s.askedFor(), []model.MessageID{ids[2], ids[0], ids[1], ids[5]}; !slices.Equal(got, want) {
 		t.Fatalf("fetched ahead %v, want %v", got, want)
+	}
+	if s.spaced != 4 || s.atOnce != 0 {
+		t.Errorf("%d fetches as requests that can wait and %d at once, want all 4 able to wait", s.spaced, s.atOnce)
 	}
 	c.prefetch(ctx(), s)
 	if got := s.askedFor(); len(got) != 0 {
@@ -359,7 +370,7 @@ func TestTheOwnersLargestMessageIsTheCapAskedWith(t *testing.T) {
 	h := newHarness(t)
 	s := h.ahead()
 	h.hold(heldRow{kind: model.FolderInbox, uid: 1, days: 1})
-	must(t, h.store.SetFetchAheadMessageMB(ctx(), 3))
+	must(t, h.store.SetDeviceFetchAheadMessageMB(ctx(), 3))
 	c, _ := h.coordinator()
 	c.prefetch(ctx(), s)
 	s.mu.Lock()
@@ -383,7 +394,7 @@ func TestARaisedCapAsksAgainForWhatWasTooLarge(t *testing.T) {
 		t.Fatalf("asked %v, want once", got)
 	}
 	s.answer = nil
-	must(t, h.store.SetFetchAheadMessageMB(ctx(), 50))
+	must(t, h.store.SetDeviceFetchAheadMessageMB(ctx(), 50))
 	c.prefetch(ctx(), s)
 	if got := s.askedFor(); !slices.Equal(got, ids) || !h.hasBody(ids[0]) {
 		t.Fatalf("after the cap was raised: %v", got)
@@ -395,13 +406,13 @@ func TestNothingIsFetchedAheadWhileTheOwnerHasItOff(t *testing.T) {
 	h := newHarness(t)
 	s := h.ahead()
 	ids := h.hold(heldRow{kind: model.FolderInbox, uid: 1, days: 1})
-	must(t, h.store.SetFetchAheadOn(ctx(), false))
+	must(t, h.store.SetDeviceFetchAheadOn(ctx(), false))
 	c, _ := h.coordinator()
 	c.prefetch(ctx(), s)
 	if got := s.askedFor(); len(got) != 0 {
 		t.Fatalf("fetched ahead while off: %v", got)
 	}
-	must(t, h.store.SetFetchAheadOn(ctx(), true))
+	must(t, h.store.SetDeviceFetchAheadOn(ctx(), true))
 	c.prefetch(ctx(), s)
 	if got := s.askedFor(); !slices.Equal(got, ids) {
 		t.Fatalf("on again: %v", got)
@@ -421,7 +432,7 @@ func TestAMeteredConnectionFetchesAheadOnlyWhenTheOwnerAllowsIt(t *testing.T) {
 		t.Fatalf("metered and allowed: %v", got)
 	}
 	second := h.hold(heldRow{kind: model.FolderInbox, uid: 2, days: 2})
-	must(t, h.store.SetFetchAheadOnMetered(ctx(), false))
+	must(t, h.store.SetDeviceFetchAheadOnMetered(ctx(), false))
 	c.prefetch(ctx(), s)
 	if got := s.askedFor(); len(got) != 0 {
 		t.Fatalf("metered and not allowed: %v", got)
@@ -443,12 +454,12 @@ func TestTheOwnersWindowIsWhatIsFetchedAhead(t *testing.T) {
 		heldRow{kind: model.FolderInbox, uid: 2, days: 100},
 	)
 	c, _ := h.coordinator()
-	must(t, h.store.SetSyncWindowDays(ctx(), 30))
+	must(t, h.store.SetDeviceSyncWindowDays(ctx(), 30))
 	c.prefetch(ctx(), s)
 	if got := s.askedFor(); !slices.Equal(got, ids[:1]) {
 		t.Fatalf("a 30-day window: %v", got)
 	}
-	must(t, h.store.SetSyncWindowDays(ctx(), 120))
+	must(t, h.store.SetDeviceSyncWindowDays(ctx(), 120))
 	c.prefetch(ctx(), s)
 	if got := s.askedFor(); !slices.Equal(got, ids[1:]) {
 		t.Fatalf("a 120-day window: %v", got)
@@ -701,7 +712,7 @@ func TestWhatWaitedOnAMeteredConnectionComesOnceItIsNot(t *testing.T) {
 	h := newHarness(t)
 	s := h.ahead()
 	ids := h.hold(heldRow{kind: model.FolderInbox, uid: 1, days: 1})
-	must(t, h.store.SetFetchAheadOnMetered(ctx(), false))
+	must(t, h.store.SetDeviceFetchAheadOnMetered(ctx(), false))
 	c, _ := h.coordinator()
 	ended := &passes{}
 	c.afterPrefetch = ended.ended

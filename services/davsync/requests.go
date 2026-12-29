@@ -48,7 +48,7 @@ func requestErr(err error) error {
 	case err == nil:
 		return nil
 	case errors.Is(err, store.ErrNoSuchEvent), errors.Is(err, store.ErrNoSuchCalendar), errors.Is(err, store.ErrNoSuchContact),
-		errors.Is(err, store.ErrNoSuchAddressBook), errors.Is(err, store.ErrNoSuchAccount):
+		errors.Is(err, store.ErrNoSuchAddressBook), errors.Is(err, store.ErrNoSuchAccount), errors.Is(err, store.ErrAccountOff):
 		return ErrNotFound
 	case errors.Is(err, store.ErrReadOnly), errors.Is(err, store.ErrReadOnlyAddressBook):
 		return ErrNotEditable
@@ -180,7 +180,7 @@ func (s *Service) telling(ctx context.Context, account *model.AccountID, change 
 	if account == nil {
 		return change()
 	}
-	before := s.snapshot(ctx, *account)
+	before := s.snapshot(ctx)
 	if err := change(); err != nil {
 		return err
 	}
@@ -315,14 +315,22 @@ func (s *Service) RetryReply(ctx context.Context, id model.EventID) error {
 	return requestErr(err)
 }
 
-// AddressBooks is every account's address books, in the owner's order of accounts.
+// AddressBooks is every account's address books, in the owner's order of accounts; an account
+// turned off on this device lends none.
 func (s *Service) AddressBooks(ctx context.Context) ([]model.AddressBook, error) {
 	accounts, err := s.cfg.Store.Accounts(ctx)
 	if err != nil {
 		return nil, requestErr(err)
 	}
+	off, err := s.cfg.Store.OffAccounts(ctx)
+	if err != nil {
+		return nil, requestErr(err)
+	}
 	var out []model.AddressBook
 	for _, a := range accounts {
+		if off[a.ID] {
+			continue
+		}
 		books, err := s.cfg.Store.AddressBooks(ctx, a.ID)
 		if err != nil {
 			return nil, requestErr(err)
@@ -424,7 +432,7 @@ func (s *Service) Subscribe(ctx context.Context, address, name string, color *in
 		_ = secrets.Remove(calendar.SubscriptionKey(key))
 		return model.CalendarSubscription{}, requestErr(err)
 	}
-	before := s.eventStamps(ctx, "")
+	before := s.snapshot(ctx)
 	_ = s.subs.Refresh(ctx, cal)
 	s.tellEvents(ctx, "", before)
 	s.Replan(ctx)
@@ -457,7 +465,7 @@ func (s *Service) Unsubscribe(ctx context.Context, cal model.CalendarID) error {
 			return err
 		}
 	}
-	before := s.eventStamps(ctx, "")
+	before := s.snapshot(ctx)
 	if _, _, err := s.cfg.Store.RemoveSubscription(ctx, cal); err != nil {
 		return requestErr(err)
 	}

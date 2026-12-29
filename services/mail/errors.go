@@ -8,13 +8,17 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 
 	"github.com/outwright/outwright-engine/adapters/graph"
 	"github.com/outwright/outwright-engine/adapters/imap"
 	"github.com/outwright/outwright-engine/adapters/jmap"
 	"github.com/outwright/outwright-engine/adapters/lineconn"
+	"github.com/outwright/outwright-engine/adapters/oauth"
 	"github.com/outwright/outwright-engine/adapters/smtp"
+	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/accounts"
+	"github.com/outwright/outwright-engine/services/failure"
 	"github.com/outwright/outwright-engine/store"
 )
 
@@ -34,8 +38,8 @@ const (
 	KindNeedsSignIn
 	// KindSecrets is the secret store refusing.
 	KindSecrets
-	// KindActionAbandoned is a queued change whose message was never found on the server, given
-	// up after several tries.
+	// KindActionAbandoned is a queued change to a message given up and undone: the server refused
+	// it for good or kept refusing it, or its message was never found there.
 	KindActionAbandoned
 	// KindCancelled is a synchronisation whose context ended.
 	KindCancelled
@@ -50,6 +54,10 @@ const (
 	KindGraph
 	// KindJMAP is JMAP's mail failing: Err is the JMAP adapter's error.
 	KindJMAP
+	// KindSignInServer is the sign-in server an OAuth token is renewed at, reached unsafely (its
+	// certificate does not verify) or not there (its name does not exist): Err is the
+	// *oauth.Error. The owner's to settle, as a mail server's own would be.
+	KindSignInServer
 )
 
 // Store details: what of the store could not be used.
@@ -60,6 +68,8 @@ const (
 	DetailDraftUnreadable = "draft_unreadable"
 	// DetailBodyLost: a body fetched to be read was let go of again before it could be.
 	DetailBodyLost = "body_lost"
+	// DetailBlockedSendersFull: the account blocks store.MaxBlockedSenders already.
+	DetailBlockedSendersFull = "blocked_senders_full"
 )
 
 // Graph details: what of Graph mail could not be had.
@@ -106,6 +116,9 @@ type SyncError struct {
 	// Area is the part of the account that failed, as the journal names it: AreaCalendar or
 	// AreaContacts; "" is mail.
 	Area string
+	// Unrepeatable is a call that failed that is not safe to send again as it was (an import): a
+	// 503 to it may come after the server took it, so it is no ask to wait (asksToWait).
+	Unrepeatable bool
 }
 
 // The parts of an account a SyncError names, as the journal names them.
@@ -125,6 +138,8 @@ var (
 	ErrNoSuchMessage   = &SyncError{Kind: KindStore, Detail: DetailNoSuchMessage}
 	ErrNotOnServer     = &SyncError{Kind: KindStore, Detail: DetailNotOnServer}
 	ErrMailBlocked     = &SyncError{Kind: KindGraph, Detail: DetailMailBlocked}
+	// ErrBlockedSendersFull: the account blocks as many senders as it keeps.
+	ErrBlockedSendersFull = &SyncError{Kind: KindStore, Detail: DetailBlockedSendersFull}
 )
 
 func (e *SyncError) Error() string { return "mail: " + e.Code() }
@@ -154,8 +169,14 @@ func (e *SyncError) Code() string {
 		}
 		return "store"
 	case KindNoPassword:
+		if errors.Is(e.Err, accounts.ErrNoPasswordYet) {
+			return "no_password_yet"
+		}
 		return "no_password"
 	case KindNeedsSignIn:
+		if errors.Is(e.Err, accounts.ErrNeverSignedIn) {
+			return "never_signed_in"
+		}
 		return "needs_sign_in"
 	case KindSecrets:
 		return "secrets"
@@ -174,93 +195,111 @@ func (e *SyncError) Code() string {
 		if e.Detail != "" {
 			return "graph." + e.Detail
 		}
-		return "graph." + graphCode(e.Err)
+		return "graph." + failure.GraphCode(e.Err)
 	case KindJMAP:
 		return "jmap." + jmapCode(e.Err)
+	case KindSignInServer:
+		if errors.Is(e.Err, oauth.ErrUnknownHost) {
+			return "oauth.unknown_host"
+		}
+		return "oauth.certificate"
 	}
 	return "unknown"
 }
 
-// logged is the failure's attributes for a log line: its code, Graph's own error code when it
-// has one (a code of Graph's, never its text), and what lies under a failure of the store (cause).
+// protocols name the protocol of each kind of failure that has one, for the log.
+var protocols = map[ErrorKind]string{KindIMAP: "imap", KindSMTP: "smtp", KindGraph: "graph", KindJMAP: "jmap", KindDAV: "dav",
+	KindSignInServer: "oauth"}
+
+// logged is the failure's attributes for a log line: its area, protocol, the command the server
+// refused (its verb) and code, Graph's own error code when it has one (a code of Graph's, never
+// its text), and what lies under a failure of the store (cause).
 func (e *SyncError) logged() []any {
-	attrs := []any{"area", cmp.Or(e.Area, AreaMail), "code", e.Code()}
+	attrs := []any{"area", cmp.Or(e.Area, AreaMail)}
+	if p := protocols[e.Kind]; p != "" {
+		attrs = append(attrs, "protocol", p)
+	}
+	var ie *imap.Error
+	var sm *smtp.Error
+	switch {
+	case errors.As(e.Err, &ie) && ie.Command != "":
+		attrs = append(attrs, "command", ie.Command)
+	case errors.As(e.Err, &sm) && sm.Command != "":
+		attrs = append(attrs, "command", sm.Command)
+	}
+	attrs = append(attrs, "code", e.Code())
 	var ge *graph.Error
 	if errors.As(e.Err, &ge) && ge.Code != "" {
 		attrs = append(attrs, "graph_code", ge.Code)
 	}
-	if c := cause(context.Background(), e); c != "" {
+	if c := causeOf(e); c != "" {
 		attrs = append(attrs, "cause", c)
 	}
 	return attrs
 }
 
-// Retryable is whether another try is worth making without the owner doing anything: false
-// only when the same try would fail the same way (a command the server cannot parse, a message
-// refused for good, a draft that will not read) or the owner must act (no password, a sign-in
-// gone, a change given up).
-func (e *SyncError) Retryable() bool {
+// OwnClass is the class mail's own kinds settle (failure.Owned): no password or a sign-in gone
+// wait for the owner to sign in; a change given up is the owner's to settle; a folder change
+// refused for good, something held here that cannot be used, and a message Graph refuses to carry
+// are refused for good; an organization blocking Graph mail is the owner's to settle; the keychain
+// and a sync cut short are passing. A protocol's failure is its error's to settle.
+func (e *SyncError) OwnClass() (model.FailureClass, bool) {
 	switch e.Kind {
-	case KindIMAP:
-		var ie *imap.Error
-		if errors.As(e.Err, &ie) {
-			return ie.Kind != imap.KindBad && ie.Kind != imap.KindExtensionMissing
+	case KindNoPassword, KindNeedsSignIn:
+		return model.FailureSignIn, true
+	case KindSignInServer:
+		// A sign-in server's name that does not exist is the network's, as an IMAP server's is.
+		if errors.Is(e.Err, oauth.ErrUnknownHost) {
+			return model.FailurePassing, true
 		}
-		return true
-	case KindSMTP:
-		var se *smtp.Error
-		if errors.As(e.Err, &se) {
-			return se.Retryable()
-		}
-		return true
+		return model.FailureOwner, true
+	case KindActionAbandoned:
+		return model.FailureOwner, true
+	case KindFolderChangeRefused:
+		return model.FailureRefused, true
+	case KindSecrets, KindCancelled:
+		return model.FailurePassing, true
 	case KindStore:
-		return e.Detail == ""
-	case KindNoPassword, KindNeedsSignIn, KindActionAbandoned, KindFolderChangeRefused:
-		return false
-	case KindDAV:
-		if r, ok := e.Err.(interface{ Retryable() bool }); ok {
-			return r.Retryable()
+		if e.Detail != "" {
+			return model.FailureRefused, true
 		}
 	case KindGraph:
-		if e.Detail == DetailSubmissionFailed {
-			return true
+		switch {
+		case e.Detail == DetailMailBlocked:
+			return model.FailureOwner, true
+		case e.Detail == DetailSubmissionFailed:
+			return model.FailurePassing, true
+		case graphSendRefusals[e.Detail]:
+			return model.FailureRefused, true
 		}
-		var ge *graph.Error
-		return e.Detail == "" && errors.As(e.Err, &ge) && ge.Retryable()
-	case KindJMAP:
-		return jmapRetryable(e.Err)
 	}
-	return true
+	return model.FailureNone, false
 }
 
-// asksToWait is whether the server asked to come back later, which is what a throttle (Graph's 429
-// or 503) and an IMAP NO [UNAVAILABLE], [LIMIT] or [INUSE] say by contract: what it was asked is tried again, and
-// nothing more is asked of it now. A 5xx or a SERVERBUG is an ordinary failure, which may last.
+// asksToWait is whether the server asked to come back later (failure.AsksToWait): what it was asked
+// is tried again, and nothing more is asked of it now. A 503 to a call not safe to repeat
+// (Unrepeatable) is no such ask.
 func asksToWait(err error) bool {
 	var se *SyncError
 	if !errors.As(err, &se) {
 		return false
 	}
-	switch se.Kind {
-	case KindGraph:
-		return errors.Is(se.Err, graph.ErrThrottled)
-	case KindJMAP:
-		var h *jmap.HTTPError
-		return errors.As(se.Err, &h) && (h.Status == 429 || h.Status == 503)
-	case KindIMAP:
-		return imap.AsksToWait(se.Err)
-	}
-	return false
+	return failure.AsksToWait(se, !se.Unrepeatable)
 }
 
-// breaksConnection is whether the IMAP connection is gone and has to be opened again, or Graph
-// cannot be reached: either way the next folder would fail the same.
+// breaksConnection is whether the IMAP connection is gone and has to be opened again, or Graph,
+// JMAP or the sign-in server cannot be reached (safely): either way the next folder would fail the
+// same.
 func (e *SyncError) breaksConnection() bool {
 	if e.Kind == KindGraph {
-		return errors.Is(e.Err, graph.ErrNet)
+		return errors.Is(e.Err, graph.ErrNet) || errors.Is(e.Err, graph.ErrCertificate) || errors.Is(e.Err, graph.ErrUnknownHost)
 	}
 	if e.Kind == KindJMAP {
-		return errors.Is(e.Err, jmap.ErrTransport) || errors.Is(e.Err, jmap.ErrTimeout)
+		return errors.Is(e.Err, jmap.ErrTransport) || errors.Is(e.Err, jmap.ErrTimeout) ||
+			errors.Is(e.Err, jmap.ErrCertificate) || errors.Is(e.Err, jmap.ErrUnknownHost)
+	}
+	if e.Kind == KindSignInServer {
+		return true
 	}
 	if e.Kind != KindIMAP {
 		return false
@@ -287,9 +326,9 @@ func imapCode(err error) string {
 	case imap.KindAuthenticationFailed:
 		return "authentication_failed"
 	case imap.KindNo:
-		return "no"
+		return withPart("no", ie.Code)
 	case imap.KindUnavailable:
-		return "unavailable"
+		return withPart("unavailable", ie.Code)
 	case imap.KindBad:
 		return "bad"
 	case imap.KindExtensionMissing:
@@ -298,6 +337,12 @@ func imapCode(err error) string {
 		return "folder_missing"
 	case imap.KindCancelled:
 		return "cancelled"
+	case imap.KindCertificate:
+		return "certificate"
+	case imap.KindUnknownHost:
+		return "unknown_host"
+	case imap.KindDataBeforeTLS:
+		return "data_before_tls"
 	}
 	return "protocol_violation"
 }
@@ -313,40 +358,36 @@ func smtpCode(err error) string {
 		smtp.KindRejected: "rejected", smtp.KindSessionRefused: "session_refused",
 		smtp.KindRecipientRejected: "recipient_rejected", smtp.KindNoRecipients: "no_recipients",
 		smtp.KindInvalidRecipient: "invalid_recipient", smtp.KindSMTPUTF8NotOffered: "smtputf8_not_offered",
+		smtp.KindEncryptionRequired: "encryption_required", smtp.KindCertificate: "certificate",
+		smtp.KindUnknownHost: "unknown_host", smtp.KindDataBeforeTLS: "data_before_tls", smtp.KindAuthSetup: "auth_setup",
 	}[se.Kind]
 	if name == "" {
 		name = "unknown"
 	}
 	if se.Code > 0 {
 		name += "." + strconv.Itoa(se.Code)
+		name = withPart(name, se.Status)
 	}
 	return name
 }
 
-// graphCodes are Graph failures' names in a code.
-var graphCodes = map[graph.Kind]string{
-	graph.KindNet: "net", graph.KindToken: "net", graph.KindUnauthorized: "unauthorized", graph.KindNotFound: "not_found",
-	graph.KindForbidden: "forbidden", graph.KindConflict: "conflict", graph.KindPreconditionFailed: "precondition_failed",
-	graph.KindThrottled: "throttled", graph.KindStatus: "status", graph.KindMalformed: "malformed",
-	graph.KindTooLarge: "too_large", graph.KindOffHost: "off_host", graph.KindPlainRefused: "plain_refused",
-	graph.KindLoop: "loop", graph.KindDeltaExpired: "delta_expired", graph.KindTooLargeForMIME: "too_large_for_mime",
-}
+// maxPart bounds a part withPart adds to a code.
+const maxPart = 40
 
-// graphCode is a Graph failure's name: "throttled", "status.503". Graph's own error code is not
-// in it.
-func graphCode(err error) string {
-	var ge *graph.Error
-	if !errors.As(err, &ge) {
-		return "malformed"
+// withPart is code with part (a server's response code, an enhanced status, a problem type, a
+// condition) after it, in lower case, when part is made of letters, digits, '-', '_' and '.' and
+// at most maxPart long; code alone otherwise.
+func withPart(code, part string) string {
+	if part == "" || len(part) > maxPart {
+		return code
 	}
-	name, ok := graphCodes[ge.Kind]
-	if !ok {
-		return "malformed"
+	part = strings.ToLower(part)
+	for _, r := range part {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' && r != '_' && r != '.' {
+			return code
+		}
 	}
-	if ge.Kind == graph.KindStatus {
-		name += "." + strconv.Itoa(ge.Status)
-	}
-	return name
+	return code + "." + part
 }
 
 // graphErr is a Graph mail call's error as a SyncError: a sign-in that is gone is KindNeedsSignIn,
@@ -365,6 +406,9 @@ func graphErr(err error) error {
 		return &SyncError{Kind: KindNeedsSignIn, Err: err}
 	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 		return &SyncError{Kind: KindCancelled, Err: err}
+	}
+	if se := signInServerErr(err); se != nil {
+		return se
 	}
 	var ge *graph.Error
 	if !errors.As(err, &ge) || ge.Kind == graph.KindToken {
@@ -412,6 +456,11 @@ func storeErr(err error) error {
 		return &SyncError{Kind: KindStore, Detail: DetailNoSuchFolder, Err: err}
 	case errors.Is(err, store.ErrNoSuchMessage):
 		return &SyncError{Kind: KindStore, Detail: DetailNoSuchMessage, Err: err}
+	case errors.Is(err, store.ErrAccountOff):
+		// Turned off on this device, the account is none here: nothing is queued for it.
+		return ErrNoSuchAccount
+	case errors.Is(err, store.ErrBlockedSendersFull):
+		return &SyncError{Kind: KindStore, Detail: DetailBlockedSendersFull, Err: err}
 	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 		return &SyncError{Kind: KindCancelled, Err: err}
 	}
@@ -420,15 +469,27 @@ func storeErr(err error) error {
 
 // credentialErr is why the account has no credential, as a SyncError.
 func credentialErr(err error) error {
+	if se := signInServerErr(err); se != nil {
+		return se
+	}
 	switch {
 	case errors.Is(err, accounts.ErrNoPassword):
-		return &SyncError{Kind: KindNoPassword}
+		return &SyncError{Kind: KindNoPassword, Err: err}
 	case errors.Is(err, accounts.ErrNeedsSignIn):
-		return &SyncError{Kind: KindNeedsSignIn}
+		return &SyncError{Kind: KindNeedsSignIn, Err: err}
 	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 		return &SyncError{Kind: KindCancelled, Err: err}
 	}
 	return &SyncError{Kind: KindSecrets}
+}
+
+// signInServerErr is KindSignInServer when err is a renewal that failed on a sign-in server whose
+// certificate does not verify or whose name does not exist; nil for anything else.
+func signInServerErr(err error) *SyncError {
+	if errors.Is(err, oauth.ErrCertificate) || errors.Is(err, oauth.ErrUnknownHost) {
+		return &SyncError{Kind: KindSignInServer, Err: err}
+	}
+	return nil
 }
 
 // asSync is any error as a SyncError, for its code.
@@ -450,6 +511,10 @@ func jmapCode(err error) string {
 		return "auth"
 	case errors.Is(err, jmap.ErrTransport):
 		return "net"
+	case errors.Is(err, jmap.ErrCertificate):
+		return "certificate"
+	case errors.Is(err, jmap.ErrUnknownHost):
+		return "unknown_host"
 	case errors.Is(err, jmap.ErrTimeout):
 		return "net.timeout"
 	case errors.Is(err, jmap.ErrNotFound):
@@ -461,25 +526,11 @@ func jmapCode(err error) string {
 	case errors.Is(err, jmap.ErrRefused):
 		return "refused"
 	case errors.As(err, &h):
-		return "status." + strconv.Itoa(h.Status)
+		return withPart("status."+strconv.Itoa(h.Status), h.Problem)
 	case errors.As(err, &m) && m.Type != "":
 		return "method." + m.Type
 	}
 	return "malformed"
-}
-
-// jmapRetryable is whether a JMAP failure may mend by itself: the network, a timeout, a server
-// error or a throttle; never a refused sign-in or an answer that does not read.
-func jmapRetryable(err error) bool {
-	var h *jmap.HTTPError
-	switch {
-	case errors.Is(err, jmap.ErrTransport), errors.Is(err, jmap.ErrTimeout):
-		return true
-	case errors.As(err, &h):
-		return h.Status >= 500 || h.Status == 429 || h.Status == 408
-	}
-	var m *jmap.MethodError
-	return errors.As(err, &m) && (m.Type == "serverUnavailable" || m.Type == "serverFail" || m.Type == "stateMismatch")
 }
 
 // jmapErr is a JMAP mail call's error as a SyncError: a ctx that ended is KindCancelled, a

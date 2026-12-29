@@ -77,7 +77,7 @@ type Imported struct {
 // when the engine has none of its own. Only a store or secret store that fails is an error.
 func (s *Service) ImportRegistry(ctx context.Context, h Handed, held []model.Account) (Imported, error) {
 	ctx = model.BackgroundOf(ctx)
-	if !s.acquireFirst(ctx) {
+	if !s.acquire(ctx) {
 		return Imported{}, ctx.Err()
 	}
 	defer s.release()
@@ -100,7 +100,11 @@ func (s *Service) ImportRegistry(ctx context.Context, h Handed, held []model.Acc
 			out.Skipped++
 			continue
 		}
-		if s.hasOtherRegistration(ctx, a.ID, reg.Relay.ID) {
+		other, err := s.hasOtherRegistration(ctx, a.ID, reg.Relay.ID)
+		if err != nil {
+			return out, ErrStorage
+		}
+		if other {
 			out.Skipped++
 			continue
 		}
@@ -138,13 +142,17 @@ func (s *Service) ImportRegistry(ctx context.Context, h Handed, held []model.Acc
 
 // hasOtherRegistration is whether the account has push on here under another subscription than
 // subscriptionID: it keeps that one, and never gets two.
-func (s *Service) hasOtherRegistration(ctx context.Context, account model.AccountID, subscriptionID string) bool {
-	for _, r := range s.registrationsOf(ctx, account) {
+func (s *Service) hasOtherRegistration(ctx context.Context, account model.AccountID, subscriptionID string) (bool, error) {
+	regs, err := s.registrationsOf(ctx, account)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range regs {
 		if r.Relay.ID != subscriptionID {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // importDevice keeps the handed device when the engine has none.

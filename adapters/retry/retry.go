@@ -6,6 +6,10 @@
 // IMAP server; an HTTP server and credential), shared by every connection under it, the server's
 // own Retry-After when it gives one (at most an hour), else a backoff of 1 s doubling by round to
 // 30 s with jitter, started over by an answer that is not an ask to wait.
+//
+// A server that asked to wait is from then on also paced: the requests that can wait (Paced) are
+// spaced, further apart for each new round of asks, so the same limit is not run into again at
+// once, and closer again as it answers.
 package retry
 
 import (
@@ -25,6 +29,11 @@ const (
 	// farthest bounds any pause (a Retry-After far ahead): what a server asks for is followed up
 	// to an hour, so one answer cannot hold an account back for longer.
 	farthest = time.Hour
+	// firstGap is the spacing of paced requests after a server's first ask to wait, doubled by each
+	// new round up to longestGap, and halved by each calm answers (below firstGap: none).
+	firstGap   = 100 * time.Millisecond
+	longestGap = time.Second
+	calm       = 200
 )
 
 // Tries is how many times a client sends a command again that its server asked to wait: about a
@@ -37,13 +46,59 @@ const Tries = 6
 type server struct {
 	until time.Time
 	asks  int
+	// gap is the spacing of paced requests (0: none), next when the next one may go, and answers
+	// how many have come since gap last changed.
+	gap     time.Duration
+	next    time.Time
+	answers int
 }
 
-// Note is one ask to wait, for the log: the server, the command it answered, its code and the
-// wait. It carries no message text.
+// Note is one ask to wait, for the log: the account it was asked for ("" when none was named),
+// the server, the command it answered, its code and the wait; GaveUp, a client that gave up on the
+// command after its Tries, the server still asking. It carries no message text.
 type Note struct {
-	Protocol, Server, Command, Code string
-	Pause                           time.Duration
+	Account, Protocol, Server, Command, Code string
+	Pause                                    time.Duration
+	GaveUp                                   bool
+}
+
+// accountKey is the context key of the account a call is made for (WithAccount).
+type accountKey struct{}
+
+// WithAccount is ctx naming the account (its id) the calls made under it are for, so a server's
+// ask to wait is logged with it.
+func WithAccount(ctx context.Context, account string) context.Context {
+	return context.WithValue(ctx, accountKey{}, account)
+}
+
+// AccountOf is the account ctx names (WithAccount); "" for none.
+func AccountOf(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	account, _ := ctx.Value(accountKey{}).(string)
+	return account
+}
+
+// pacedKey is the context key of requests that can wait (Paced).
+type pacedKey struct{}
+
+// Paced is ctx for requests nobody waits for (mail fetched ahead): after a server asked to wait
+// they are spaced (Pace), while the owner's own go at once.
+func Paced(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pacedKey{}, true)
+}
+
+// Unpaced is ctx for the owner's own requests within work that is Paced (a queued change sent by
+// a sync nobody waits for): they are not spaced.
+func Unpaced(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pacedKey{}, false)
+}
+
+// IsPaced is whether ctx's requests are spaced (Paced).
+func IsPaced(ctx context.Context) bool {
+	paced, _ := ctx.Value(pacedKey{}).(bool)
+	return paced
 }
 
 // Waits is the pauses of the servers that asked to wait. The zero value is ready.
@@ -69,6 +124,26 @@ var Shared = &Waits{}
 // Busy notes that server asked to wait, answering command with code (asked: its Retry-After, zero
 // for none), and answers how long it is waited for.
 func (w *Waits) Busy(protocol, name, command, code string, asked time.Duration) time.Duration {
+	return w.busy("", protocol, name, command, code, asked)
+}
+
+// BusyIn is Busy for a call made under ctx: the note names the account ctx names (WithAccount).
+func (w *Waits) BusyIn(ctx context.Context, protocol, name, command, code string, asked time.Duration) time.Duration {
+	return w.busy(AccountOf(ctx), protocol, name, command, code, asked)
+}
+
+// GaveUp notes that a client gave up on command after its Tries, server still asking to wait with
+// code, for the account ctx names.
+func (w *Waits) GaveUp(ctx context.Context, protocol, name, command, code string) {
+	w.mu.Lock()
+	noted := w.Noted
+	w.mu.Unlock()
+	if noted != nil {
+		noted(Note{Account: AccountOf(ctx), Protocol: protocol, Server: name, Command: command, Code: code, GaveUp: true})
+	}
+}
+
+func (w *Waits) busy(account, protocol, name, command, code string, asked time.Duration) time.Duration {
 	w.mu.Lock()
 	if w.servers == nil {
 		w.servers = map[string]*server{}
@@ -85,13 +160,17 @@ func (w *Waits) Busy(protocol, name, command, code string, asked time.Duration) 
 		s = &server{}
 		w.servers[name] = s
 	}
+	// A new round: asks while the pause runs (requests refused at once) are one, each waiting as
+	// the round's first did.
+	round := !now.Before(s.until)
+	if round {
+		s.gap, s.answers = min(max(s.gap*2, firstGap), longestGap), 0
+	}
 	var wait time.Duration
 	if asked > 0 {
 		wait = min(max(asked, shortest), farthest)
 	} else {
-		if !now.Before(s.until) {
-			// A new round: asks while the pause runs (requests refused at once) are one, each
-			// waiting as the round's first did.
+		if round {
 			s.asks++
 		}
 		wait = w.jittered(min(first<<min(max(s.asks-1, 0), 16), longest))
@@ -102,7 +181,7 @@ func (w *Waits) Busy(protocol, name, command, code string, asked time.Duration) 
 	noted := w.Noted
 	w.mu.Unlock()
 	if noted != nil {
-		noted(Note{Protocol: protocol, Server: name, Command: command, Code: code, Pause: wait})
+		noted(Note{Account: account, Protocol: protocol, Server: name, Command: command, Code: code, Pause: wait})
 	}
 	return wait
 }
@@ -147,10 +226,53 @@ func (w *Waits) Answered(name string) {
 	defer w.mu.Unlock()
 	if s := w.servers[name]; s != nil {
 		s.asks = 0
-		if !w.now().Before(s.until) {
+		if s.gap > 0 {
+			if s.answers++; s.answers >= calm {
+				s.gap, s.answers = s.gap/2, 0
+				if s.gap < firstGap {
+					s.gap = 0
+				}
+			}
+		}
+		if s.gap == 0 && !w.now().Before(s.until) {
 			// Over and answered: nothing of it is left to keep.
 			delete(w.servers, name)
 		}
+	}
+}
+
+// Pace waits for a paced request's place on server, when it is paced: one gap after the paced
+// request before it. ctx's error when it ends first.
+func (w *Waits) Pace(ctx context.Context, name string) error {
+	w.mu.Lock()
+	var wait, gap time.Duration
+	var at time.Time
+	if s := w.servers[name]; s != nil && s.gap > 0 {
+		now := w.now()
+		at = s.next
+		if at.Before(now) {
+			at = now
+		}
+		s.next, wait, gap = at.Add(s.gap), at.Sub(now), s.gap
+	}
+	w.mu.Unlock()
+	if wait <= 0 {
+		return ctx.Err()
+	}
+	over := make(chan struct{})
+	stop := w.after(wait, func() { close(over) })
+	select {
+	case <-over:
+		return nil
+	case <-ctx.Done():
+		stop()
+		// The place is given back while it is still the last one taken: nothing was sent in it.
+		w.mu.Lock()
+		if s := w.servers[name]; s != nil && s.next.Equal(at.Add(gap)) {
+			s.next = at
+		}
+		w.mu.Unlock()
+		return ctx.Err()
 	}
 }
 

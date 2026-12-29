@@ -121,7 +121,10 @@ func lossyText(b []byte) string { return strings.ToValidUTF8(string(b), string(u
 
 // literalLength is the length of the literal a line ends with ({12} or {12+}); false when it
 // ends with none. A literal over maxLiteral is a protocol violation.
-func literalLength(line []byte) (int, bool, error) {
+func literalLength(line []byte) (int, bool, error) { return literalLengthWithin(line, maxLiteral) }
+
+// literalLengthWithin is literalLength with literals over limit refused.
+func literalLengthWithin(line []byte, limit int) (int, bool, error) {
 	if len(line) == 0 || line[len(line)-1] != '}' {
 		return 0, false, nil
 	}
@@ -142,7 +145,7 @@ func literalLength(line []byte) (int, bool, error) {
 		return 0, false, ErrProtocolViolation
 	}
 	n, err := strconv.Atoi(string(digits))
-	if err != nil || n > maxLiteral {
+	if err != nil || n > limit {
 		return 0, false, ErrProtocolViolation
 	}
 	return n, true, nil
@@ -188,6 +191,38 @@ type lineReader interface {
 // readResponse reads one response with its literals, every size bounded, within budget plus time
 // for its literals (bytesPerSecond each), and answers its size on the wire too.
 func readResponse(r lineReader, perRead, budget time.Duration, bytesPerSecond int) (response, int, error) {
+	return readResponseWith(r, perRead, budget, bytesPerSecond, readLimits{})
+}
+
+// readLimits are the sizes a response is held to; a zero field is the constant (maxLiteral, maxResponse,
+// maxLiterals).
+type readLimits struct {
+	literal, response, literals int
+}
+
+func (l readLimits) literalLimit() int {
+	if l.literal > 0 {
+		return l.literal
+	}
+	return maxLiteral
+}
+
+func (l readLimits) responseLimit() int {
+	if l.response > 0 {
+		return l.response
+	}
+	return maxResponse
+}
+
+func (l readLimits) literalsLimit() int {
+	if l.literals > 0 {
+		return l.literals
+	}
+	return maxLiterals
+}
+
+// readResponseWith is readResponse within limits.
+func readResponseWith(r lineReader, perRead, budget time.Duration, bytesPerSecond int, limits readLimits) (response, int, error) {
 	deadline := time.Now().Add(budget)
 	var raw []byte
 	literals := 0
@@ -204,7 +239,7 @@ func readResponse(r lineReader, perRead, budget time.Duration, bytesPerSecond in
 		if !mayHaveLiterals {
 			break
 		}
-		n, ok, err := literalLength(line)
+		n, ok, err := literalLengthWithin(line, limits.literalLimit())
 		if err != nil {
 			return response{}, 0, err
 		}
@@ -212,7 +247,7 @@ func readResponse(r lineReader, perRead, budget time.Duration, bytesPerSecond in
 			break
 		}
 		literals++
-		if literals > maxLiterals || len(raw)+n > maxResponse {
+		if literals > limits.literalsLimit() || len(raw)+n > limits.responseLimit() {
 			return response{}, 0, ErrProtocolViolation
 		}
 		deadline = deadline.Add(time.Duration(n/max(1, bytesPerSecond)+1) * time.Second)

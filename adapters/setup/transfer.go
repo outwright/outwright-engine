@@ -12,10 +12,13 @@ import (
 )
 
 // Times bounds a move: the handshake, and every record's write and wait after it. A zero field is
-// SETUP_FILE.md's: 30 seconds for the handshake, 300 for a record.
+// the setup format's: 30 seconds for the handshake, 300 for a record.
 type Times struct {
 	Handshake time.Duration
 	Records   time.Duration
+	// After, when set (by tests), also runs the handshake's time out once it fires for Handshake:
+	// the test ends it by hand.
+	After func(time.Duration) <-chan time.Time
 }
 
 func (t Times) withDefaults() Times {
@@ -41,6 +44,20 @@ func Connect(ctx context.Context, s Stream, code PairingCode, asInitiator bool, 
 	start := time.Now()
 	if b, ok := s.(begun); ok && b.Began().Before(start) {
 		start = b.Began()
+	}
+	if times.After != nil {
+		passed := times.After(times.Handshake)
+		shaken := make(chan struct{})
+		defer close(shaken)
+		go func() {
+			select {
+			case <-passed:
+				now := time.Now()
+				_ = s.SetReadDeadline(now)
+				_ = s.SetWriteDeadline(now)
+			case <-shaken:
+			}
+		}()
 	}
 	transport, err := handshake(s, code, asInitiator, start.Add(times.Handshake))
 	if err == nil && ctx.Err() != nil {

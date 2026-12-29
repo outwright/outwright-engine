@@ -42,7 +42,13 @@ type Deps struct {
 	DAV         *davsync.Service
 	Mail        Changes
 	Invitations InvitationTaker
+	// Limits are the sizes of a page and a meeting; zero is today's.
+	Limits Limits
 }
+
+// Limits are the most events a page shows (DefaultLimit when a page asks for none, at most
+// MaxLimit; 50 and 200) and the most guests a meeting has (MaxGuests, 100).
+type Limits struct{ DefaultLimit, MaxLimit, MaxGuests int }
 
 func (d Deps) changed(account model.AccountID) {
 	if d.Mail != nil && account != "" {
@@ -198,7 +204,10 @@ type Event struct {
 	Editable   bool   `json:"editable,omitempty"`
 	Reminder   *int   `json:"reminder,omitempty"`
 
-	Notes         string     `json:"notes,omitempty"`
+	Notes string `json:"notes,omitempty"`
+	// Join is the link that joins the event's online meeting, from its structured data (the
+	// organizer's, so not trusted); omitted for none.
+	Join          string     `json:"join,omitempty"`
 	Organizer     *Person    `json:"organizer,omitempty"`
 	Attendees     []Attendee `json:"attendees,omitempty"`
 	AttendeesMore int        `json:"attendees_more,omitempty"`
@@ -223,6 +232,35 @@ type Event struct {
 	CanAnswer         bool `json:"can_answer,omitempty"`
 	CanRemove         bool `json:"can_remove,omitempty"`
 	CanWithholdReply  bool `json:"can_withhold_reply,omitempty"`
+	// Proposals are the guests' proposals of a new time for the owner's meeting
+	// (calendar.accept_proposal, calendar.decline_proposal); OwnProposal the new time the owner
+	// proposed on an invitation. CanPropose: calendar.propose is for the owner (an invitation
+	// they can answer, whose organiser allows proposals). CanForward: calendar.forward is for the
+	// owner; ForwardNote: a forward carries the owner's note (its invitation goes as a mail of the
+	// engine's, or through Microsoft's forward).
+	Proposals   []Proposal   `json:"proposals,omitempty"`
+	OwnProposal *OwnProposal `json:"own_proposal,omitempty"`
+	CanPropose  bool         `json:"can_propose,omitempty"`
+	CanForward  bool         `json:"can_forward,omitempty"`
+	ForwardNote bool         `json:"forward_note,omitempty"`
+}
+
+// Proposal is a guest's proposal of a new time: who, for which occurrence (left out for the whole
+// event), the times as an event's, and the guest's note.
+type Proposal struct {
+	Guest      string `json:"guest"`
+	Occurrence string `json:"occurrence,omitempty"`
+	Start      string `json:"start"`
+	End        string `json:"end"`
+	Note       string `json:"note,omitempty"`
+}
+
+// OwnProposal is the new time the owner proposed; Declined: its organiser turned it down.
+type OwnProposal struct {
+	Occurrence string `json:"occurrence,omitempty"`
+	Start      string `json:"start"`
+	End        string `json:"end"`
+	Declined   bool   `json:"declined,omitempty"`
 }
 
 // EventsAnswer is calendar.events' answer: a page of occurrences in the order of their days, a
@@ -342,6 +380,7 @@ func rowOf(e model.CalendarEvent, zone *time.Location, full bool, occurrence str
 		out.Start, out.End = e.Occurrence.Start.UTC().Format(time.RFC3339), e.Occurrence.End.UTC().Format(time.RFC3339)
 	}
 	out.Notes = d.Notes
+	out.Join = d.JoinURL
 	if !full {
 		return out
 	}
@@ -404,4 +443,18 @@ func count(n int, what string) string {
 		return "1 " + what + "."
 	}
 	return strconv.Itoa(n) + " " + what + "s."
+}
+
+// limits are the sizes with today's for each one left zero.
+func (d Deps) limits() Limits {
+	l := d.Limits
+	for _, v := range []struct {
+		to *int
+		is int
+	}{{&l.DefaultLimit, defaultLimit}, {&l.MaxLimit, maxLimit}, {&l.MaxGuests, maxGuests}} {
+		if *v.to <= 0 {
+			*v.to = v.is
+		}
+	}
+	return l
 }

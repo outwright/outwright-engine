@@ -7,6 +7,7 @@
 package compose
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,12 +19,15 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/outwright/outwright-engine/adapters/doh"
+	"github.com/outwright/outwright-engine/adapters/httpx"
 	"github.com/outwright/outwright-engine/adapters/jmap"
+	"github.com/outwright/outwright-engine/adapters/oauth"
 	"github.com/outwright/outwright-engine/adapters/relay"
 	"github.com/outwright/outwright-engine/commands"
 	accountscmd "github.com/outwright/outwright-engine/commands/accounts"
@@ -43,6 +47,7 @@ import (
 	"github.com/outwright/outwright-engine/services/activity"
 	"github.com/outwright/outwright-engine/services/davsync"
 	"github.com/outwright/outwright-engine/services/diagnostics"
+	"github.com/outwright/outwright-engine/services/fault"
 	"github.com/outwright/outwright-engine/services/gmail"
 	"github.com/outwright/outwright-engine/services/mail"
 	"github.com/outwright/outwright-engine/services/push"
@@ -68,6 +73,9 @@ type Options struct {
 	JMAPHost func(model.Account) string
 	// JMAPHTTP is the client JMAP servers are asked with; nil is each one's own.
 	JMAPHTTP *http.Client
+	// SievePort is where an account's ManageSieve listens on its IMAP host, for its blocked
+	// senders; nil is mail.ManageSievePort (4190).
+	SievePort func(model.Account) uint16
 	// Version is the build's version when the app gives it (the phone's, from its build values);
 	// empty is Version, the one the binary is stamped with.
 	Version  string
@@ -95,10 +103,17 @@ type Options struct {
 	// over HTTPS.
 	DoH doh.Resolver
 	// Relay is the push relay's base (its …/v1) and APNs the environment of the device's token,
-	// from the build's values. Push is offered only with a relay and the platform's attestation
-	// (platform.Services.Attest); without either the push commands say push is not offered.
+	// from the build's values. Push is offered only with a relay and RelayAuth; without
+	// either the push commands say push is not offered.
 	Relay *url.URL
 	APNs  relay.Environment
+	// RelayAuth is the transport that proves the app to the relay with each request, over the one
+	// given; nil in a build that has none, as the open build.
+	RelayAuth func(http.RoundTripper) http.RoundTripper
+	// ClientDocument is the https URL of the build's OAuth Client ID Metadata Document, the client
+	// id an own server that offers no dynamic registration may know Outwright by; "" is none, as the
+	// open build has.
+	ClientDocument string
 	// PushMethods are the composition's push methods, in the order they are tried, made on the
 	// daemon's pieces; nil adds none.
 	PushMethods func(p Pieces) []push.Method
@@ -112,9 +127,36 @@ type Options struct {
 	// Now is the engine's clock, which the calendar's windows and the reminders are planned on;
 	// nil is time.Now. Only an e2e build sets it (its clock offset).
 	Now func() time.Time
+	// ReservedFolders are the names of folders the composition keeps for itself at the top of a
+	// mailbox, never listed over any protocol, made on the daemon's pieces; nil reserves none.
+	ReservedFolders func(p Pieces) []string
+	// AfterRefresh are the composition's hooks run for each account a refresh brought in step,
+	// once it is done, made on the daemon's pieces; nil adds none.
+	AfterRefresh func(p Pieces) []func(context.Context, model.AccountID)
 	// CloseGrace bounds each wait of the engine's close (the reminder being handed over, the
 	// journal's flush): nil is cancelGrace on the system's clock. A test's ends when it says.
 	CloseGrace func(context.Context) (context.Context, context.CancelFunc)
+	// PipeGrace bounds the time a linked engine that closes itself (Pieces.Close) gives its app
+	// to take the last answers before its pipes end: nil is pipeGrace (500 ms) on the system's
+	// clock. A test's ends when it says.
+	PipeGrace func(context.Context) (context.Context, context.CancelFunc)
+	// CloseFloor is the least a suspension keeps, past a deadline already reached, for what it
+	// cancelled to end and the files to close in; nil is closeFloor (1 s). A test sets it to 0.
+	CloseFloor *time.Duration
+	// LogLimit is the size at which the daemon's log is turned over; 0 is logLimit (10 MiB).
+	LogLimit int
+	// MailAfter starts the mail coordinator's waits (a queued change's delay before its queue is
+	// sent, the polls, the clock) in place of time.After: nil is the real clock, a test fires them
+	// by hand.
+	MailAfter func(kind mail.Pace, d time.Duration) <-chan time.Time
+	// OwnerSign makes, on the owner of a command's sink, what a setup part signs with in a
+	// pairing; nil gives none.
+	OwnerSign func(commands.Owner) setup.SignFunc
+	// BeforeOpen runs before anything in the home opens, in every process that opens it; its
+	// error stops the start. nil runs nothing.
+	BeforeOpen func(home string, secrets platform.Secrets) error
+	// PairingOnly is setups moving by pairing alone: no setup file is made or read.
+	PairingOnly bool
 }
 
 // version is the build's version: the app's when it gave one, else the binary's.
@@ -195,6 +237,19 @@ type Pieces struct {
 	// Behind runs the work a part starts behind a command's answer (a check of a server), ended
 	// and waited for at Suspend and Close, before the store closes.
 	Behind *model.Behind
+	// Fault reports a fault of ours (the fault broadcast); nil in a composition without an engine.
+	Fault *fault.Reporter
+	// Log is the daemon's log; nil in a composition without an engine.
+	Log *slog.Logger
+	// Home is the engine's home.
+	Home string
+	// Version is the build's version, as the engine says it in its handshake.
+	Version string
+	// Transfers holds the uploads of transfer.upload, for a command that takes one.
+	Transfers *transfer.Transfers
+	// Close has the engine close: the daemon exits to be started again, a linked engine's app
+	// starts it again. nil in a composition without an engine.
+	Close func()
 }
 
 // Open is the open build's composition on the platform's services: the owner's own server and
@@ -228,8 +283,9 @@ func OpenAddressSources(p Pieces) []accounts.AddressSource {
 }
 
 // OpenAttention is what needs the owner's attention, from the sources registered on r: the open
-// build's (each account's newest mail sync and send in journal) first, then the composition's
-// (sources). changed is told each account whose items changed (nil tells no one).
+// build's (each account's newest mail sync and send in journal) first, then the given sources (the
+// offer to switch a password account to OAuth, the composition's). changed is told each account
+// whose items changed (nil tells no one).
 func OpenAttention(r *accounts.Registry, journal *diagnostics.Journal, changed func(model.AccountID), sources ...accounts.AttentionSource) *accounts.Attention {
 	r.RegisterAttention(journal)
 	for _, src := range sources {
@@ -253,8 +309,8 @@ func jmapClient(a *accounts.Service) *http.Client {
 // the composition's providers, then the open providers every build carries (one the composition
 // registered under the same id, as a test's stand-in, is kept), signing in in the platform's
 // browser.
-func newAccounts(o Options, db *store.Store, secrets platform.Secrets) *accounts.Service {
-	providers := accounts.NewRegistry(accounts.Standard{})
+func newAccounts(o Options, db *store.Store, secrets platform.Secrets, log *slog.Logger) *accounts.Service {
+	providers := accounts.NewRegistry(accounts.NewStandard(secrets, db))
 	if o.Providers != nil {
 		for _, p := range o.Providers(secrets) {
 			providers.Register(p)
@@ -263,22 +319,28 @@ func newAccounts(o Options, db *store.Store, secrets platform.Secrets) *accounts
 	for _, p := range OpenProviders() {
 		providers.Register(p)
 	}
-	keepTenants(providers, db)
+	keepTenants(providers, db, log)
 	a := &accounts.Service{
 		Store: db, Secrets: secrets, Providers: providers, Browser: o.Platform.Browser, DoH: o.DoH,
-		JMAPHost: o.JMAPHost, JMAPHTTP: o.JMAPHTTP,
+		JMAPHost: o.JMAPHost, JMAPHTTP: o.JMAPHTTP, ClientDocument: o.ClientDocument,
 	}
 	if a.DoH == nil {
-		a.DoH = doh.Cloudflare(&http.Client{Timeout: 10 * time.Second})
+		a.DoH = doh.Cloudflare(dohHTTP())
 	}
 	return a
 }
 
 // keepTenants has each provider's token source keep the tenant a renewal's id token names on the
-// stored account, when it differs.
-func keepTenants(r *accounts.Registry, db *store.Store) {
+// stored account, when it differs. A tenant not kept is logged (an account removed meanwhile is
+// none); nil logs nowhere.
+func keepTenants(r *accounts.Registry, db *store.Store, log *slog.Logger) {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
 	keep := func(ctx context.Context, id model.AccountID, tenant string) {
-		_ = db.SetAccountTenant(ctx, id, tenant)
+		if err := db.SetAccountTenant(ctx, id, tenant); err != nil && !errors.Is(err, store.ErrNoSuchAccount) {
+			log.Warn("tenant not kept", "account", string(id), "error", err.Error())
+		}
 	}
 	for _, id := range r.IDs() {
 		p, _ := r.Provider(id)
@@ -333,6 +395,9 @@ func registry(home, plan, version string, accts *accounts.Service, coordinator *
 	if accts != nil && accts.Store != nil {
 		deps.Notices = accts.Store
 	}
+	if pushes != nil {
+		deps.Push = pushes
+	}
 	calendars := calendarcmd.Deps{DAV: dav}
 	contacts := contactscmd.Deps{DAV: dav}
 	if coordinator != nil {
@@ -341,8 +406,12 @@ func registry(home, plan, version string, accts *accounts.Service, coordinator *
 		calendars.Invitations = coordinator
 	}
 	accountDeps := accountscmd.Deps{Accounts: accts, Mail: coordinator}
-	// accounts.forget (daemon forget) removes the secrets where the store can remove them all (a
-	// computer's daemon); on a phone, which removes the app with its keychain items, it refuses.
+	// A part may need the owner's signature to let an account go (accounts.remove).
+	if setups != nil {
+		accountDeps.OwnerSign = setups.OwnerSign
+	}
+	// accounts.forget (daemon forget) removes the secrets where the store can remove them all; else
+	// it refuses.
 	if accts != nil {
 		if f, ok := accts.Secrets.(platform.SecretsForgetter); ok {
 			accountDeps.Forget = f
@@ -378,7 +447,11 @@ func registry(home, plan, version string, accts *accounts.Service, coordinator *
 		journal = read
 		if attention == nil {
 			// No engine notes in it here: what it holds is read from the store.
-			attention = OpenAttention(accounts.NewRegistry(), read, nil)
+			var sources []accounts.AttentionSource
+			if coordinator != nil {
+				sources = append(sources, coordinator.AutoReplies())
+			}
+			attention = OpenAttention(accounts.NewRegistry(), read, nil, sources...)
 		}
 	}
 	pushDeps := pushcmd.Deps{Transfers: setupDeps.Transfers}
@@ -388,8 +461,8 @@ func registry(home, plan, version string, accts *accounts.Service, coordinator *
 	if pushes != nil {
 		pushDeps.Push = pushes
 	}
-	for _, s := range slices.Concat(accountscmd.Read(coordinator, attention), accountscmd.Change(accountDeps), accountscmd.SignIn(accountDeps), accountscmd.Settings(accountDeps), accountscmd.Addresses(accountDeps), accountscmd.Forget(accountDeps),
-		mailcmd.Read(deps), mailcmd.Lists(deps), mailcmd.Change(deps), mailcmd.Write(deps), mailcmd.Outbox(deps), mailcmd.Notifications(deps), mailcmd.Pictures(deps),
+	for _, s := range slices.Concat(accountscmd.Read(coordinator, attention), accountscmd.Change(accountDeps), accountscmd.SignIn(accountDeps), accountscmd.Settings(accountDeps), accountscmd.Addresses(accountDeps), accountscmd.AutoReplies(accountDeps), accountscmd.Forget(accountDeps),
+		mailcmd.Read(deps), mailcmd.Lists(deps), mailcmd.Change(deps), mailcmd.Write(deps), mailcmd.Outbox(deps), mailcmd.Notifications(deps), mailcmd.Pictures(deps), mailcmd.Blocks(deps),
 		calendarcmd.Read(calendars), calendarcmd.Change(calendars), calendarcmd.Invitations(calendars), contactscmd.Read(contacts), contactscmd.Change(contacts), contactscmd.App(contacts),
 		setupcmd.Commands(setupDeps), transfer.Commands(setupDeps.Transfers), diagnosticscmd.Commands(journal), pushcmd.Commands(pushDeps)) {
 		r.Add(s)
@@ -468,6 +541,13 @@ func OpenSettings(accts *accounts.Service, coordinator *mail.Coordinator, dav *d
 	return r
 }
 
+// setups is Setups with what o sets of the setup commands.
+func (o Options) setups(accts *accounts.Service, coordinator *mail.Coordinator, neighbours platform.Neighbours, device string, extra ...setup.Part) *setupcmd.Deps {
+	d := Setups(accts, coordinator, neighbours, device, extra...)
+	d.OwnerSign, d.PairingOnly = o.OwnerSign, o.PairingOnly
+	return d
+}
+
 // Setups is the setup commands' work on this daemon: the open parts (accounts with their
 // Notifications switches, and subscribed calendars) over the accounts service's store and
 // secrets, then the composition's own parts (extra), remembered in that secret store, moved
@@ -480,14 +560,16 @@ func Setups(accts *accounts.Service, coordinator *mail.Coordinator, neighbours p
 		LastError: coordinator.LastError, Notifications: db,
 		// The daemon's own default signature: never moved by a setup, given in place of another's.
 		Signatures: setup.NewSignatureRule(func() string {
-			own, _ := accts.DefaultSignature(context.Background())
+			read, cancel := context.WithTimeout(context.Background(), readTime)
+			defer cancel()
+			own, _ := accts.DefaultSignature(read)
 			return own
 		})}))
 	parts.Register(setup.NewSubscriptionsPart(setup.SubscriptionsConfig{Store: db, Secrets: secrets}))
 	for _, p := range extra {
 		parts.Register(p)
 	}
-	exchange := &setup.Exchange{Parts: parts, Device: device, Secrets: secrets}
+	exchange := &setup.Exchange{Parts: parts, Device: device, Secrets: secrets, SignIn: deviceSignIn(accts)}
 	return &setupcmd.Deps{
 		Exchange: exchange,
 		Pairing:  setup.Pairing{Exchange: exchange, Neighbours: neighbours},
@@ -496,6 +578,40 @@ func Setups(accts *accounts.Service, coordinator *mail.Coordinator, neighbours p
 			coordinator.ProtectionsChanged()
 			return coordinator.AccountsChanged(ctx)
 		},
+	}
+}
+
+// deviceSignIn is the setup's sign-in approved on the other device (setup.Exchange.SignIn): an own
+// server's OAuth account brought here without its refresh token signs in by the device grant.
+func deviceSignIn(accts *accounts.Service) func(context.Context, string, func(setup.Approval) error) error {
+	return func(ctx context.Context, address string, approve func(setup.Approval) error) error {
+		all, err := accts.Store.Accounts(ctx)
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(all, func(a model.Account) bool { return strings.EqualFold(a.Email, address) })
+		if i < 0 {
+			// Not brought here: none of this move's to sign in to.
+			return setup.ErrNoDeviceSignIn
+		}
+		if all[i].Auth != model.AuthOAuth {
+			return setup.ErrSignInNotNeeded
+		}
+		if held, ok, err := accounts.ReadSecret(accts.Secrets, accounts.RefreshKey(all[i].ID), all[i]); err == nil && ok && !held.IsZero() {
+			return setup.ErrSignInNotNeeded
+		}
+		// Only an own server's sign-in is approved elsewhere; the rest the owner signs in to here.
+		if !accounts.UsesOAuthBearer(all[i]) {
+			return setup.ErrNoDeviceSignIn
+		}
+		_, err = accts.SignInOwnByDevice(ctx, all[i], func(dc oauth.DeviceCode) error {
+			return approve(setup.Approval{URI: cmp.Or(dc.VerificationURIComplete, dc.VerificationURI), UserCode: dc.UserCode,
+				ExpiresIn: dc.ExpiresIn})
+		}, nil)
+		if errors.Is(err, accounts.ErrNoDeviceGrant) {
+			return setup.ErrNoDeviceSignIn
+		}
+		return err
 	}
 }
 
@@ -705,6 +821,47 @@ func (e *mailEvents) Attention(account model.AccountID) {
 	e.to.Broadcast(protocol.Event{Type: protocol.TypeAttention, Payload: b})
 }
 
+// Blocked tells the clients that the account's blocked senders changed behind the owner: they
+// read mail.blocked again.
+func (e *mailEvents) Blocked(account model.AccountID) {
+	b, err := json.Marshal(attentionPayload{Account: account})
+	if err != nil || e.to == nil {
+		return
+	}
+	e.to.Broadcast(protocol.Event{Type: protocol.TypeBlocked, Payload: b})
+}
+
+// Fault tells the Outwright apps a fault of ours was found (protocol.md's fault broadcast), and
+// answers whether one received it: the command line and the MCP server do not count, and a fault
+// no app received is held by the fault service for the next that connects.
+func (e *mailEvents) Fault(kind, detail string) bool {
+	b, err := json.Marshal(protocol.Fault{Kind: kind, Detail: detail})
+	if err != nil || e.to == nil {
+		return false
+	}
+	return e.to.BroadcastToApps(protocol.Event{Type: protocol.TypeFault, Payload: b})
+}
+
+// pushPayload is the push broadcast's payload: accounts' push, ids and states only.
+type pushPayload struct {
+	Accounts []pushState `json:"accounts"`
+}
+
+type pushState struct {
+	ID    model.AccountID `json:"id"`
+	State push.State      `json:"state"`
+	Code  string          `json:"code,omitempty"`
+}
+
+// Push tells the clients that an account's push changed (on its way, on, off, or failed).
+func (e *mailEvents) Push(c push.StateChange) {
+	b, err := json.Marshal(pushPayload{Accounts: []pushState{{ID: c.Account, State: c.State, Code: c.Code}}})
+	if err != nil || e.to == nil {
+		return
+	}
+	e.to.Broadcast(protocol.Event{Type: protocol.TypePush, Payload: b})
+}
+
 func (e *mailEvents) Gone(account model.AccountID) {
 	e.attention.Forget(account)
 	e.aheadMu.Lock()
@@ -741,4 +898,10 @@ func runningWork(board *activity.Board) func() []diagnostics.RunningWork {
 		}
 		return work
 	}
+}
+
+// dohHTTP is the client DNS over HTTPS asks with: httpx's, so no proxy named in the environment
+// sees what is looked up, its waits bounded.
+func dohHTTP() *http.Client {
+	return httpx.New(httpx.Config{Dial: 5 * time.Second, Header: 10 * time.Second, Total: 10 * time.Second, Protocol: "doh"})
 }

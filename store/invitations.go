@@ -33,7 +33,7 @@ const (
 // server's; nil for none.
 func (s *Store) EventObject(ctx context.Context, id model.EventID) ([]byte, error) {
 	var ics, newICS, applied []byte
-	err := s.db.QueryRowContext(ctx, `SELECT ics, new_ics, applied_ics FROM event WHERE id = ?`, int64(id)).Scan(&ics, &newICS, &applied)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT ics, new_ics, applied_ics FROM event WHERE id = ?`, int64(id)).Scan(&ics, &newICS, &applied)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -52,7 +52,7 @@ func (s *Store) EventObject(ctx context.Context, id model.EventID) ([]byte, erro
 // said: it sends the owner's answers itself. True until it has been asked.
 func (s *Store) ServerSchedules(ctx context.Context, account model.AccountID) (bool, error) {
 	var schedules bool
-	err := s.db.QueryRowContext(ctx, `SELECT schedules FROM caldav_scheduling WHERE account = ?`, string(account)).Scan(&schedules)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT schedules FROM caldav_scheduling WHERE account = ?`, string(account)).Scan(&schedules)
 	if errors.Is(err, sql.ErrNoRows) {
 		return true, nil
 	}
@@ -70,7 +70,7 @@ func (s *Store) SetServerSchedules(ctx context.Context, account model.AccountID,
 // landed (and for no such event).
 func (s *Store) IsOnServer(ctx context.Context, id model.EventID) (bool, error) {
 	var on bool
-	err := s.db.QueryRowContext(ctx, `SELECT href IS NOT NULL FROM event WHERE id = ?`, int64(id)).Scan(&on)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT href IS NOT NULL FROM event WHERE id = ?`, int64(id)).Scan(&on)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -80,7 +80,7 @@ func (s *Store) IsOnServer(ctx context.Context, id model.EventID) (bool, error) 
 // EventOrigin is who wrote the event's calendar object; false for no such event.
 func (s *Store) EventOrigin(ctx context.Context, id model.EventID) (model.CopyOrigin, bool, error) {
 	var origin string
-	err := s.db.QueryRowContext(ctx, `SELECT origin FROM event WHERE id = ?`, int64(id)).Scan(&origin)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT origin FROM event WHERE id = ?`, int64(id)).Scan(&origin)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -98,7 +98,7 @@ func (s *Store) EventOrigin(ctx context.Context, id model.EventID) (model.CopyOr
 // it back.
 func (s *Store) IsCalledOff(ctx context.Context, account model.AccountID, uid string, sequence int) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM invitation_message i JOIN message m ON m.id = i.message
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT count(*) FROM invitation_message i JOIN message m ON m.id = i.message
 		WHERE m.account = ? AND i.uid = ? AND i.method = 'CANCEL' AND i.recurrence_id_json IS NULL AND i.sequence >= ?`,
 		string(account), uid, sequence).Scan(&n)
 	return n > 0, wrap("is called off", err)
@@ -141,7 +141,7 @@ func (s *Store) InvitationEvent(ctx context.Context, account model.AccountID, ui
 // account's calendars.
 func (s *Store) IsInvitationRecorded(ctx context.Context, message model.MessageID) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM invitation_message WHERE message = ? AND awaiting_calendar = 0`, int64(message)).Scan(&n)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT count(*) FROM invitation_message WHERE message = ? AND awaiting_calendar = 0`, int64(message)).Scan(&n)
 	return n > 0, wrap("is invitation recorded", err)
 }
 
@@ -149,7 +149,7 @@ func (s *Store) IsInvitationRecorded(ctx context.Context, message model.MessageI
 // waiting for a calendar sync.
 func (s *Store) HasInvitationRecord(ctx context.Context, message model.MessageID) (bool, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM invitation_message WHERE message = ?`, int64(message)).Scan(&n)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT count(*) FROM invitation_message WHERE message = ?`, int64(message)).Scan(&n)
 	return n > 0, wrap("has invitation record", err)
 }
 
@@ -196,7 +196,7 @@ func messageIDs(ctx context.Context, tx execer, query string, args ...any) ([]mo
 // (the intake failed, it was moved out of Junk, or it waits for the account's calendars), newest
 // first, at most limit. Without waitingForCalendars, only those with no record.
 func (s *Store) InvitationsAwaitingIntake(ctx context.Context, account model.AccountID, limit int, waitingForCalendars bool) ([]model.MessageID, error) {
-	out, err := messageIDs(ctx, s.db, `SELECT m.id FROM message m LEFT JOIN invitation_message i ON i.message = m.id
+	out, err := messageIDs(ctx, s.readDB(ctx), `SELECT m.id FROM message m LEFT JOIN invitation_message i ON i.message = m.id
 		WHERE m.account = ? AND m.is_invitation = 1 AND m.body IS NOT NULL AND (i.message IS NULL OR (? AND i.awaiting_calendar = 1))
 		ORDER BY m.date DESC, m.id DESC LIMIT ?`, string(account), waitingForCalendars, clampLimit(limit, maxAwaiting))
 	return out, wrap("invitations awaiting intake", err)
@@ -205,7 +205,7 @@ func (s *Store) InvitationsAwaitingIntake(ctx context.Context, account model.Acc
 // InvitationsWithoutBody is the folder's invitations held without their body, newest first, at
 // most limit.
 func (s *Store) InvitationsWithoutBody(ctx context.Context, folder model.FolderID, limit int) ([]model.MessageID, error) {
-	out, err := messageIDs(ctx, s.db, `SELECT id FROM message WHERE folder = ? AND is_invitation = 1 AND body IS NULL AND uid > 0
+	out, err := messageIDs(ctx, s.readDB(ctx), `SELECT id FROM message WHERE folder = ? AND is_invitation = 1 AND body IS NULL AND uid > 0
 		ORDER BY date DESC, id DESC LIMIT ?`, int64(folder), clampLimit(limit, maxAwaiting))
 	return out, wrap("invitations without body", err)
 }
@@ -413,6 +413,12 @@ func (s *Store) SetOwnReminder(ctx context.Context, id model.EventID, minutes *i
 	return s.edit(ctx, id, model.EventEdit{Kind: model.EditOwnReminder, Reminder: minutes, Scope: scope})
 }
 
+// QueueForward queues the owner's forward of an invitation to people not invited, with the note,
+// for the sync to send through the calendar service (Graph's forward). Refused as Respond is.
+func (s *Store) QueueForward(ctx context.Context, id model.EventID, to []string, note string, scope model.EditScope) error {
+	return s.edit(ctx, id, model.EventEdit{Kind: model.EditForward, To: slices.Clone(to), Comment: model.EditComment(note), Scope: scope})
+}
+
 func ptrTo[T any](v T) *T { return &v }
 
 // DeclineByDeleting is delete on an invitation: a decline, with a reply to the organiser.
@@ -469,6 +475,7 @@ type MeetingMail struct {
 type RespondDone struct {
 	EventDone
 	Reply           *MeetingMail
+	Counter         *MeetingMail
 	RepliedByServer bool
 }
 
@@ -492,6 +499,9 @@ func (s *Store) RespondDone(ctx context.Context, id model.EventID, done RespondD
 			if err := markServerReplied(ctx, tx, before.id, answered.Scope); err != nil {
 				return err
 			}
+		}
+		if err := queueCounter(ctx, tx, before, done); err != nil {
+			return err
 		}
 		if done.Reply == nil || done.ScheduleTag != "" {
 			return nil
@@ -528,6 +538,27 @@ func (s *Store) RespondDone(ctx context.Context, id model.EventID, done RespondD
 		_, err = tx.ExecContext(ctx, `UPDATE event SET reply_sent = ? WHERE id = ?`, done.Revision, before.id)
 		return err
 	})
+}
+
+// queueCounter queues the answer's COUNTER mail, once per answer: it goes by mail whoever sends
+// the REPLY (RFC 6638 schedules no COUNTER).
+func queueCounter(ctx context.Context, tx execer, before eventRow, done RespondDone) error {
+	if done.Counter == nil {
+		return nil
+	}
+	var sentUpTo int
+	err := tx.QueryRowContext(ctx, `SELECT counter_sent FROM event WHERE id = ?`, before.id).Scan(&sentUpTo)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && sentUpTo >= done.Revision) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := queueOrOwe(ctx, tx, before.account, []MeetingMail{*done.Counter}); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE event SET counter_sent = ? WHERE id = ?`, done.Revision, before.id)
+	return err
 }
 
 // queueDrafts keeps each mail in the account's Drafts with its body and queues it to be sent;
@@ -683,6 +714,9 @@ type GuestAnswer struct {
 	Scope    model.EditScope
 	Sequence int
 	Stamp    time.Time
+	// Add: the guest need not be on the meeting yet (someone it was forwarded to); their answer
+	// adds them.
+	Add bool
 }
 
 // TakeGuestAnswer queues a guest's answer as a guestAnswer when the event is the owner's own, the
@@ -715,11 +749,12 @@ func (s *Store) TakeGuestAnswer(ctx context.Context, id model.EventID, answer Gu
 				}
 			}
 		}
-		if !ok || d.Organizer == "" || !model.IsOrganizer(d, r.own) ||
-			!slices.ContainsFunc(d.Attendees, func(a model.Attendee) bool { return strings.ToLower(a.Email) == guest }) ||
+		listed := slices.ContainsFunc(d.Attendees, func(a model.Attendee) bool { return strings.ToLower(a.Email) == guest })
+		if !ok || d.Organizer == "" || !model.IsOrganizer(d, r.own) || (!listed && !answer.Add) || guest == "" ||
 			sequenceAt(r.series, recurrence) > answer.Sequence {
 			return nil
 		}
+		edit.Joins = !listed
 		key := ""
 		if recurrence != nil {
 			key = encoded(*recurrence)
@@ -790,7 +825,7 @@ func sequenceAt(s model.EventSeries, recurrence *model.EventTime) int {
 // ScheduleTag is the last Schedule-Tag the server gave for the event's object; "" for none.
 func (s *Store) ScheduleTag(ctx context.Context, id model.EventID) (string, error) {
 	var tag sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT schedule_tag FROM event WHERE id = ?`, int64(id)).Scan(&tag)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT schedule_tag FROM event WHERE id = ?`, int64(id)).Scan(&tag)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -970,6 +1005,8 @@ type InvitationRecord struct {
 	IsUpdate         bool
 	TimeMoved        *bool
 	Title            string
+	// ForwardedBy is, for a REQUEST one of the meeting's guests passed on, that guest's address.
+	ForwardedBy string
 }
 
 var responseNames = map[model.Response]string{
@@ -983,7 +1020,7 @@ func (s *Store) RecordInvitation(ctx context.Context, rec InvitationRecord) erro
 		if err := requireMessage(ctx, tx, rec.Message); err != nil {
 			return err
 		}
-		var recurrence, replyEmail, replyResponse, timeMoved, title any
+		var recurrence, replyEmail, replyResponse, timeMoved, title, forwardedBy any
 		if rec.RecurrenceID != nil {
 			recurrence = encoded(*rec.RecurrenceID)
 		}
@@ -993,14 +1030,17 @@ func (s *Store) RecordInvitation(ctx context.Context, rec InvitationRecord) erro
 		if rec.TimeMoved != nil {
 			timeMoved = *rec.TimeMoved
 		}
+		if rec.ForwardedBy != "" {
+			forwardedBy = rec.ForwardedBy
+		}
 		if rec.Title != "" {
 			title = string([]rune(rec.Title)[:min(len([]rune(rec.Title)), maxTitle)])
 		}
 		_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO invitation_message (message, method, uid, recurrence_id_json, sequence,
-			event, applied, reply_email, reply_response, awaiting_calendar, is_update, time_moved, title)
-			VALUES (?, ?, ?, ?, ?, (SELECT id FROM event WHERE id = ?), ?, ?, ?, ?, ?, ?, ?)`,
+			event, applied, reply_email, reply_response, awaiting_calendar, is_update, time_moved, title, forwarded_by)
+			VALUES (?, ?, ?, ?, ?, (SELECT id FROM event WHERE id = ?), ?, ?, ?, ?, ?, ?, ?, ?)`,
 			int64(rec.Message), string(rec.Method), rec.UID, recurrence, rec.Sequence, int64(rec.Event), rec.Applied, replyEmail,
-			replyResponse, rec.AwaitingCalendar, rec.IsUpdate || rec.TimeMoved != nil, timeMoved, title)
+			replyResponse, rec.AwaitingCalendar, rec.IsUpdate || rec.TimeMoved != nil, timeMoved, title, forwardedBy)
 		return err
 	})
 }
@@ -1014,14 +1054,15 @@ func (s *Store) Invitation(ctx context.Context, message model.MessageID) (model.
 		var (
 			method, uid, account                         string
 			recurrence, replyEmail, replyResponse, title sql.NullString
+			forwardedBy                                  sql.NullString
 			event, timeMoved                             sql.NullInt64
 			applied, isUpdate, awaiting                  bool
 		)
 		err := tx.QueryRowContext(ctx, `SELECT i.method, i.uid, i.recurrence_id_json, i.sequence, i.event, i.applied, i.reply_email,
-			i.reply_response, i.is_update, i.time_moved, i.title, i.awaiting_calendar, m.account
+			i.reply_response, i.is_update, i.time_moved, i.title, i.awaiting_calendar, i.forwarded_by, m.account
 			FROM invitation_message i JOIN message m ON m.id = i.message WHERE i.message = ?`, int64(message)).
 			Scan(&method, &uid, &recurrence, &state.Sequence, &event, &applied, &replyEmail, &replyResponse, &isUpdate, &timeMoved, &title,
-				&awaiting, &account)
+				&awaiting, &forwardedBy, &account)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -1029,7 +1070,7 @@ func (s *Store) Invitation(ctx context.Context, message model.MessageID) (model.
 			return err
 		}
 		switch state.Method = model.InvitationMethod(method); state.Method {
-		case model.MethodRequest, model.MethodAdd, model.MethodCancel, model.MethodReply:
+		case model.MethodRequest, model.MethodAdd, model.MethodCancel, model.MethodReply, model.MethodCounter, model.MethodDeclineCounter:
 		default:
 			return nil
 		}
@@ -1088,6 +1129,9 @@ func (s *Store) Invitation(ctx context.Context, message model.MessageID) (model.
 			state.TimeMoved = ptrTo(timeMoved.Int64 != 0)
 		}
 		state.Title = title.String
+		if isRequest {
+			state.ForwardedBy = forwardedBy.String
+		}
 		found = true
 		return nil
 	})

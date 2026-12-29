@@ -103,10 +103,10 @@ func (cancelClient) WaitForTerminalExit(context.Context, acp.WaitForTerminalExit
 	return acp.WaitForTerminalExitResponse{}, nil
 }
 
-// A read the client cancels by its session stops in the engine, inside the store: the store's
-// query, held in SQLite, is interrupted with context.Canceled, through the transport, the command
-// and the store.
-func TestCancelStopsARead(t *testing.T) {
+// cancelStopsARead: a read the client cancels by its session stops in the engine, inside the store:
+// the store's query, held in SQLite, is interrupted with context.Canceled, through the transport,
+// the command and the store.
+func cancelStopsARead(t *testing.T) {
 	registerStalling.Do(func() {
 		db, err := sql.Open("sqlite", "file::memory:")
 		if err != nil {

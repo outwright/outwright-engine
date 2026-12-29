@@ -4,6 +4,7 @@
 package push
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,14 +23,15 @@ const (
 	maxSubscriptionID = 128
 )
 
-// Refresher brings one account's Inbox in step until deadline: the engine's one-shot refresh of a
-// push (mail.Coordinator.RefreshInbox), which answers mail.ErrRunning on an engine whose sync runs.
+// Refresher brings one account's Inbox and alerting folders in step until deadline: the engine's
+// one-shot refresh of a push (mail.Coordinator.RefreshAlerting), which answers mail.ErrRunning on an engine whose sync runs.
 type Refresher interface {
-	RefreshInbox(ctx context.Context, account model.AccountID, deadline time.Time) (mail.AccountRefresh, error)
+	RefreshAlerting(ctx context.Context, account model.AccountID, deadline time.Time) (mail.AccountRefresh, error)
 }
 
 // Received is what a push brought: the account its subscription is for, whether any account has
-// it, why it came to what it did, and the new Inbox mail it claimed, oldest first.
+// it, why it came to what it did, and the new mail it claimed (the Inbox's and the alerting
+// folders'), oldest first.
 type Received struct {
 	Account model.AccountID
 	Known   bool
@@ -54,10 +56,11 @@ func SubscriptionOf(payload []byte) string {
 }
 
 // Received handles a push for the notification extension: it finds the account the payload's
-// subscription is for, fetches that account's Inbox until budget runs out (nothing else: no other
-// folder, no other account), and claims the unread Inbox mail that came above the account's push
-// mark. Never fails: whatever goes wrong, or the budget running out, claims nothing and says why,
-// so the mark stays below mail not fetched. A subscription no account has fetches nothing. Beside
+// subscription is for, fetches that account's Inbox and alerting folders until budget runs out
+// (nothing else: no other folder, no other account), and claims the unread mail there that came
+// above the account's push marks. Never fails: whatever goes wrong, or the budget running out,
+// claims only the folders brought fully in step (the Inbox first) and says why, so the marks of
+// the others stay below mail not fetched. A subscription no account has fetches nothing. Beside
 // the fetch, the subscription's server side is renewed when that is due (RenewIfDue), within the
 // budget and without being waited for.
 func (s *Service) Received(ctx context.Context, payload []byte, budget time.Duration) Received {
@@ -65,7 +68,11 @@ func (s *Service) Received(ctx context.Context, payload []byte, budget time.Dura
 	if id == "" {
 		return Received{Why: WhyUnknownSubscription}
 	}
-	r, ok := s.Registration(ctx, id)
+	r, ok, err := s.Registration(ctx, id)
+	if err != nil {
+		// The store failing is no subscription gone: the extension must not take it as one.
+		return Received{Why: WhyServerFailed}
+	}
 	if !ok {
 		return Received{Why: WhyUnknownSubscription}
 	}
@@ -86,18 +93,26 @@ func (s *Service) Received(ctx context.Context, payload []byte, budget time.Dura
 		out.Why = WhyServerFailed
 		return out
 	}
-	if why := s.refresh(within, r.Account.ID, deadline); why != "" {
+	refreshed, why := s.refresh(within, r.Account.ID, deadline)
+	var rows []model.MessageRow
+	switch {
+	case why == "":
+		rows, err = s.cfg.Store.ClaimNew(ctx, r.Account.ID, store.MarkPushes, s.cfg.Now())
+	case len(refreshed.Synced) > 0:
+		// Cut short or failing after the Inbox: what was brought in step is told, the rest is
+		// left below its mark for the next push.
+		rows, err = s.cfg.Store.ClaimNewIn(ctx, r.Account.ID, store.MarkPushes, s.cfg.Now(), refreshed.Synced)
+	default:
 		out.Why = why
 		return out
 	}
-	rows, err := s.cfg.Store.ClaimNewInbox(ctx, r.Account.ID, store.MarkPushes, s.cfg.Now())
 	if err != nil {
 		out.Why = WhyServerFailed
 		return out
 	}
 	out.Mail, out.Why = rows, WhyFound
 	if len(rows) == 0 {
-		out.Why = WhyNothingNew
+		out.Why = cmp.Or(why, WhyNothingNew)
 	}
 	return out
 }
@@ -111,7 +126,7 @@ func (s *Service) Shown(ctx context.Context, payload []byte, why Why, shown Show
 		return
 	}
 	var account model.AccountID
-	if r, ok := s.Registration(ctx, id); ok {
+	if r, ok, _ := s.Registration(ctx, id); ok {
 		account = r.Account.ID
 	}
 	NoticeLog{Journal: s.cfg.Journal}.Note(account, id, why, shown)
@@ -130,26 +145,30 @@ func (s *Service) markIfNew(ctx context.Context, account model.AccountID) error 
 // A refresh that stops answering is not waited for past the deadline; it ends on its own, its
 // context ended, and Close waits for it. A service closing starts none: out of time. An engine
 // whose sync runs keeps the Inbox itself: nothing to fetch then.
-func (s *Service) refresh(ctx context.Context, account model.AccountID, deadline time.Time) Why {
+func (s *Service) refresh(ctx context.Context, account model.AccountID, deadline time.Time) (mail.AccountRefresh, Why) {
 	if s.cfg.Refresh == nil {
-		return WhyServerFailed
+		return mail.AccountRefresh{}, WhyServerFailed
 	}
-	done := make(chan Why, 1)
+	type answer struct {
+		r   mail.AccountRefresh
+		why Why
+	}
+	done := make(chan answer, 1)
 	if !s.beside(func() {
-		r, err := s.cfg.Refresh.RefreshInbox(ctx, account, deadline)
-		done <- refreshWhy(r, err)
+		r, err := s.cfg.Refresh.RefreshAlerting(ctx, account, deadline)
+		done <- answer{r, refreshWhy(r, err)}
 	}) {
-		return WhyOutOfTime
+		return mail.AccountRefresh{}, WhyOutOfTime
 	}
 	select {
-	case why := <-done:
-		return why
+	case a := <-done:
+		return a.r, a.why
 	case <-ctx.Done():
 		select {
-		case why := <-done:
-			return why
+		case a := <-done:
+			return a.r, a.why
 		default:
-			return WhyOutOfTime
+			return mail.AccountRefresh{}, WhyOutOfTime
 		}
 	}
 }
@@ -176,7 +195,8 @@ func refreshWhy(r mail.AccountRefresh, err error) Why {
 // refusal, or no way through to the server.
 func signingIn(code string) bool {
 	switch code {
-	case "imap.authentication_failed", "graph.unauthorized", "no_password", "needs_sign_in", "secrets":
+	case "imap.authentication_failed", "graph.unauthorized", "no_password", "no_password_yet", "needs_sign_in", "never_signed_in",
+		"secrets":
 		return true
 	}
 	return strings.HasPrefix(code, "imap.net.")

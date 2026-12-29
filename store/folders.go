@@ -39,6 +39,9 @@ func (s *Store) ReplaceFolders(ctx context.Context, account model.AccountID, giv
 	// A folder whose kind changed may start a fill again (people.go).
 	defer s.wantUpkeep()
 	return s.write(ctx, "replace folders", func(tx execer) error {
+		if err := stillMailbox(ctx, tx, string(account)); err != nil {
+			return err
+		}
 		keep := make(map[string]bool, len(given))
 		for _, f := range given {
 			kind := f.Kind
@@ -109,6 +112,9 @@ func (s *Store) dropGoneFolders(ctx context.Context, account model.AccountID, gi
 		}
 		err := s.inPages(ctx, "replace folders", `SELECT id FROM message WHERE folder = ? AND uid > 0`, []any{int64(f.ID)},
 			func(tx execer, ids []int64) error {
+				if err := stillMailbox(ctx, tx, string(account)); err != nil {
+					return err
+				}
 				_, err := tx.ExecContext(ctx, `DELETE FROM message WHERE id IN (SELECT value FROM json_each(?2)) AND folder = ?1
 					AND uid > 0 AND `+goneFolder, int64(f.ID), jsonOf(ids))
 				return err
@@ -122,7 +128,7 @@ func (s *Store) dropGoneFolders(ctx context.Context, account model.AccountID, gi
 
 // Folders is the account's folders, each with its unread count, in the order they were made.
 func (s *Store) Folders(ctx context.Context, account model.AccountID) ([]model.Folder, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+folderColumns+` FROM `+folderFrom+` WHERE f.account = ? ORDER BY f.id LIMIT ?`,
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT `+folderColumns+` FROM `+folderFrom+` WHERE f.account = ? ORDER BY f.id LIMIT ?`,
 		string(account), maxFolders)
 	if err != nil {
 		return nil, wrap("folders", err)
@@ -141,7 +147,7 @@ func (s *Store) Folders(ctx context.Context, account model.AccountID) ([]model.F
 		return nil, wrap("folders", err)
 	}
 	rows.Close()
-	return out, wrap("folders", recountUnfilled(ctx, s.db, out, filled))
+	return out, wrap("folders", recountUnfilled(ctx, s.readDB(ctx), out, filled))
 }
 
 // recountUnfilled counts the unread mail of each folder whose conversations are not filled yet,
@@ -162,7 +168,7 @@ func recountUnfilled(ctx context.Context, q execer, folders []model.Folder, fill
 
 // Folder is one folder; ErrNoSuchFolder when there is none.
 func (s *Store) Folder(ctx context.Context, id model.FolderID) (model.Folder, error) {
-	f, filled, err := scanFolder(s.db.QueryRowContext(ctx, `SELECT `+folderColumns+` FROM `+folderFrom+` WHERE f.id = ?`, int64(id)))
+	f, filled, err := scanFolder(s.readDB(ctx).QueryRowContext(ctx, `SELECT `+folderColumns+` FROM `+folderFrom+` WHERE f.id = ?`, int64(id)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Folder{}, ErrNoSuchFolder
 	}
@@ -170,7 +176,7 @@ func (s *Store) Folder(ctx context.Context, id model.FolderID) (model.Folder, er
 		return model.Folder{}, wrap("folder", err)
 	}
 	one := []model.Folder{f}
-	err = recountUnfilled(ctx, s.db, one, []bool{filled})
+	err = recountUnfilled(ctx, s.readDB(ctx), one, []bool{filled})
 	return one[0], wrap("folder", err)
 }
 
@@ -266,7 +272,7 @@ func (s *Store) ForgetHighestModSeq(ctx context.Context, message model.MessageID
 // the sync window; zero while only the window is.
 func (s *Store) HeldSince(ctx context.Context, folder model.FolderID) (time.Time, error) {
 	var at sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT held_since FROM folder WHERE id = ?`, int64(folder)).Scan(&at)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT held_since FROM folder WHERE id = ?`, int64(folder)).Scan(&at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, ErrNoSuchFolder
 	}
@@ -344,7 +350,7 @@ func (s *Store) dropNumbered(ctx context.Context, op string, folder model.Folder
 		numbered, wasArg = ` AND uid_validity = ?3`, int64(*was)
 	}
 	var account string
-	err := s.db.QueryRowContext(ctx, `SELECT account FROM folder WHERE id = ?`, int64(folder)).Scan(&account)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT account FROM folder WHERE id = ?`, int64(folder)).Scan(&account)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, ErrNoSuchFolder
 	}
@@ -496,7 +502,7 @@ func (s *Store) AdoptFolder(ctx context.Context, folder model.FolderID, path str
 // AdoptFolder moves them.
 func (s *Store) adoptMessages(ctx context.Context, folder model.FolderID, path string) error {
 	var target int64
-	err := s.db.QueryRowContext(ctx, `SELECT t.id FROM folder f JOIN folder t ON t.account = f.account AND t.path = ?
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT t.id FROM folder f JOIN folder t ON t.account = f.account AND t.path = ?
 		WHERE f.id = ? AND t.id != f.id`, path, int64(folder)).Scan(&target)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -576,7 +582,7 @@ func (s *Store) retireNumbered(ctx context.Context, account model.AccountID, mov
 	out := map[model.FolderID]RetiredFolder{}
 	for id, path := range moves {
 		var stale int64
-		err := s.db.QueryRowContext(ctx, `SELECT id FROM folder WHERE account = ? AND path = ?`, string(account), path).Scan(&stale)
+		err := s.readDB(ctx).QueryRowContext(ctx, `SELECT id FROM folder WHERE account = ? AND path = ?`, string(account), path).Scan(&stale)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -591,7 +597,7 @@ func (s *Store) retireNumbered(ctx context.Context, account model.AccountID, mov
 			AND id NOT IN (`+queuedDraftIDs+`)`, string(account), stale); err != nil {
 			return nil, err
 		}
-		if r.Threads, err = threadsLeaving(ctx, s.db, r.Removed); err != nil {
+		if r.Threads, err = threadsLeaving(ctx, s.readDB(ctx), r.Removed); err != nil {
 			return nil, err
 		}
 		err = s.inGroups(ctx, "repath folders", len(r.Removed), func(tx execer, from, to int) error {

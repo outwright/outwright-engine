@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/accounts"
 	"github.com/outwright/outwright-engine/store"
@@ -61,8 +62,17 @@ type GraphSyncer struct {
 	idleTimeout time.Duration
 	journal     Journal
 	changes     func(Change)
+	held        func(time.Time)
+	// smtpWaits are the SMTP servers' pauses (Config.smtpWaits).
+	smtpWaits *retry.Waits
+	// sendHold is the account's sending held for the owner (Config.sendHold).
+	sendHold    *sendHold
 	folders     func(added, changed, removed []model.FolderID)
 	protections *Protections
+	// blocks is told the new mail of each sync (Config.Blocks).
+	blocks *Blocks
+	// reserved are the folder names at the top of the mailbox never listed.
+	reserved []string
 	// base is where the account's provider has its Graph ("https://…/v1.0/").
 	base string
 	// http, when set (by tests), is the client Graph is spoken with.
@@ -79,14 +89,25 @@ type GraphSyncer struct {
 	twinsChecked map[model.FolderID]bool
 	// toOpen are new signed messages whose bodies tell whether they carry files (openSigned).
 	toOpen []model.MessageID
+	// outside is where each folder's walk through its held mail from before the window stands
+	// (followOutside): each sync follows the next part, round to the newest again after the oldest.
+	outside map[model.FolderID]store.HeldPlace
+	// outsideSize is Config's outsideWindow.
+	outsideSize int
+	// pageLimit is Config's graphPages.
+	pageLimit int
+	// reportTries is Config's reportTries.
+	reportTries int
 }
 
 // NewGraphSyncer is a Graph syncer for c.Account, its Graph at base.
 func NewGraphSyncer(c Config, base string) *GraphSyncer {
 	s := &GraphSyncer{
 		store: c.Store, accounts: c.Accounts, lock: c.Lock, now: c.Now, idleTimeout: c.IdleTimeout,
-		journal: c.Journal, changes: c.Changes, folders: c.FoldersChanged, protections: c.Protections,
-		base: base, account: c.Account,
+		journal: c.Journal, changes: c.Changes, held: c.Held, folders: c.FoldersChanged, protections: c.Protections,
+		base: base, account: c.Account, blocks: c.Blocks, reserved: c.Reserved, smtpWaits: c.smtpWaits,
+		sendHold:    ownSendHold(c.sendHold),
+		outsideSize: c.outsideWindow, pageLimit: c.graphPages, reportTries: c.reportTries,
 	}
 	if s.lock == nil {
 		s.lock = &accounts.Lock{}
@@ -119,6 +140,8 @@ func (s *GraphSyncer) Update(a model.Account) {
 // RunActions sends the queued changes in order, as Syncer's does. Nothing queued asks Graph
 // nothing.
 func (s *GraphSyncer) RunActions(ctx context.Context) error {
+	// The owner's queue takes no place among what is spaced.
+	ctx = retry.Unpaced(ctx)
 	return s.exclusive(queueTurn(ctx), func(ctx context.Context) error {
 		refusal, err := s.runQueue(ctx)
 		if err != nil {
@@ -130,6 +153,8 @@ func (s *GraphSyncer) RunActions(ctx context.Context) error {
 
 // runQueue runs the account's queue over Graph: the first refusal, or an error that ended the run.
 func (s *GraphSyncer) runQueue(ctx context.Context) (refusal error, err error) {
+	// The queue is the owner's own: never spaced, whatever sync sends it.
+	ctx = retry.Unpaced(ctx)
 	a := s.Account()
 	pending, err := s.store.Pending(ctx, a.ID, 1)
 	if err != nil || len(pending) == 0 {
@@ -150,8 +175,9 @@ func (s *GraphSyncer) runQueue(ctx context.Context) (refusal error, err error) {
 }
 
 func (s *GraphSyncer) host() *queueHost {
-	return &queueHost{store: s.store, accounts: s.accounts, protections: s.protections, journal: s.journal,
-		changes: s.changes, folders: s.folders}
+	return &queueHost{lock: s.lock, store: s.store, accounts: s.accounts, protections: s.protections, journal: s.journal,
+		changes: s.changes, held: s.held, folders: s.folders, smtpWaits: s.smtpWaits, sendHold: s.sendHold,
+		reportTries: s.reportTries}
 }
 
 // isCurrent is whether the syncer may go on: not retired.

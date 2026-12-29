@@ -28,11 +28,8 @@ func KeepingOwn(calendar, held Component, own Own) Component {
 			return ok == hasK && ek == k
 		})
 		if j >= 0 {
-			old := heldEvents[j]
-			if answered := ownAnswer(old, own); sameTiming(c, old) && answered != "" {
-				event = withOwnPartstat(event, answered, own, answered != "NEEDS-ACTION")
-			}
-			event.Components = withAlarmsOf(event.Components, old)
+			// The change is the owner's copy: when its answer is not kept, it is the owner's own.
+			event, _ = keepingAnswer(event, heldEvents[j], own)
 		}
 		result.Components[i] = event
 	}

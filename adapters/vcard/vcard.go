@@ -25,6 +25,23 @@ const (
 	MaxCards = 16
 )
 
+// Limits is the bounds a reader holds a resource to; DefaultLimits is the ones above.
+type Limits struct {
+	MaxBytes      int
+	MaxProperties int
+	MaxLineBytes  int
+	MaxPhotoBytes int
+	MaxCards      int
+	// MaxPhotoSide is the most pixels a photo may have on either side.
+	MaxPhotoSide int
+}
+
+// DefaultLimits is the bounds Read and SafePhoto hold to.
+func DefaultLimits() Limits {
+	return Limits{MaxBytes: MaxBytes, MaxProperties: MaxProperties, MaxLineBytes: MaxLineBytes,
+		MaxPhotoBytes: MaxPhotoBytes, MaxCards: MaxCards, MaxPhotoSide: MaxPhotoSide}
+}
+
 // Why a card could not be read. No error carries card text.
 var (
 	ErrMalformed = errors.New("vcard: the card is malformed")

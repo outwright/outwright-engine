@@ -215,7 +215,7 @@ func (o *imapOps) transfer(p store.PendingAction, id model.MessageID, to model.F
 		return true, nil
 	}
 	if err := o.ensureOnServer(to); err != nil {
-		return false, err
+		return false, destinationFailed(err)
 	}
 	if err := o.selectFolder(loc.folder); err != nil {
 		return false, err
@@ -457,10 +457,17 @@ func smtpSubmitter(r *runner, out outbound) (func(Submission) (model.SendRefusal
 	if err != nil {
 		return nil, credentialErr(err)
 	}
+	pause := smtpPause(at, r.account.User)
 	return func(sub Submission) (model.SendRefusal, error) {
+		if r.s.sendHold.on() || r.smtpPaused(pause) {
+			// The sending is held for the owner, or the server asked to come back later: the send
+			// waits.
+			return "", errSendWaits
+		}
 		err := signInRenewing(r.ctx, r.s.accounts, r.account, cred, func(cred accounts.Credential) error {
-			return smtp.Send(r.ctx, at, r.s.accounts.TLS, r.account.User, smtp.Credential(cred), out.Sender.Email, sub.Recipients, sub.Wire)
+			return smtp.Send(r.ctx, at, r.s.accounts.TLS, r.account.User, cred.SMTP(), out.Sender.Email, sub.Recipients, sub.Wire)
 		}, smtpRefused)
+		r.noteSMTPAnswer(pause, err)
 		if err == nil || errors.Is(err, ErrNeedsSignIn) || errors.Is(err, ErrCancelled) {
 			return "", err
 		}

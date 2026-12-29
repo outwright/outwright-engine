@@ -60,7 +60,7 @@ func (s *Store) warmFill(ctx context.Context) error {
 	)
 	var folder int64
 	var date, id sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT ff.folder, f.account, ff.date, ff.id FROM conversation_filled ff
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT ff.folder, f.account, ff.date, ff.id FROM conversation_filled ff
 		JOIN folder f ON f.id = ff.folder JOIN conversation_fill cf ON cf.account = f.account
 		WHERE ff.done = 0 AND cf.done = 0 ORDER BY ff.folder LIMIT 1`).Scan(&folder, &account, &date, &id)
 	switch {
@@ -71,17 +71,17 @@ func (s *Store) warmFill(ctx context.Context) error {
 			q, args = `SELECT DISTINCT thread FROM (SELECT thread FROM message WHERE folder = ? AND (date, id) < (?, ?)
 				ORDER BY date DESC, id DESC LIMIT ?)`, []any{folder, date.Int64, id.Int64, n}
 		}
-		if threads, err = textColumn(ctx, s.db, q, args...); err != nil {
+		if threads, err = textColumn(ctx, s.readDB(ctx), q, args...); err != nil {
 			return err
 		}
 	case errors.Is(err, sql.ErrNoRows):
 		var at sql.NullString
-		err := s.db.QueryRowContext(ctx, `SELECT account, thread FROM conversation_fill WHERE done = 0 AND cleared = 1
+		err := s.readDB(ctx).QueryRowContext(ctx, `SELECT account, thread FROM conversation_fill WHERE done = 0 AND cleared = 1
 			ORDER BY account LIMIT 1`).Scan(&account, &at)
 		if err != nil {
 			return ignoreNoRows(err)
 		}
-		if threads, err = textColumn(ctx, s.db, `SELECT DISTINCT thread FROM message WHERE account = ? AND thread > ?
+		if threads, err = textColumn(ctx, s.readDB(ctx), `SELECT DISTINCT thread FROM message WHERE account = ? AND thread > ?
 			ORDER BY thread LIMIT ?`, account, at.String, n); err != nil {
 			return err
 		}
@@ -95,17 +95,17 @@ func (s *Store) warmFill(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return drain(ctx, s.db, `SELECT id, folder, thread, date, inbox_class, is_read, is_flagged, has_attachment
+	return drain(ctx, s.readDB(ctx), `SELECT id, folder, thread, date, inbox_class, is_read, is_flagged, has_attachment
 		FROM message WHERE account = ? AND thread IN (SELECT value FROM json_each(?))`, account, string(list))
 }
 
 // nextRange is the next group of a fill by id: past at, up to until, n rows; false when none.
 func (s *Store) nextRange(ctx context.Context, step, op string) (fillRange, int64, bool, error) {
-	r, err := fillRangeOf(ctx, s.db, step)
+	r, err := fillRangeOf(ctx, s.readDB(ctx), step)
 	if err != nil || r.done || !r.cleared {
 		return r, 0, false, ignoreNoRows(err)
 	}
-	last, got, err := nextIDs(ctx, s.db, r, max(1, s.sizer(classUpkeep, op).size()))
+	last, got, err := nextIDs(ctx, s.readDB(ctx), r, max(1, s.sizer(classUpkeep, op).size()))
 	return r, last, err == nil && got > 0, err
 }
 
@@ -116,7 +116,7 @@ func (s *Store) warmCopies(ctx context.Context) error {
 	if err != nil || !ok {
 		return err
 	}
-	return drain(ctx, s.db, `SELECT m.id, NOT `+oneCopyCondition+` FROM message AS m
+	return drain(ctx, s.readDB(ctx), `SELECT m.id, NOT `+oneCopyCondition+` FROM message AS m
 		WHERE m.id > ? AND m.id <= ? AND m.email_id != ''`, r.at, last)
 }
 
@@ -127,7 +127,7 @@ func (s *Store) warmPeople(ctx context.Context) error {
 	if err != nil || !ok {
 		return err
 	}
-	return drain(ctx, s.db, `WITH x AS (SELECT id, date, folder, from_email, from_name, to_json, cc_json FROM message
+	return drain(ctx, s.readDB(ctx), `WITH x AS (SELECT id, date, folder, from_email, from_name, to_json, cc_json FROM message
 		WHERE id > ?1 AND id <= ?2), b AS (`+batchPersons+`)
 		SELECT b.a, p.sent, pm.role, n.name FROM b LEFT JOIN person p ON p.address = b.a
 		LEFT JOIN person_message pm ON pm.address = b.a AND pm.date = b.date AND pm.message = b.id

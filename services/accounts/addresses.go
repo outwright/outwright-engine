@@ -123,7 +123,7 @@ func (s *Service) checkSender(ctx context.Context, a model.Account, email string
 		return fmt.Errorf("%w: %w", ErrSenderUnchecked, ErrUnknownSecurity)
 	}
 	attempt := func(c Credential) error {
-		return smtp.CheckSender(ctx, at, s.TLS, a.User, smtp.Credential(c), email, a.Email)
+		return smtp.CheckSender(ctx, at, s.TLS, a.User, c.SMTP(), email, a.Email)
 	}
 	c, err := s.Credentials(ctx, a)
 	if err != nil {
@@ -153,6 +153,22 @@ func (s *Service) checkSender(ctx context.Context, a model.Account, email string
 func signInRefused(err error) bool {
 	var se *smtp.Error
 	return errors.As(err, &se) && se.Kind == smtp.KindAuthenticationFailed
+}
+
+// Renewal is how a DAV client of the account renews a bearer token its server refused (a 401):
+// the token is dropped through the provider (as Graph's and SMTP's are) and the account's next one
+// had; false when no renewed one is worth a try.
+func (s *Service) Renewal(a model.Account) func(ctx context.Context, refused model.Secret) (model.Secret, bool) {
+	return func(ctx context.Context, refused model.Secret) (model.Secret, bool) {
+		if refused.IsZero() || !s.invalidate(a, refused) {
+			return model.Secret{}, false
+		}
+		c, err := s.Credentials(ctx, a)
+		if err != nil || c.AccessToken.IsZero() || c.AccessToken.Reveal() == refused.Reveal() {
+			return model.Secret{}, false
+		}
+		return c.AccessToken, true
+	}
 }
 
 // invalidate tells the account's provider the server refused token; whether a renewed one is

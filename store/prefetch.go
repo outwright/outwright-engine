@@ -29,7 +29,7 @@ func (s *Store) BodiesToFetch(ctx context.Context, account model.AccountID, sinc
 		leftOut = []model.FolderID{}
 	}
 	candidate, args := aheadCandidateSQL(since, now, capMB)
-	out, err := messageIDs(ctx, s.db, `SELECT m.id FROM message m INDEXED BY message_without_body
+	out, err := messageIDs(ctx, s.readDB(ctx), `SELECT m.id FROM message m INDEXED BY message_without_body
 		JOIN folder f ON f.id = m.folder
 		WHERE m.account = ? AND m.body IS NULL AND `+candidate+` AND m.folder NOT IN (SELECT value FROM json_each(?))
 		ORDER BY f.is_view, CASE f.kind WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END, m.date DESC, m.id DESC LIMIT ?`,
@@ -56,7 +56,7 @@ func aheadCandidateSQL(since, now time.Time, capMB int) (string, []any) {
 // left to fetch ahead of the folder.
 func (s *Store) CountBodiesToFetchIn(ctx context.Context, folder model.FolderID, since, now time.Time, capMB int) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM message m INDEXED BY message_without_body_folder
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT COUNT(*) FROM message m INDEXED BY message_without_body_folder
 		JOIN folder f ON f.id = m.folder
 		WHERE m.folder = ? AND m.body IS NULL AND m.uid > 0 AND m.date >= ? AND m.date <= ? AND m.too_large_mb < ?
 		AND m.unfit_until <= ? AND m.dropped = 0 AND f.kind != ?
@@ -71,7 +71,7 @@ func (s *Store) CountBodiesToFetchIn(ctx context.Context, folder model.FolderID,
 // in the order its list shows them: newest first. Junk is never fetched ahead.
 func (s *Store) BodiesToFetchIn(ctx context.Context, folder model.FolderID, since, now time.Time, capMB int,
 	limit int) ([]model.MessageID, error) {
-	out, err := messageIDs(ctx, s.db, `SELECT m.id FROM message m INDEXED BY message_without_body_folder
+	out, err := messageIDs(ctx, s.readDB(ctx), `SELECT m.id FROM message m INDEXED BY message_without_body_folder
 		JOIN folder f ON f.id = m.folder
 		WHERE m.folder = ? AND m.body IS NULL AND m.uid > 0 AND m.date >= ? AND m.date <= ? AND m.too_large_mb < ?
 		AND m.unfit_until <= ? AND m.dropped = 0 AND f.kind != ?
@@ -156,7 +156,7 @@ const (
 // message_with_body, as only those may be dropped).
 func (s *Store) SparedBytes(ctx context.Context, spared time.Time) (int64, error) {
 	var n int64
-	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(`+bodyBytesOf("message")+`), 0) FROM message INDEXED BY message_with_body
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT COALESCE(SUM(`+bodyBytesOf("message")+`), 0) FROM message INDEXED BY message_with_body
 		WHERE body IS NOT NULL AND uid > 0 AND opened_at >= ?`, spared.UnixNano()).Scan(&n)
 	return n, wrap("spared bytes", err)
 }
@@ -164,12 +164,12 @@ func (s *Store) SparedBytes(ctx context.Context, spared time.Time) (int64, error
 // CanDrop is whether DropOldestBody has a body to let go of under r.
 func (s *Store) CanDrop(ctx context.Context, r DropRule) (bool, error) {
 	var can bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 `+droppable+droppableAhead+`) OR EXISTS (SELECT 1 `+droppable+droppableOlder+`)`,
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 `+droppable+droppableAhead+`) OR EXISTS (SELECT 1 `+droppable+droppableOlder+`)`,
 		r.args()...).Scan(&can)
 	if err != nil || can || !r.SparedFull {
 		return can, wrap("can drop", err)
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 `+droppable+droppableSpared+`)`, r.args()...).Scan(&can)
+	err = s.readDB(ctx).QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 `+droppable+droppableSpared+`)`, r.args()...).Scan(&can)
 	return can, wrap("can drop", err)
 }
 
@@ -221,7 +221,7 @@ func (s *Store) DropOldestBody(ctx context.Context, r DropRule) (Dropped, bool, 
 // write of a body (bodyTotalMigration), so reading it reads one row.
 func (s *Store) BodyBytes(ctx context.Context) (int64, error) {
 	var n int64
-	err := s.db.QueryRowContext(ctx, `SELECT bytes FROM body_total`).Scan(&n)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT bytes FROM body_total`).Scan(&n)
 	return n, wrap("body bytes", err)
 }
 
@@ -251,7 +251,7 @@ func bodyTotalMigration() string {
 // another folder (the same email_id, as Gmail's labels and All Mail show one mail), whose body is
 // the message's own.
 func (s *Store) BodyTwins(ctx context.Context, message model.MessageID) ([]model.MessageID, error) {
-	out, err := messageIDs(ctx, s.db, `SELECT t.id FROM message m JOIN message t
+	out, err := messageIDs(ctx, s.readDB(ctx), `SELECT t.id FROM message m JOIN message t
 		ON t.account = m.account AND t.email_id = m.email_id AND t.id != m.id
 		WHERE m.id = ? AND m.email_id != '' AND t.email_id != '' AND t.body IS NULL ORDER BY t.id LIMIT ?`, int64(message), maxTwins)
 	return out, wrap("body twins", err)

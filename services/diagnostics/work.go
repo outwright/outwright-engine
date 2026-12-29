@@ -71,7 +71,11 @@ func (j *Journal) NoteWork(account model.AccountID, kind, area string, count int
 	}
 	addWork(j.work, s)
 	if j.workTimer == nil {
-		j.workTimer = time.AfterFunc(workDelay, func() { _ = j.FlushWork(context.Background()) })
+		j.workTimer = time.AfterFunc(workDelay, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), writeTime)
+			defer cancel()
+			_ = j.FlushWork(ctx)
+		})
 	}
 }
 

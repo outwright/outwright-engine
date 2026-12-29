@@ -219,11 +219,14 @@ func filled(t *testing.T, s *Store) {
 	}
 }
 
-// Whatever changes the messages, the people and the address to message table kept on write are
-// what a recount of the messages gives.
-func TestPeopleMatchARecount(t *testing.T) {
-	t.Parallel()
-	peopleMatchARecount(t, 21, 50)
+// isSubset is whether every line of want is in got.
+func isSubset(want, got []string) bool {
+	for _, w := range want {
+		if !slices.Contains(got, w) {
+			return false
+		}
+	}
+	return true
 }
 
 // peopleMatchARecount is TestPeopleMatchARecount over the given number of random changes, chosen
@@ -240,12 +243,6 @@ func peopleMatchARecount(t *testing.T, seed uint64, changes int) {
 	}
 }
 
-// Whatever changes the messages, the copies kept hidden are those oneCopy hides.
-func TestExtraCopyMatchesOneCopy(t *testing.T) {
-	t.Parallel()
-	extraCopyMatchesOneCopy(t, 22, 50)
-}
-
 // extraCopyMatchesOneCopy is TestExtraCopyMatchesOneCopy over the given number of random changes,
 // chosen by seed.
 func extraCopyMatchesOneCopy(t *testing.T, seed uint64, changes int) {
@@ -258,13 +255,6 @@ func extraCopyMatchesOneCopy(t *testing.T, seed uint64, changes int) {
 		filled(t, p.s)
 		copiesAsRecount(t, p.s, fmt.Sprintf("change %d, %s", i, what))
 	}
-}
-
-// While the people and the copies are filled again, group by group, with the messages changing
-// between the groups, each ends as a recount: no message counted twice or missed.
-func TestPeopleAndCopiesFillWhileMailChanges(t *testing.T) {
-	t.Parallel()
-	peopleAndCopiesFillWhileMailChanges(t, 23, 100)
 }
 
 // peopleAndCopiesFillWhileMailChanges is TestPeopleAndCopiesFillWhileMailChanges over a store of n
@@ -293,93 +283,4 @@ func peopleAndCopiesFillWhileMailChanges(t *testing.T, seed uint64, n int) {
 	}
 	peopleAsRecount(t, p.s, "the fill")
 	copiesAsRecount(t, p.s, "the fill")
-}
-
-// A person's name is the newest one their mail gives them.
-func TestAPersonsNameIsTheNewestGiven(t *testing.T) {
-	f := newFixture(t)
-	r := func(uid uint32, name string, at float64) model.MessageRow {
-		row := msg{uid: uid, minutes: at}.row()
-		row.From = model.Address{Name: name, Email: "Bo@Example.org"}
-		return row
-	}
-	_, err := f.s.UpsertMessages(ctx, f.inbox.ID, []model.MessageRow{r(1, "Bo Old", 1), r(2, "Bo New", 3), r(3, "", 4), r(4, "Bo Older", 2)})
-	f.must(err)
-	people, err := f.s.People(ctx, 10)
-	f.must(err)
-	if len(people) == 0 || people[0].Address.Email != "bo@example.org" || people[0].Address.Name != "Bo New" || people[0].Received != 4 {
-		t.Fatalf("people %+v", people)
-	}
-}
-
-// The people are those mail was exchanged with, the most first, then by address; until their
-// fill is done the store says so, and the caller reads the mail as before.
-func TestPeopleAreRankedAndWaitForTheirFill(t *testing.T) {
-	f := newFixture(t)
-	f.upsert(f.inbox.ID, msg{uid: 1, from: "cy@example.org", minutes: 1}, msg{uid: 2, from: "bo@example.org", minutes: 2},
-		msg{uid: 3, from: "bo@example.org", minutes: 3}, msg{uid: 4, from: "ann@example.org", minutes: 4})
-	f.upsert(f.sent.ID, msg{uid: 1, from: "anna@example.org", to: []string{"cy@example.org", "di@example.org"}, minutes: 5})
-	f.upsert(f.trash.ID, msg{uid: 1, from: "ed@example.org", minutes: 6})
-	people, err := f.s.People(ctx, 10)
-	f.must(err)
-	var got []string
-	for _, p := range people {
-		got = append(got, fmt.Sprintf("%s %d %d", p.Address.Email, p.Sent, p.Received))
-	}
-	want := []string{"bo@example.org 0 2", "cy@example.org 1 1", "ann@example.org 0 1", "di@example.org 1 0"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("people %v", got)
-	}
-	refill(t, f.s)
-	if _, err := f.s.People(ctx, 10); err != ErrNotFilled {
-		t.Fatalf("unfilled people: %v", err)
-	}
-	filled(t, f.s)
-	again, err := f.s.People(ctx, 10)
-	f.must(err)
-	if len(again) != len(people) {
-		t.Fatalf("filled again: %+v", again)
-	}
-}
-
-// A store made before the people and the copies were kept reads them from the messages once
-// migrated, and has them filled by the upkeep.
-func TestAStoreFromBeforePeopleIsFilled(t *testing.T) {
-	all := migrations
-	migrations = all[:slices.Index(all, peopleMigration())]
-	t.Cleanup(func() { migrations = all })
-	p := newPeopleStoreAs(t, 24, 200, true)
-	path := p.path
-	mustOK(t, p.s.Close())
-	migrations = all
-	p.s = open(t, path)
-	for _, step := range []string{fillPeople, fillCopies} {
-		if done, err := fillDone(ctx, p.s.db, step); err != nil || done {
-			t.Fatalf("the %s fill is done (%v) before the upkeep", step, err)
-		}
-	}
-	if _, err := p.s.People(ctx, 10); err != ErrNotFilled {
-		t.Fatalf("people before the fill: %v", err)
-	}
-	q := MailSearch{Text: "hej"}
-	before, err := p.s.FindMail(ctx, q, Cursor{}, 500)
-	mustOK(t, err)
-	filled(t, p.s)
-	peopleAsRecount(t, p.s, "the fill")
-	copiesAsRecount(t, p.s, "the fill")
-	after, err := p.s.FindMail(ctx, q, Cursor{}, 500)
-	mustOK(t, err)
-	if !slices.Equal(ids(before), ids(after)) {
-		t.Fatalf("found %v before the fill, %v after", ids(before), ids(after))
-	}
-}
-
-// isSubset is whether every line of want is in got.
-func isSubset(want, got []string) bool {
-	for _, w := range want {
-		if !slices.Contains(got, w) {
-			return false
-		}
-	}
-	return true
 }

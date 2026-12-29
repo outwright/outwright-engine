@@ -36,6 +36,8 @@ func NewCardDAV(c Client, context *url.URL) *CardDAV {
 	if len(c.Hosts) == 0 {
 		c.Hosts = []string{context.Hostname()}
 	}
+	// A token Renew gives is kept for every later request.
+	c.renewed = &renewedToken{}
 	return &CardDAV{client: c, context: context}
 }
 
@@ -91,7 +93,7 @@ func (d *CardDAV) ETags(ctx context.Context, book *url.URL) (map[string]string, 
 // Cards are the cards at hrefs, by addressbook-multiget in batches of 100. Cards the server does
 // not have, or past the vCard size cap, are left out.
 func (d *CardDAV) Cards(ctx context.Context, book *url.URL, hrefs []*url.URL) ([]Resource, error) {
-	kind := multigetKind{root: cardDAVName("addressbook-multiget"), data: cardDAVName("address-data"), maxBytes: MaxVCardBytes, prefix: "c"}
+	kind := multigetKind{root: cardDAVName("addressbook-multiget"), data: cardDAVName("address-data"), maxBytes: d.client.limits().MaxVCardBytes, prefix: "c"}
 	fetched, err := d.client.multiget(ctx, book, hrefs, kind, MaxCardsPerAddressBook)
 	return fetched.Found, err
 }
@@ -129,6 +131,9 @@ func ProbeWellKnown(ctx context.Context, h *http.Client, u *url.URL) (found *url
 // be reached. Everything else is the host's answer (the connection refused, a certificate not
 // trusted, a status).
 func unanswered(err error) bool {
+	if errors.Is(err, ErrUnknownHost) {
+		return true
+	}
 	if !errors.Is(err, ErrNet) {
 		return false
 	}

@@ -39,6 +39,19 @@ type options struct {
 	broadcasts bool
 	ask        AskFunc
 	name       string
+	wait       time.Duration
+}
+
+// WithWait is how long Dial waits for a daemon it started to answer and for a stale one to stop,
+// in place of the usual seconds: for a caller that knows its daemon starts slowly.
+func WithWait(d time.Duration) Option { return func(o *options) { o.wait = d } }
+
+// within is limit, or def when limit is zero.
+func within(limit, def time.Duration) time.Duration {
+	if limit > 0 {
+		return limit
+	}
+	return def
 }
 
 // WithClientName is the name this client gives in the handshake (protocol.ClientMCP for the MCP
@@ -160,7 +173,7 @@ func Dial(ctx context.Context, home string, opts ...Option) (*Client, error) {
 				ErrMismatch, o.version, c.version)
 		}
 		// A stale daemon with work running is left to finish it (ErrJobsRunning).
-		if err := Stop(home); err != nil {
+		if err := stopWithin(home, false, false, o.wait); err != nil {
 			return nil, fmt.Errorf("client: stopping the stale daemon: %w", err)
 		}
 		replaced = true
@@ -227,7 +240,7 @@ func dialOrStart(ctx context.Context, home string, o options) (net.Conn, error) 
 	if err := start(daemon, home); err != nil {
 		return nil, fmt.Errorf("client: starting %s: %w", daemon, err)
 	}
-	deadline := time.Now().Add(startWait)
+	deadline := time.Now().Add(within(o.wait, startWait))
 	for {
 		nc, err := net.Dial("unix", sock)
 		if err == nil {

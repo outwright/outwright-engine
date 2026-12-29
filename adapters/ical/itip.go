@@ -9,11 +9,13 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/outwright/outwright-engine/model"
 )
 
 // iTIP (RFC 5546) on the iCalendar tree: reading a message, who may apply it, applying it to the
 // stored copy, the owner's answer and the REPLY, and the organiser's REQUESTs and CANCELs. Pure:
-// no I/O, no model.
+// no I/O, and no model type in its API (the model only resolves a TZID to its zone).
 
 // ITIPMethod is an iTIP method the engine acts on; any other is an ordinary attachment.
 type ITIPMethod string
@@ -24,6 +26,10 @@ const (
 	MethodAdd     ITIPMethod = "ADD"
 	MethodCancel  ITIPMethod = "CANCEL"
 	MethodReply   ITIPMethod = "REPLY"
+	// MethodCounter is a guest's proposal of a new time (RFC 5546 › 3.2.7).
+	MethodCounter ITIPMethod = "COUNTER"
+	// MethodDeclineCounter is the organiser's refusal of one (RFC 5546 › 3.2.8).
+	MethodDeclineCounter ITIPMethod = "DECLINECOUNTER"
 )
 
 // ITIPAttendee is an ATTENDEE of a message: the address lower-cased without mailto:, and its
@@ -52,7 +58,7 @@ type ITIPMessage struct {
 const prodID = "-//Outwright//Outwright//EN"
 
 // ReadITIP reads the iTIP message in data; false when it is unreadable, has no VEVENT, a VEVENT
-// without a UID or VEVENTs of more than one UID, or a METHOD other than the four. The
+// without a UID or VEVENTs of more than one UID, or a METHOD other than the six. The
 // VCALENDAR's METHOD wins over method (the Content-Type's).
 func ReadITIP(data []byte, method string) (ITIPMessage, bool) {
 	calendar, err := Read(data)
@@ -68,7 +74,7 @@ func ReadITIP(data []byte, method string) (ITIPMessage, bool) {
 	}
 	kind := ITIPMethod(named)
 	switch kind {
-	case MethodRequest, MethodAdd, MethodCancel, MethodReply:
+	case MethodRequest, MethodAdd, MethodCancel, MethodReply, MethodCounter, MethodDeclineCounter:
 	default:
 		return ITIPMessage{}, false
 	}
@@ -108,17 +114,17 @@ func ReadITIP(data []byte, method string) (ITIPMessage, bool) {
 	return m, true
 }
 
-// SenderMayApply reports whether sender may send this message: a REQUEST, ADD or CANCEL only its
-// ORGANIZER; a REPLY only its one ATTENDEE.
+// SenderMayApply reports whether sender may send this message: a REQUEST, ADD, CANCEL or
+// DECLINECOUNTER only its ORGANIZER; a REPLY or COUNTER only its one ATTENDEE.
 func SenderMayApply(m ITIPMessage, sender string) bool {
 	from := address(sender)
 	if from == "" {
 		return false
 	}
 	switch m.Method {
-	case MethodRequest, MethodAdd, MethodCancel:
+	case MethodRequest, MethodAdd, MethodCancel, MethodDeclineCounter:
 		return m.Organizer == from
-	case MethodReply:
+	case MethodReply, MethodCounter:
 		if len(m.Attendees) != 1 {
 			return false
 		}
@@ -441,12 +447,43 @@ func seriesEvent(calendar Component) (Component, bool) {
 	return Component{}, false
 }
 
-// key is what RECURRENCE-IDs are matched on: the value, trimmed and upper-cased; false for none.
+// key is what RECURRENCE-IDs are matched on: the instant it names, so that one written in UTC and
+// one in its zone are the same occurrence (RFC 5545 § 3.8.4.4); else (a date, a floating time, a
+// zone only a VTIMEZONE defines) the value, trimmed and upper-cased. False for none.
 func key(recurrenceID *Property) (string, bool) {
 	if recurrenceID == nil {
 		return "", false
 	}
+	if at, ok := instantOf(*recurrenceID); ok {
+		return "@" + strconv.FormatInt(at.Unix(), 10), true
+	}
 	return strings.ToUpper(trimBlanks(recurrenceID.Value)), true
+}
+
+// instantOf is the instant a DATE-TIME property names: a UTC time, or a local time with a TZID
+// the system or the Windows table knows (RFC 5545 § 3.3.5). False for a date, a floating time, a
+// zone only the calendar's VTIMEZONE defines, or a value that does not read.
+func instantOf(p Property) (time.Time, bool) {
+	if strings.EqualFold(p.Param("VALUE"), "DATE") {
+		return time.Time{}, false
+	}
+	at, form, ok := parseICalTime(p.Value)
+	switch {
+	case !ok || form == formDate:
+		return time.Time{}, false
+	case form == formUTC:
+		return at, true
+	}
+	tzid, ok := p.LookupParam("TZID")
+	if !ok {
+		return time.Time{}, false
+	}
+	zone := model.ResolveZone(tzid, nil)
+	if zone.Kind != model.ZoneIANA {
+		return time.Time{}, false
+	}
+	wall := model.CivilTime{Year: at.Year(), Month: int(at.Month()), Day: at.Day(), Hour: at.Hour(), Minute: at.Minute(), Second: at.Second()}
+	return model.Zoned(wall, zone.IANA).Instant(time.UTC, nil)
 }
 
 // recurrenceKey is an event's RECURRENCE-ID key; false when it has none.

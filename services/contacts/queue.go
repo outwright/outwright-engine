@@ -7,11 +7,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/outwright/outwright-engine/adapters/dav"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/adapters/vcard"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/store"
@@ -28,6 +30,8 @@ const serverAttempts = 10
 // account's setup stops the queue (the rest stays queued) and is returned. A change the server
 // itself failed serverAttempts times is marked failed (kept, shown) and the queue goes on.
 func (s *Syncer) runQueue(ctx context.Context, client *dav.CardDAV) error {
+	// The queue is the owner's own: never spaced, whatever sync sends it.
+	ctx = retry.Unpaced(ctx)
 	if err := s.repairUnreadable(ctx); err != nil {
 		return err
 	}
@@ -50,14 +54,14 @@ func (s *Syncer) runQueue(ctx context.Context, client *dav.CardDAV) error {
 		if !isServerTrouble(err) || isPassing(err) {
 			return err
 		}
-		attempts, aerr := s.store.ContactChangeAttempted(ctx, change.Contact, change.Revision, s.now(), tryGap(err))
+		attempts, aerr := s.store.ContactChangeAttempted(ctx, change.Contact, change.Revision, failureCode(err), s.now(), tryGap(err))
 		if aerr != nil {
 			return storeErr(aerr)
 		}
 		if attempts < serverAttempts {
 			return err
 		}
-		if err := s.failed(ctx, change); err != nil {
+		if err := s.refusedFor(ctx, change, err); err != nil {
 			return err
 		}
 	}
@@ -117,10 +121,14 @@ func (s *Syncer) sendCreate(ctx context.Context, change store.PendingContactChan
 	if !ok {
 		return s.failed(ctx, change)
 	}
-	_, _, retry, err := s.store.ContactCreateTarget(ctx, change.Contact)
+	kept, _, chosen, err := s.store.ContactCreateTarget(ctx, change.Contact)
 	if err != nil {
 		return storeErr(err)
 	}
+	// An earlier send may have reached the server only if its place was kept (one that surely
+	// never left keeps none).
+	_, sentBefore := parseHref(kept)
+	retry := chosen && sentBefore
 	href, base, ok, err := s.createTarget(ctx, change, contact, books)
 	if err != nil {
 		return err
@@ -154,6 +162,12 @@ func (s *Syncer) sendCreate(ctx context.Context, change store.PendingContactChan
 		merged := Merged(base.Fields(), ours, held.Fields())
 		return s.put(ctx, Revised(held.Applying(merged), s.now()), href, server.ETag, change, client)
 	case err != nil:
+		if !retry && neverSent(err) {
+			// Nothing reached the server: the next send has no earlier one to look for.
+			if err := s.store.SetContactCreateTarget(ctx, change.Contact, "", nil); err != nil {
+				return storeErr(err)
+			}
+		}
 		return s.refused(ctx, err, change, href, client)
 	}
 	if answer.Location != nil && answer.Location.String() != href.String() {
@@ -199,9 +213,10 @@ func (s *Syncer) createTarget(ctx context.Context, change store.PendingContactCh
 
 // adoptCreated looks for an earlier send of a create that a server kept under a name of its own.
 // When the create's own href is in the book, the PUT's If-None-Match finds it and nothing is done
-// here (false). Otherwise the book's cards with the contact's name and email addresses are its
-// candidates: one is the earlier send, brought up to date over its ETag (true); two or more fail
-// the change (true); none leaves the create to be sent (false).
+// here (false). Otherwise a card with the UID the create sent is the earlier send. Google's CardDAV
+// gives a new card a UID of its own as well, so there the book's cards with the contact's name and
+// email addresses are the candidates. One is the earlier send, brought up to date over its ETag
+// (true); two or more fail the change (true); none leaves the create to be sent (false).
 func (s *Syncer) adoptCreated(ctx context.Context, change store.PendingContactChange, want model.ContactDetails, base vcard.Card, ours vcard.Fields, href *url.URL, client *dav.CardDAV) (bool, error) {
 	book := href.ResolveReference(&url.URL{Path: "."})
 	etags, err := client.ETags(ctx, book)
@@ -227,15 +242,11 @@ func (s *Syncer) adoptCreated(ctx context.Context, change store.PendingContactCh
 	if err != nil {
 		return false, davErr(err)
 	}
-	var found []dav.Resource
-	var heldCard vcard.Card
-	for _, c := range cards {
-		held, ok := parse(c.Data)
-		if !ok || !sameNameAndAddresses(Details(held.Fields()), want) {
-			continue
-		}
-		found = append(found, c)
-		heldCard = held
+	found, heldCard := candidates(cards, func(held vcard.Card) bool { return held.UID() == base.UID() })
+	if len(found) == 0 && s.onGoogle() {
+		found, heldCard = candidates(cards, func(held vcard.Card) bool {
+			return sameNameAndAddresses(Details(held.Fields()), want)
+		})
 	}
 	switch len(found) {
 	case 0:
@@ -247,6 +258,31 @@ func (s *Syncer) adoptCreated(ctx context.Context, change store.PendingContactCh
 	default:
 		return true, s.failed(ctx, change)
 	}
+}
+
+// candidates are the cards that match, with the last of them parsed.
+func candidates(cards []dav.Resource, match func(vcard.Card) bool) ([]dav.Resource, vcard.Card) {
+	var found []dav.Resource
+	var last vcard.Card
+	for _, c := range cards {
+		held, ok := parse(c.Data)
+		if !ok || !match(held) {
+			continue
+		}
+		found = append(found, c)
+		last = held
+	}
+	return found, last
+}
+
+// neverSent is whether a failed request surely never reached the server: no connection was made.
+func neverSent(err error) bool {
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return true
+	}
+	var dns *net.DNSError
+	return errors.As(err, &dns)
 }
 
 // sameNameAndAddresses is whether a server's card carries the contact's given and family name and
@@ -387,16 +423,25 @@ func (s *Syncer) refused(ctx context.Context, err error, change store.PendingCon
 		}
 		return s.conflicted(ctx, change, server)
 	case de.Kind == dav.KindPreconditionFailed, de.Kind == dav.KindNotFound:
-		return s.failed(ctx, change)
+		return s.refusedFor(ctx, change, davErr(err))
 	case de.Kind == dav.KindStatus && de.Status >= 400 && de.Status < 500 &&
 		de.Status != 408 && de.Status != 423 && de.Status != 429:
-		return s.failed(ctx, change)
+		return s.refusedFor(ctx, change, davErr(err))
 	}
 	return davErr(err)
 }
 
 func (s *Syncer) failed(ctx context.Context, change store.PendingContactChange) error {
 	return storeErr(s.store.ContactChangeFailed(ctx, change.Contact, change.Revision))
+}
+
+// refusedFor gives up a change the server refused for good (or kept refusing) with err, and tells
+// Refused of it.
+func (s *Syncer) refusedFor(ctx context.Context, change store.PendingContactChange, err error) error {
+	if s.onRefused != nil {
+		s.onRefused(err)
+	}
+	return s.failed(ctx, change)
 }
 
 // conflicted keeps the server's newer card and the owner's version both. A server card that

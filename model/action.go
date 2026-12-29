@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 )
 
 // ActionKind is what a change does.
@@ -71,6 +72,9 @@ type Action struct {
 	From   string       `json:"from,omitempty"`
 	To     string       `json:"to,omitempty"`
 	Paths  []FolderPath `json:"paths,omitempty"`
+	// HoldUntil is when a send may go, in Unix seconds: the owner may take it back until then
+	// (Undo send). 0 holds nothing.
+	HoldUntil int64 `json:"holdUntil,omitempty"`
 }
 
 // CreateFolder makes a folder made here on the server.
@@ -84,6 +88,24 @@ func RenameFolder(f FolderID, from, to string) Action {
 // DeleteFolder deletes a folder and those under it on the server.
 func DeleteFolder(f FolderID, paths []FolderPath) Action {
 	return Action{Kind: ActionDeleteFolder, Folder: f, Paths: paths}
+}
+
+// MaxHold is the longest a send is held: a release time further ahead (the clock went back, a
+// stored time gone wrong) holds nothing, so no send is stuck.
+const MaxHold = 60 * time.Second
+
+// HeldAt is whether the action is a send still held at now.
+func (a Action) HeldAt(now time.Time) bool {
+	if a.Kind != ActionSend || a.HoldUntil <= 0 {
+		return false
+	}
+	at := now.Unix()
+	if at < 0 {
+		return false
+	}
+	// Both are positive here, so the difference cannot overflow.
+	left := a.HoldUntil - at
+	return left > 0 && left <= int64(MaxHold/time.Second)
 }
 
 // IsFolderChange is whether the action is about a folder rather than a message.

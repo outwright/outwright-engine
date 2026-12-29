@@ -151,6 +151,58 @@
       ]
     },
     {
+      "name": "accounts.autoreplies",
+      "class": "read",
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "accounts.autoreplies.set",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "enabled",
+          "kind": "bool",
+          "required": true
+        },
+        {
+          "name": "message",
+          "kind": "string"
+        },
+        {
+          "name": "start",
+          "kind": "date"
+        },
+        {
+          "name": "end",
+          "kind": "date"
+        },
+        {
+          "name": "audience",
+          "kind": "string",
+          "choices": [
+            "all",
+            "organization",
+            "contacts"
+          ]
+        },
+        {
+          "name": "external_message",
+          "kind": "string"
+        }
+      ]
+    },
+    {
       "name": "accounts.check",
       "class": "read",
       "params": [
@@ -254,6 +306,17 @@
       ]
     },
     {
+      "name": "accounts.reset",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
       "name": "accounts.set",
       "class": "accounts",
       "params": [
@@ -305,6 +368,22 @@
       ]
     },
     {
+      "name": "accounts.set_off",
+      "class": "accounts",
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "off",
+          "kind": "bool",
+          "required": true
+        }
+      ]
+    },
+    {
       "name": "accounts.signin",
       "class": "accounts",
       "params": [
@@ -316,6 +395,46 @@
         {
           "name": "provider",
           "kind": "string"
+        },
+        {
+          "name": "imap",
+          "kind": "string"
+        },
+        {
+          "name": "smtp",
+          "kind": "string"
+        },
+        {
+          "name": "caldav",
+          "kind": "string"
+        },
+        {
+          "name": "carddav",
+          "kind": "string"
+        },
+        {
+          "name": "calendars",
+          "kind": "bool"
+        },
+        {
+          "name": "contacts",
+          "kind": "bool"
+        },
+        {
+          "name": "use_jmap",
+          "kind": "bool"
+        }
+      ]
+    },
+    {
+      "name": "accounts.signin_offer.dismiss",
+      "class": "accounts",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
         }
       ]
     },
@@ -327,6 +446,26 @@
         {
           "name": "account",
           "kind": "id",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "calendar.accept_proposal",
+      "class": "send",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "occurrence",
+          "kind": "string"
+        },
+        {
+          "name": "guest",
+          "kind": "string",
           "required": true
         }
       ]
@@ -449,6 +588,26 @@
         {
           "name": "from",
           "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "calendar.decline_proposal",
+      "class": "send",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "occurrence",
+          "kind": "string"
+        },
+        {
+          "name": "guest",
+          "kind": "string",
+          "required": true
         }
       ]
     },
@@ -586,6 +745,26 @@
       ]
     },
     {
+      "name": "calendar.forward",
+      "class": "send",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "to",
+          "kind": "string",
+          "required": true
+        },
+        {
+          "name": "comment",
+          "kind": "string"
+        }
+      ]
+    },
+    {
       "name": "calendar.invitation",
       "class": "read",
       "params": [
@@ -609,6 +788,47 @@
           "name": "account",
           "kind": "id",
           "required": true
+        }
+      ]
+    },
+    {
+      "name": "calendar.propose",
+      "class": "send",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "occurrence",
+          "kind": "string"
+        },
+        {
+          "name": "start",
+          "kind": "date",
+          "required": true
+        },
+        {
+          "name": "end",
+          "kind": "date",
+          "required": true
+        },
+        {
+          "name": "zone",
+          "kind": "string"
+        },
+        {
+          "name": "answer",
+          "kind": "string",
+          "choices": [
+            "tentative",
+            "decline"
+          ]
+        },
+        {
+          "name": "comment",
+          "kind": "string"
         }
       ]
     },
@@ -1390,6 +1610,22 @@
       ]
     },
     {
+      "name": "mail.block",
+      "class": "change",
+      "params": [
+        {
+          "name": "ids",
+          "kind": "ids",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "mail.blocked",
+      "class": "read",
+      "params": []
+    },
+    {
       "name": "mail.compose",
       "class": "read",
       "params": [
@@ -1414,6 +1650,10 @@
         },
         {
           "name": "from",
+          "kind": "string"
+        },
+        {
+          "name": "mailto",
           "kind": "string"
         }
       ]
@@ -1798,6 +2038,17 @@
       ]
     },
     {
+      "name": "mail.pending_release",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "account",
+          "kind": "id"
+        }
+      ]
+    },
+    {
       "name": "mail.pending_retry",
       "class": "change",
       "params": [
@@ -1815,6 +2066,10 @@
         {
           "name": "limit",
           "kind": "int"
+        },
+        {
+          "name": "account",
+          "kind": "id"
         }
       ]
     },
@@ -1944,6 +2199,10 @@
             "encrypt",
             "both"
           ]
+        },
+        {
+          "name": "hold",
+          "kind": "int"
         }
       ]
     },
@@ -2032,9 +2291,37 @@
       ]
     },
     {
+      "name": "mail.unblock",
+      "class": "change",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "account",
+          "kind": "id",
+          "required": true
+        },
+        {
+          "name": "address",
+          "kind": "string",
+          "required": true
+        }
+      ]
+    },
+    {
       "name": "mail.unread_count",
       "class": "read",
       "params": []
+    },
+    {
+      "name": "mail.unsubscribe",
+      "class": "send",
+      "params": [
+        {
+          "name": "id",
+          "kind": "id",
+          "required": true
+        }
+      ]
     },
     {
       "name": "mail.write",
@@ -2108,6 +2395,10 @@
             "encrypt",
             "both"
           ]
+        },
+        {
+          "name": "hold",
+          "kind": "int"
         }
       ]
     },
@@ -2154,6 +2445,10 @@
           "name": "account",
           "kind": "id",
           "required": true
+        },
+        {
+          "name": "wait",
+          "kind": "bool"
         }
       ]
     },
@@ -2166,6 +2461,10 @@
           "name": "account",
           "kind": "id",
           "required": true
+        },
+        {
+          "name": "wait",
+          "kind": "bool"
         }
       ]
     },
@@ -2282,7 +2581,8 @@
       "params": [
         {
           "name": "passphrase",
-          "kind": "string"
+          "kind": "string",
+          "required": true
         }
       ]
     },
@@ -2332,6 +2632,18 @@
         {
           "name": "code",
           "kind": "string"
+        }
+      ]
+    },
+    {
+      "name": "setup.strength",
+      "class": "read",
+      "not_for_agents": true,
+      "params": [
+        {
+          "name": "passphrase",
+          "kind": "string",
+          "required": true
         }
       ]
     },
@@ -2552,12 +2864,14 @@
     "attendees",
     "attendees_more",
     "attention",
+    "audience",
     "auth",
     "available",
     "b",
     "base",
     "bcc",
     "bcc_more",
+    "blockedAt",
     "body",
     "book",
     "books",
@@ -2586,7 +2900,11 @@
     "calendarVia",
     "calendars",
     "calendars_via",
+    "canAudience",
+    "canSchedule",
     "can_answer",
+    "can_forward",
+    "can_propose",
     "can_remove",
     "can_withhold_reply",
     "cancelled",
@@ -2647,6 +2965,7 @@
     "day",
     "dayOfMonth",
     "daysOfWeek",
+    "declined",
     "decrypted",
     "decryption",
     "default",
@@ -2676,6 +2995,7 @@
     "endDate",
     "end_before",
     "ended",
+    "enough",
     "entries",
     "error",
     "event",
@@ -2683,6 +3003,7 @@
     "exceptions",
     "exdates",
     "expect_owner",
+    "externalMessage",
     "f",
     "failed",
     "failure",
@@ -2696,6 +3017,7 @@
     "files",
     "fire",
     "firstDayOfWeek",
+    "fixed",
     "flagged",
     "focus",
     "focused",
@@ -2705,6 +3027,9 @@
     "folders",
     "for_occurrence",
     "forgotten",
+    "forward_note",
+    "forwardedBy",
+    "forwarded_by",
     "freq",
     "from",
     "fromServer",
@@ -2717,6 +3042,7 @@
     "grammar",
     "group",
     "guessed",
+    "guest",
     "guests",
     "guide",
     "handle",
@@ -2725,6 +3051,8 @@
     "headers",
     "help",
     "here",
+    "holdUntil",
+    "hold_until",
     "holds",
     "home",
     "host",
@@ -2758,12 +3086,16 @@
     "isTentative",
     "isUpdate",
     "issued",
+    "issuer",
     "item",
     "items",
     "jmap_offered",
     "job",
     "job_id",
     "jobs",
+    "join",
+    "joinUrl",
+    "joins",
     "k",
     "keep",
     "kept",
@@ -2782,6 +3114,8 @@
     "left_out",
     "level",
     "lines",
+    "link",
+    "list",
     "locality",
     "location",
     "mail",
@@ -2789,6 +3123,7 @@
     "mail_name",
     "mail_version",
     "mail_via",
+    "mailed",
     "marked",
     "message",
     "messages",
@@ -2809,11 +3144,14 @@
     "nameFromFeed",
     "names",
     "needs",
+    "needsSignIn",
     "new",
     "next",
+    "noProposals",
     "notInThisBuild",
     "not_done",
     "not_for_agents",
+    "not_granted",
     "not_sent",
     "note",
     "notes",
@@ -2823,9 +3161,11 @@
     "numberOfOccurrences",
     "o",
     "oauth",
+    "oauth_client_document",
     "observances",
     "occurrence",
     "of",
+    "off",
     "offered",
     "offset",
     "offsetFrom",
@@ -2848,14 +3188,15 @@
     "outdated",
     "outside",
     "overrides",
+    "own",
     "ownResponse",
     "ownSignature",
+    "own_proposal",
     "p",
     "param",
     "params",
     "parent",
     "part",
-    "passphrase",
     "password",
     "path",
     "paths",
@@ -2881,12 +3222,15 @@
     "plainChosen",
     "plan",
     "plus",
+    "plus_features",
     "port",
     "positional",
     "postalCode",
     "postal_code",
     "preview",
     "private",
+    "proposal",
+    "proposals",
     "protect",
     "protected",
     "protection",
@@ -2900,6 +3244,7 @@
     "raw",
     "rdates",
     "read",
+    "readAt",
     "read_only",
     "reason",
     "received",
@@ -2910,8 +3255,10 @@
     "refreshToken",
     "refused",
     "region",
+    "registered",
     "registrations",
     "relay",
+    "released",
     "reminder",
     "reminderMinutesBeforeStart",
     "remote_pictures",
@@ -2919,6 +3266,7 @@
     "repeat",
     "repeats",
     "replaced",
+    "replacedByOther",
     "reply",
     "replyFailed",
     "replySentByServer",
@@ -2929,6 +3277,7 @@
     "report",
     "required",
     "resent_by",
+    "resources",
     "response",
     "restored",
     "results",
@@ -2943,6 +3292,7 @@
     "s",
     "savesContactsToPhone",
     "scope",
+    "scopes",
     "second",
     "secret",
     "security",
@@ -2956,11 +3306,15 @@
     "sequence",
     "series",
     "server",
+    "server_sign_in",
     "servers",
+    "setElsewhere",
     "settings",
+    "share",
     "showAs",
     "show_as",
     "shown",
+    "signIn",
     "signInAgain",
     "signature",
     "signatureIsDefault",
@@ -3030,14 +3384,17 @@
     "unsent",
     "unsent_calendars",
     "unsent_contacts",
+    "unsubscribe",
     "until",
     "untrusted",
     "update",
     "upload",
+    "uri",
     "use",
     "useOther",
     "use_jmap",
     "user",
+    "userCode",
     "utc",
     "v",
     "value",

@@ -25,8 +25,8 @@ import (
 
 // statsFirst is the newest message's id at which SQLite's figures are first kept (a new install's
 // first mail), statsGrowth the factor it grows by before they are kept again: a planner that
-// knows the mailbox only as it was plans for that one. A test lowers statsFirst.
-var statsFirst int64 = 1_000
+// knows the mailbox only as it was plans for that one. A test lowers the store's statsFirst.
+const statsFirst int64 = 1_000
 
 const statsGrowth = 2
 
@@ -39,18 +39,18 @@ const fillStatistics = "statistics"
 // the writes of mail look at (grew), and answers the newest message's id.
 func (s *Store) statisticsDue(ctx context.Context) (bool, int64, error) {
 	var newest, kept int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0),
+	if err := s.readDB(ctx).QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0),
 		COALESCE((SELECT at FROM store_fill WHERE step = ?), 0) FROM message`, fillStatistics).Scan(&newest, &kept); err != nil {
 		return false, 0, wrap("statistics", err)
 	}
-	due := nextStatistics(kept)
+	due := s.nextStatistics(kept)
 	s.statsDue.Store(due)
 	return newest >= due, newest, nil
 }
 
 // nextStatistics is the newest message's id at which the figures kept at kept are due again.
-func nextStatistics(kept int64) int64 {
-	return max(statsFirst, min(kept, math.MaxInt64/statsGrowth)*statsGrowth)
+func (s *Store) nextStatistics(kept int64) int64 {
+	return max(s.statsFirst, min(kept, math.MaxInt64/statsGrowth)*statsGrowth)
 }
 
 // statisticsKept notes that the figures were kept with newest the newest message's id.
@@ -61,7 +61,7 @@ func (s *Store) statisticsKept(ctx context.Context, newest int64) error {
 		return err
 	})
 	if err == nil {
-		s.statsDue.Store(nextStatistics(newest))
+		s.statsDue.Store(s.nextStatistics(newest))
 	}
 	return err
 }
@@ -278,7 +278,7 @@ func empty(figure string) bool {
 // gate and written in a group of the upkeep's class of its own; then the connections held are
 // let go, so the next plan with them. An index that cannot be read so keeps the figure it had.
 func (s *Store) keepStatistics(ctx context.Context) error {
-	shapes, err := indexShapes(ctx, s.db)
+	shapes, err := indexShapes(ctx, s.readDB(ctx))
 	if err != nil {
 		return wrap("statistics", err)
 	}
@@ -297,7 +297,7 @@ func (s *Store) keepStatistics(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		figure, err := figures(ctx, s.db, shape)
+		figure, err := figures(ctx, s.readDB(ctx), shape)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -329,10 +329,8 @@ func (s *Store) keepStatistics(ctx context.Context) error {
 // renewConnections lets the idle connections go, so the next ones load what changed beside the
 // schema (SQLite's figures).
 func (s *Store) renewConnections() {
-	s.db.SetMaxIdleConns(0)
-	idle := 2 // database/sql's own
-	if s.pool.Conns > 0 {
-		idle = s.pool.Conns
+	for _, db := range s.readPools() {
+		db.SetMaxIdleConns(0)
 	}
-	s.db.SetMaxIdleConns(idle)
+	s.setIdle()
 }

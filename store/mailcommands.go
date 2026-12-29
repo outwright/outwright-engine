@@ -108,7 +108,7 @@ func (q MailSearch) filters(recipients bool) ([]string, []any) {
 	}
 	if q.Class != "" {
 		// Focused and Other are the Inbox's: mail in another folder is stored Focused unless sorted.
-		sql, args = append(sql, "m.inbox_class = ?", "m.folder IN (SELECT id FROM folder WHERE kind = 'inbox' AND account NOT IN "+leavingAccounts+")"), append(args, string(q.Class))
+		sql, args = append(sql, "m.inbox_class = ?", "m.folder IN (SELECT id FROM folder WHERE kind = 'inbox' AND account NOT IN "+hiddenAccounts+")"), append(args, string(q.Class))
 	}
 	return sql, args
 }
@@ -120,7 +120,7 @@ func (s *Store) ThreadsOf(ctx context.Context, ids []model.MessageID) ([]model.M
 		return nil, nil
 	}
 	// The ids go as one JSON array: however many, never past SQLite's limit on variables.
-	rows, err := s.db.QueryContext(ctx, `SELECT MIN(t.id) AS first FROM message t
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT MIN(t.id) AS first FROM message t
 		JOIN (SELECT DISTINCT account, thread FROM message WHERE id IN (SELECT value FROM json_each(?))) k
 			ON t.account = k.account AND t.thread = k.thread
 		GROUP BY t.account, t.thread, t.folder ORDER BY first`, jsonOf(ids))
@@ -144,7 +144,7 @@ func (s *Store) ThreadsOf(ctx context.Context, ids []model.MessageID) ([]model.M
 // once they are gone, which names the thread there from then on (none for a folder they empty).
 // A removal reads it before it deletes.
 func (s *Store) ThreadsLeaving(ctx context.Context, ids []model.MessageID) ([]model.MessageID, error) {
-	return threadsLeaving(ctx, s.db, ids)
+	return threadsLeaving(ctx, s.readDB(ctx), ids)
 }
 
 // threadsLeaving is ThreadsLeaving read through q, a transaction's or the store's.
@@ -189,14 +189,14 @@ func threadsLeaving(ctx context.Context, q execer, ids []model.MessageID) ([]mod
 func (s *Store) ThreadFirst(ctx context.Context, account model.AccountID, thread model.ThreadID, folder model.FolderID) (model.MessageID, error) {
 	var id sql.NullInt64
 	if folder != 0 {
-		err := s.db.QueryRowContext(ctx, `SELECT MIN(id) FROM message WHERE account = ? AND thread = ? AND folder = ?`,
+		err := s.readDB(ctx).QueryRowContext(ctx, `SELECT MIN(id) FROM message WHERE account = ? AND thread = ? AND folder = ?`,
 			string(account), string(thread), int64(folder)).Scan(&id)
 		if err != nil {
 			return 0, wrap("thread first", err)
 		}
 	}
 	if !id.Valid {
-		err := s.db.QueryRowContext(ctx, `SELECT MIN(id) FROM message WHERE account = ? AND thread = ?`,
+		err := s.readDB(ctx).QueryRowContext(ctx, `SELECT MIN(id) FROM message WHERE account = ? AND thread = ?`,
 			string(account), string(thread)).Scan(&id)
 		if err != nil {
 			return 0, wrap("thread first", err)
@@ -222,7 +222,7 @@ func (s *Store) MessagesByID(ctx context.Context, ids []model.MessageID) ([]List
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+messageColumns+`, 1 FROM message m WHERE m.id IN (SELECT value FROM json_each(?))`,
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT `+messageColumns+`, 1 FROM message m WHERE m.id IN (SELECT value FROM json_each(?))`,
 		jsonOf(ids))
 	if err != nil {
 		return nil, wrap("messages by id", err)
@@ -305,7 +305,7 @@ func (s *Store) MessagesByID(ctx context.Context, ids []model.MessageID) ([]List
 // threadStats hands each message of the account's threads to each, by the thread's index.
 func (s *Store) threadStats(ctx context.Context, account model.AccountID, threads []string,
 	each func(thread model.ThreadID, id model.MessageID, emailID string, folder model.FolderID)) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT m.thread, m.id, m.email_id, m.folder FROM message m
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT m.thread, m.id, m.email_id, m.folder FROM message m
 		WHERE m.account = ? AND m.thread IN (SELECT value FROM json_each(?))`, string(account), jsonOf(threads))
 	if err != nil {
 		return err

@@ -5,7 +5,6 @@ package calendar
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"net/url"
 	"path/filepath"
@@ -289,15 +288,6 @@ func (h *meetHarness) event(id model.EventID) model.CalendarEvent {
 	return model.CalendarEvent{}
 }
 
-func (h *meetHarness) onlyEvent() model.CalendarEvent {
-	h.t.Helper()
-	all := h.events()
-	if len(all) != 1 {
-		h.t.Fatalf("%d events, want 1", len(all))
-	}
-	return all[0]
-}
-
 func (h *meetHarness) pending() int {
 	h.t.Helper()
 	n, err := h.store.PendingEventChangeCount(h.ctx, h.account.ID)
@@ -340,23 +330,6 @@ func subjects(ms []mime.Message) []string {
 	var out []string
 	for _, m := range ms {
 		out = append(out, m.Subject)
-	}
-	return out
-}
-
-// methods are the iTIP methods of the mail sent, "" for one without a calendar part.
-func (h *meetHarness) methods() []string {
-	var out []string
-	for _, m := range h.sent() {
-		method := ""
-		if m.Calendar != nil {
-			if c, err := ical.Read(m.Calendar.Data); err == nil {
-				if p, ok := c.First("METHOD"); ok {
-					method = p.Value
-				}
-			}
-		}
-		out = append(out, method)
 	}
 	return out
 }
@@ -444,20 +417,6 @@ func (h *meetHarness) invitationEvent(uid string) model.EventID {
 	return id
 }
 
-func (h *meetHarness) scheduleTag(id model.EventID) string {
-	h.t.Helper()
-	tag, err := h.store.ScheduleTag(h.ctx, id)
-	h.must(err)
-	return tag
-}
-
-func (h *meetHarness) pendingChanges() []store.PendingEventChange {
-	h.t.Helper()
-	all, err := h.store.PendingEventChanges(h.ctx, h.account.ID)
-	h.must(err)
-	return all
-}
-
 func (h *meetHarness) eventObject(id model.EventID) string {
 	h.t.Helper()
 	data, err := h.store.EventObject(h.ctx, id)
@@ -473,20 +432,6 @@ func (h *meetHarness) series(id model.EventID) model.EventSeries {
 		h.t.Fatalf("no series for %v", id)
 	}
 	return s
-}
-
-func expect(t *testing.T, ok bool, format string, args ...any) {
-	t.Helper()
-	if !ok {
-		t.Errorf(format, args...)
-	}
-}
-
-func equal[T any](t *testing.T, got, want T, what string) {
-	t.Helper()
-	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Errorf("%s: got %v, want %v", what, got, want)
-	}
 }
 
 // iMIPMail is a mail carrying ics as its calendar alternative, as iMIP (RFC 6047) sends it.

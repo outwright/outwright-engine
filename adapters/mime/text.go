@@ -20,12 +20,12 @@ const maxTextRunes = 2 << 20
 // styles, scripts, comments and pictures left out, its blocks as lines and paragraphs (quotes
 // kept), no Markdown marks, white space collapsed and character references read. Nothing in it
 // is fetched or run. A panic or a failure in the converter gives no text.
-func Text(body string) string { return plainText(body, true) }
+func Text(body string) string { return plainText(body, true, maxTextRunes) }
 
 // previewText is Text without what the HTML quotes.
-func previewText(body string) string { return plainText(body, false) }
+func previewText(body string) string { return plainText(body, false, maxTextRunes) }
 
-func plainText(body string, quotes bool) (text string) {
+func plainText(body string, quotes bool, maxRunes int) (text string) {
 	defer func() {
 		if recover() != nil {
 			text = ""
@@ -51,7 +51,7 @@ func plainText(body string, quotes bool) (text string) {
 		conv.Register.RendererFor(cell, converter.TagTypeInline, cellSpaced, converter.PriorityEarly)
 	}
 	conv.Register.PostRenderer(resolveBreaks, converter.PriorityEarly)
-	doc, err := html.Parse(strings.NewReader(prefixRunes(body, maxTextRunes)))
+	doc, err := html.Parse(strings.NewReader(prefixRunes(body, maxRunes)))
 	if err != nil {
 		return ""
 	}
@@ -180,3 +180,6 @@ func resolveBreaks(_ converter.Context, out []byte) []byte {
 	}
 	return []byte(b.String())
 }
+
+// TextWithin is Text reading at most maxRunes characters of body.
+func TextWithin(body string, maxRunes int) string { return plainText(body, true, maxRunes) }

@@ -78,13 +78,6 @@ func twin(t *testing.T, s *Store) *Store {
 	return copied
 }
 
-// The owner's changes to many messages, made together in one EnqueueAll, leave the messages, their
-// conversations, people and copies and the queue as the same changes made one by one do.
-func TestChangesMadeTogetherLeaveWhatOneByOneLeaves(t *testing.T) {
-	t.Parallel()
-	changesMadeTogetherLeaveWhatOneByOneLeaves(t, 40, 50)
-}
-
 // changesMadeTogetherLeaveWhatOneByOneLeaves is TestChangesMadeTogetherLeaveWhatOneByOneLeaves for
 // up to the given number of the owner's changes, chosen by seed.
 func changesMadeTogetherLeaveWhatOneByOneLeaves(t *testing.T, seed uint64, n int) {

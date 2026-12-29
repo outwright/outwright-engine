@@ -5,6 +5,8 @@ package accounts
 
 import (
 	"context"
+	"net/http"
+	"time"
 
 	"github.com/outwright/outwright-engine/model"
 )
@@ -50,4 +52,14 @@ func (j *JMAPSource) Held() int {
 func (s *Service) DAVSoftware(ctx context.Context, a model.Account, service DAVService) string {
 	software, _ := s.davSoftware(ctx, a, service)
 	return software
+}
+
+// SetOAuthAfter sets the timer of OwnOAuth's lookup, for the tests, which fire it by hand.
+func (s *Service) SetOAuthAfter(after func(time.Duration) <-chan time.Time) { s.oauthAfter = after }
+
+// CollectionsExist is whether the account has at least one calendar (CalDAV) or address book
+// (CardDAV) at address, asked with its password; known is false when the server could not be asked.
+func CollectionsExist(ctx context.Context, service DAVService, address string, a model.Account, password model.Secret, h *http.Client) (exist, known bool) {
+	n, err := collections(ctx, service, address, a, password, h)
+	return n > 0, err == nil
 }

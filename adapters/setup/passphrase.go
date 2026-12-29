@@ -4,10 +4,8 @@
 package setup
 
 import (
-	"crypto/rand"
 	_ "embed"
 	"log/slog"
-	"math/big"
 	"slices"
 	"strings"
 	"sync"
@@ -58,48 +56,27 @@ func WordList() ([]string, error) {
 	return slices.Clone(words), err
 }
 
-// PassphraseWords is how many words a passphrase has.
-const PassphraseWords = 6
+// PassphraseWords is how many words a passphrase made for the owner by an older version had: a
+// file made then still opens with them, read as the words they are.
+const PassphraseWords = 8
+
+// oldPassphraseWords is how many words a passphrase made before that had.
+const oldPassphraseWords = 6
 
 // maxPassphraseBytes is the longest passphrase typed; more is no passphrase.
 const maxPassphraseBytes = 1024
 
-// Passphrase protects a setup file: six words from the list, about 77 bits, made for the owner, or
-// any text the owner chose (see CheckStrength). Generating skips the list's four hyphenated words
-// (drop-down, felt-tip, t-shirt, yo-yo), because the hyphen separates the words when typed.
-// Printing it, or logging it with slog, shows none of it; Display is for the screen that shows it
-// and the octets the encryption uses.
+// Passphrase protects a setup file: the owner's own text (see CheckStrength), or eight (or six) words
+// of the list an older version made for a file. Printing it, or logging it with slog, shows none of
+// it; Display is for the octets the encryption uses.
 type Passphrase struct {
 	text  string
-	words []string // the list's words when it is six of them, else nil
-	made  bool     // made by GeneratePassphrase, so random
+	words []string // the list's words when it is eight (or, from an older file, six) of them, else nil
 }
 
-// GeneratePassphrase is a new passphrase from a secure generator.
-func GeneratePassphrase() (Passphrase, error) {
-	words, err := wordList()
-	if err != nil {
-		return Passphrase{}, err
-	}
-	var list []string
-	for _, w := range words {
-		if !strings.Contains(w, "-") {
-			list = append(list, w)
-		}
-	}
-	chosen := make([]string, 0, PassphraseWords)
-	for range PassphraseWords {
-		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(list))))
-		if err != nil {
-			return Passphrase{}, ErrMalformed
-		}
-		chosen = append(chosen, list[n.Int64()])
-	}
-	return Passphrase{text: strings.Join(chosen, "-"), words: chosen, made: true}, nil
-}
-
-// ParsePassphrase reads what the owner typed. Six words of the list are read as the passphrase
-// made for the owner: case, white space and hyphens between them do not matter. Anything else is
+// ParsePassphrase reads what the owner typed. Eight words of the list, or six (a file made before
+// passphrases were eight words), are read as the passphrase made for the owner: case, white space
+// and hyphens between them do not matter. Anything else is
 // the owner's own text, as typed but for the white space around it and its Unicode normalised
 // (NFC), so a keyboard's way of composing a letter does not matter. Nothing, text that is not
 // UTF-8 and more than 1 KiB are no passphrase.
@@ -113,7 +90,7 @@ func ParsePassphrase(typed string) (Passphrase, error) {
 	}
 	if set, err := wordSet(); err == nil {
 		parts := strings.FieldsFunc(strings.ToLower(typed), func(r rune) bool { return unicode.IsSpace(r) || r == '-' })
-		if len(parts) == PassphraseWords && !slices.ContainsFunc(parts, func(w string) bool { return !set[w] }) {
+		if (len(parts) == PassphraseWords || len(parts) == oldPassphraseWords) && !slices.ContainsFunc(parts, func(w string) bool { return !set[w] }) {
 			return Passphrase{text: strings.Join(parts, "-"), words: parts}, nil
 		}
 	}

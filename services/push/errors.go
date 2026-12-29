@@ -6,9 +6,7 @@ package push
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/outwright/outwright-engine/adapters/relay"
 )
@@ -24,6 +22,9 @@ var (
 	ErrMailServer = errors.New("push: mail server unreachable for push")
 	// ErrUnsupported: no push method of this build offers push for the account.
 	ErrUnsupported = errors.New("push: no push for this mail server")
+	// ErrSignIn: the mail server refused the account's password while push was set up. It is
+	// no refusal of push: the owner putting the password right mends it.
+	ErrSignIn = errors.New("push: the mail server refused the sign-in")
 	// ErrJMAP: a JMAP server refused push.
 	ErrJMAP = errors.New("push: JMAP push failed")
 	// ErrServerRefused: the mail server refused to set up push.
@@ -32,10 +33,14 @@ var (
 	ErrNotSetUp = errors.New("push: mail server not set up for push")
 	// ErrUnknownAddress: a push address that is not one of the relay's (pasted, or gone since).
 	ErrUnknownAddress = errors.New("push: not a known push address")
+	// ErrNoRelayAccess: a renewal that needs the relay, for a device not registered there.
+	ErrNoRelayAccess = errors.New("push: the device is not registered at the relay")
+	// ErrHandle: a server-side handle the method cannot read.
+	ErrHandle = errors.New("push: the server-side handle does not read")
 )
 
 // refusals are the failures trying again will not mend.
-var refusals = []error{relay.ErrLimit, relay.ErrAttest, ErrJMAP, ErrNoDeviceToken, ErrUnsupported, ErrServerRefused,
+var refusals = []error{relay.ErrLimit, relay.ErrRefused, ErrJMAP, ErrNoDeviceToken, ErrUnsupported, ErrServerRefused,
 	ErrNotSetUp, ErrUnknownAddress}
 
 // IsRefusal is whether trying again will not mend err: the relay or the mail server said no (a
@@ -51,11 +56,6 @@ func IsRefusal(err error) bool {
 	}
 	return httpStatus(err) >= 400 && httpStatus(err) < 500 && httpStatus(err) != 408
 }
-
-// errAttestHere is App Attest failing on this device (no key, or no assertion now): a relay
-// refusal of the device's attestation as far as a command's code goes, but no word that the relay
-// lost the device, which is kept.
-var errAttestHere = fmt.Errorf("%w on this device", relay.ErrAttest)
 
 // finalRefusals are the answers renewal takes as a lasting no whatever else: the relay's limit, a
 // mail server that refuses push, no method offering it any more, an address the relay no longer
@@ -93,7 +93,7 @@ func isGoneAtRelay(err error) bool {
 
 // The codes a push command fails with, beside the protocol's own, for the app to tell apart.
 const (
-	// CodeNotOffered: this build offers no push (no relay, or no attestation on this system).
+	// CodeNotOffered: this build offers no push (no relay, or no way to prove the app to it).
 	CodeNotOffered = "push_not_offered"
 	// CodeNoDeviceToken: APNs has not given the app a device token yet; tried again shortly.
 	CodeNoDeviceToken = "no_device_token"
@@ -105,6 +105,15 @@ const (
 	CodeNotSetUp = "push_not_set_up"
 	// CodeRefused: the mail server or the relay refused push for good.
 	CodeRefused = "push_refused"
+	// CodeRelayRefused: our relay refused the app: a fault of ours (its token, the relay's
+	// configuration), never the mail server's.
+	CodeRelayRefused = "push_relay_refused"
+	// CodeRelayFailed: our relay answered 5xx or something that is not its protocol: a fault of
+	// ours, tried again with backoff.
+	CodeRelayFailed = "push_relay_failed"
+	// CodeProviderRefused: the mail provider (Microsoft Graph) answered a request of ours with a 400
+	// or a malformed answer: a fault of ours, tried again with backoff.
+	CodeProviderRefused = "push_provider_refused"
 	// CodeUnknownAddress: an address that is not one of the relay's, or one gone since.
 	CodeUnknownAddress = "unknown_address"
 )
@@ -112,6 +121,10 @@ const (
 // Code is the push command code of err; "" for a failure that has none (the command's
 // <name>_failed).
 func Code(err error) string {
+	var faulted *FaultedError
+	if errors.As(err, &faulted) && faulted.Code != "" {
+		return faulted.Code
+	}
 	switch {
 	case errors.Is(err, ErrNoDeviceToken):
 		return CodeNoDeviceToken
@@ -123,87 +136,18 @@ func Code(err error) string {
 		return CodeNotSetUp
 	case errors.Is(err, ErrUnknownAddress):
 		return CodeUnknownAddress
+	case errors.Is(err, relay.ErrRefused):
+		return CodeRelayRefused
+	case httpStatus(err) >= 500 || errors.Is(err, relay.ErrMalformed):
+		return CodeRelayFailed
 	case IsRefusal(err):
 		return CodeRefused
 	}
 	return ""
 }
 
-// maxAttestCode bounds an attester's code.
-const maxAttestCode = 64
-
-// attestCode is the App Attest failure's code at the end of err's text ("attest.<call>.<reason>"
-// in square brackets, the platform's): lower-case letters, digits, '_', '.' and '-' only; "" for
-// none.
-func attestCode(err error) string {
-	if err == nil {
-		return ""
-	}
-	text := strings.TrimRight(err.Error(), " \n")
-	if !strings.HasSuffix(text, "]") {
-		return ""
-	}
-	text = text[:len(text)-1]
-	open := strings.LastIndexByte(text, '[')
-	if open < 0 {
-		return ""
-	}
-	code := text[open+1:]
-	if len(code) > maxAttestCode || !strings.HasPrefix(code, "attest.") {
-		return ""
-	}
-	for _, r := range code {
-		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' && r != '.' && r != '-' {
-			return ""
-		}
-	}
-	return code
-}
-
-// attestReason is the reason of an attester's code (its last part: "invalid_key" of
-// "attest.assert.invalid_key"); "" for none.
-func attestReason(err error) string {
-	code := attestCode(err)
-	return code[strings.LastIndexByte(code, '.')+1:]
-}
-
-// isUnusableKey is an attester's failure that rules the key out, so a fresh key is tried in the
-// same go: an attestation or assertion App Attest refused for any reason that names no wait and
-// no lack of App Attest (Apple's server unavailable, no answer in time, App Attest not offered
-// here). A key the system no longer has, one another install of the app made (the keychain
-// outlives the app), a failure of no kind it names: a fresh key costs one try, and one refused
-// too is a lasting no. Never a failure to find the key (a locked keychain).
-func isUnusableKey(err error) bool {
-	code := attestCode(err)
-	if !strings.HasPrefix(code, "attest.attest.") && !strings.HasPrefix(code, "attest.assert.") {
-		return false
-	}
-	reason := attestReason(err)
-	return reason != "server_unavailable" && reason != "timeout" && reason != "feature_unsupported"
-}
-
-// isRelayAttestRefusal is the relay refusing an attestation or assertion (its 403), not App
-// Attest failing on this device: the attester's failures all carry its code (PhoneAttester's
-// AttestFailure), so one without is the relay's.
-func isRelayAttestRefusal(err error) bool {
-	return errors.Is(err, relay.ErrAttest) && attestCode(err) == ""
-}
-
-// attestFailed is the attester's err as push fails with it, its text (and code) kept: App Attest
-// failing on this device (errAttestHere), but a key it will not use is the relay's device
-// refused (relay.ErrAttest), registered again with a fresh key.
-func attestFailed(err error) error {
-	if isUnusableKey(err) {
-		return fmt.Errorf("%w: %w", relay.ErrAttest, err)
-	}
-	return fmt.Errorf("%w: %w", errAttestHere, err)
-}
-
 // renewCode is the journal's code of a failure renewal met: renew.<cause>.
 func renewCode(err error) string {
-	if code := attestCode(err); code != "" {
-		return "renew." + code
-	}
 	switch {
 	case errors.Is(err, relay.ErrLimit):
 		return "renew.limit"
@@ -211,10 +155,65 @@ func renewCode(err error) string {
 		return "renew.relay." + strconv.Itoa(httpStatus(err))
 	case errors.Is(err, ErrMailServer):
 		return "renew.mail_server"
+	case errors.Is(err, ErrSignIn):
+		return "renew.sign_in"
 	case errors.Is(err, ErrNotSetUp):
 		return "renew.not_set_up"
 	case IsRefusal(err):
 		return "renew.refused"
 	}
 	return "renew.unknown"
+}
+
+// The fault kinds this package reports (protocol.md's fault broadcast).
+const (
+	faultRelayRefused = "push.relay.refused"
+	faultRelayServer  = "push.relay.server"
+)
+
+// relayFault is the fault of ours err is, if it is one: our relay refusing the app, or
+// answering 5xx or what is not its protocol. Never a refused password or the mail server's.
+func relayFault(err error) (kind, detail string, ok bool) {
+	switch {
+	case err == nil:
+		return "", "", false
+	case errors.Is(err, relay.ErrRefused):
+		return faultRelayRefused, "relay refused the app", true
+	case httpStatus(err) >= 500:
+		return faultRelayServer, "relay answered status " + strconv.Itoa(httpStatus(err)), true
+	case errors.Is(err, relay.ErrMalformed):
+		return faultRelayServer, "relay answered something that is not its protocol", true
+	}
+	return "", "", false
+}
+
+// FaultedError is err, a failure of push, found to be a fault of ours by the method that met it
+// (Graph answering a request of ours with a 400, or refusing a permission we did not ask for): Kind
+// and Detail go in the fault broadcast, Code (if any) is the command's code in place of err's.
+// It reads as Err does.
+type FaultedError struct {
+	Kind, Detail, Code string
+	Err                error
+}
+
+// Faulted is err marked as a fault of ours.
+func Faulted(err error, kind, detail, code string) error {
+	return &FaultedError{Kind: kind, Detail: detail, Code: code, Err: err}
+}
+
+func (e *FaultedError) Error() string { return e.Err.Error() }
+
+// Unwrap is the failure itself.
+func (e *FaultedError) Unwrap() error { return e.Err }
+
+// reportFault tells Config.Fault of err when it is a fault of ours (relayFault, FaultedError).
+func (s *Service) reportFault(err error) {
+	var faulted *FaultedError
+	if errors.As(err, &faulted) {
+		s.cfg.Fault.Report(faulted.Kind, faulted.Detail)
+		return
+	}
+	if kind, detail, ok := relayFault(err); ok {
+		s.cfg.Fault.Report(kind, detail)
+	}
 }

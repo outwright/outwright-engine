@@ -120,7 +120,7 @@ var overview = Tool{
 		limitParam,
 	},
 	Uses: []string{"accounts.list", "mail.folders", "calendar.list", "contacts.books",
-		"accounts.get", "accounts.addresses", "accounts.addresses.suggest", "accounts.check", "accounts.provider",
+		"accounts.get", "accounts.addresses", "accounts.addresses.suggest", "accounts.check", "accounts.autoreplies", "accounts.provider",
 		"mail.pending", "calendar.pending", "contacts.pending", "calendar.conflicts", "contacts.conflicts",
 		"openpgp.keys", "openpgp.exposure", "smime.certificates", "smime.roots", "smime.signer",
 		"setup.items", "diagnostics.journal", "diagnostics.export", "about"},
@@ -134,7 +134,8 @@ var overview = Tool{
 			}
 			id := map[string]string{"id": account}
 			return c.gather(ctx, nil, part{key: "details", command: "accounts.get", params: id, optional: false}, part{key: "addresses_used", command: "accounts.addresses", params: id, optional: true},
-				part{key: "addresses_suggested", command: "accounts.addresses.suggest", params: id, optional: true}, part{key: "connection", command: "accounts.check", params: id, optional: true})
+				part{key: "addresses_suggested", command: "accounts.addresses.suggest", params: id, optional: true}, part{key: "connection", command: "accounts.check", params: id, optional: true},
+				part{key: "automatic_replies", command: "accounts.autoreplies", params: map[string]string{"account": account}, optional: true})
 		case partProvider:
 			return c.Answer(ctx, "accounts.provider", c.pick("email"))
 		case partSettings:

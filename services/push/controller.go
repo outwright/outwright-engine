@@ -8,15 +8,17 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/url"
 	"sync"
 	"time"
 
+	"github.com/outwright/outwright-engine/adapters/imap"
 	"github.com/outwright/outwright-engine/adapters/relay"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/platform"
+	"github.com/outwright/outwright-engine/services/accounts"
+	"github.com/outwright/outwright-engine/services/fault"
 	"github.com/outwright/outwright-engine/store"
 )
 
@@ -25,6 +27,9 @@ const (
 	Lifetime = 7 * 24 * time.Hour
 	// RenewEvery is how often at most a push's arrival renews its subscription (RenewIfDue).
 	RenewEvery = 12 * time.Hour
+	// renewBackOff is how long after a failed renewal a push's arrival tries it again, for a
+	// failure that may pass by itself; one that will not (a sign-in refused) waits RenewEvery.
+	renewBackOff = 30 * time.Minute
 	// maxPolls bounds the polls for a held body.
 	maxPolls = 1_000
 	// cleanupWithin is how long undoing what a failed or cancelled step made may take.
@@ -61,8 +66,7 @@ var StandardTiming = Timing{Poll: 2 * time.Second, VerifyWithin: 30 * time.Secon
 
 // Config is what a Service works with.
 type Config struct {
-	Relay  *relay.Client
-	Attest platform.Attester
+	Relay *relay.Client
 	// Store keeps the registrations, the device record and the push marks.
 	Store *store.Store
 	// Secrets keeps the device's secret and the subscriptions' secrets.
@@ -80,6 +84,35 @@ type Config struct {
 	Refresh Refresher
 	// Journal keeps each push's note (Shown) and each failure renewal meets; nil notes nothing.
 	Journal Journal
+	// Behind runs the owner's push work behind the answer (Want, the device's token, an account's
+	// change); nil is a Behind of the service's own, halted at Close.
+	Behind *model.Behind
+	// Told is told each account's push as it changes (the push broadcast); nil tells nobody.
+	Told func(StateChange)
+	// Fault is told a fault of ours (the relay's refusal of the app, the relay failing);
+	// nil tells nobody.
+	Fault *fault.Reporter
+	// after, when set (by tests), takes the place of the verification's timers (its window,
+	// VerifyWithin, and the pause between polls, Poll): time.After.
+	after func(kind verifyWait, d time.Duration) <-chan time.Time
+}
+
+// verifyWait is a kind of wait the verification makes.
+type verifyWait int
+
+const (
+	// waitPoll is the pause between two asks for the verification body.
+	waitPoll verifyWait = iota
+	// waitVerify is the mail server's time to send its verification.
+	waitVerify
+)
+
+// after fires once the verification's wait of kind k, d long, has passed (Config.after).
+func (s *Service) after(k verifyWait, d time.Duration) <-chan time.Time {
+	if s.cfg.after != nil {
+		return s.cfg.after(k, d)
+	}
+	return time.After(d)
 }
 
 // Registration is one account with push on.
@@ -92,6 +125,8 @@ type Registration struct {
 	Handle string
 	// Address is, for an addressed method, the address its sender posts to; nil otherwise.
 	Address *url.URL
+	// CoversFolders is whether the server side wakes the phone for the alerting folders too.
+	CoversFolders bool
 }
 
 // Service switches push on and off per account: it registers the device with the relay once,
@@ -112,11 +147,20 @@ type Service struct {
 	// waits.
 	background sync.WaitGroup
 	closing    bool
-	// stop ends the background work Close waits for (cancel is its end); checking is the accounts
-	// a check started by mail runs for (under mu).
-	stop     context.Context
-	cancel   context.CancelFunc
+	// quit ends at Close: the background work that is not bound to a push's budget ends with it.
+	quit context.Context
+	stop context.CancelFunc
+	// checking is the accounts a check started by mail runs for (under mu).
 	checking map[model.AccountID]bool
+	// unreadable is the subscriptions whose registration did not read and was logged (readable).
+	unreadable sync.Map
+	// wishes is the owner's wishes being carried out (Want), per account (under mu).
+	wishes map[model.AccountID]*wish
+	// awaitingToken is the accounts whose wish for push failed for want of this launch's token,
+	// carried out again when it comes (under mu).
+	awaitingToken map[model.AccountID]model.Account
+	// cut is the wishes a suspension cut short, carried out again at the return (Resume; under mu).
+	cut map[model.AccountID]cutWish
 }
 
 // Close has Received start no more renewals or refreshes and waits for those it started, each
@@ -126,7 +170,7 @@ func (s *Service) Close() {
 	s.mu.Lock()
 	s.closing = true
 	s.mu.Unlock()
-	s.cancel()
+	s.stop()
 	s.background.Wait()
 }
 
@@ -150,22 +194,21 @@ func New(cfg Config) *Service {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.Behind == nil {
+		cfg.Behind = &model.Behind{}
+	}
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
-	stop, cancel := context.WithCancel(context.Background())
-	return &Service{cfg: cfg, tried: map[model.AccountID]string{}, stop: stop, cancel: cancel,
-		checking: map[model.AccountID]bool{}}
+	quit, stop := context.WithCancel(context.Background())
+	return &Service{cfg: cfg, tried: map[model.AccountID]string{}, quit: quit, stop: stop,
+		checking: map[model.AccountID]bool{}, wishes: map[model.AccountID]*wish{},
+		awaitingToken: map[model.AccountID]model.Account{}, cut: map[model.AccountID]cutWish{}}
 }
 
-// acquire waits for the operation running to end, and for the owner's operations waiting; false
-// when ctx ended first. It is for the background's operations.
+// acquire waits for the operation running to end, and for those waiting before it; false when ctx
+// ended first. Only background work takes it: the owner's calls hand theirs behind (later).
 func (s *Service) acquire(ctx context.Context) bool { return s.op.take(ctx) }
-
-// acquireFirst is acquire for an operation of the owner's (a switch, the device's token, an
-// account's change): it goes before the background's operations waiting, and a renewal of every
-// account hands the turn over after the account it is on.
-func (s *Service) acquireFirst(ctx context.Context) bool { return s.op.takeFirst(ctx) }
 
 func (s *Service) release() { s.op.give() }
 
@@ -185,7 +228,7 @@ func (s *Service) RelayBase() *url.URL {
 
 // IsEnabled is whether push is on for the account.
 func (s *Service) IsEnabled(ctx context.Context, account model.AccountID) bool {
-	_, ok := s.registrationOf(ctx, account)
+	_, ok, _ := s.registrationOf(ctx, account)
 	return ok
 }
 
@@ -202,13 +245,19 @@ func (s *Service) SetupGuide(ctx context.Context, a model.Account) *url.URL {
 	return m.SetupGuide(ctx, a)
 }
 
-// Registration is the subscription's registration; false when no account has it.
-func (s *Service) Registration(ctx context.Context, subscriptionID string) (Registration, bool) {
+// Registration is the subscription's registration; false when no account has it, ErrStorage
+// when the store cannot be read.
+func (s *Service) Registration(ctx context.Context, subscriptionID string) (Registration, bool, error) {
 	r, ok, err := s.cfg.Store.PushRegistration(ctx, subscriptionID)
-	if err != nil || !ok {
-		return Registration{}, false
+	if err != nil {
+		s.cfg.Log.Warn("push registration", "error", err)
+		return Registration{}, false, ErrStorage
 	}
-	return asRegistration(r)
+	if !ok {
+		return Registration{}, false, nil
+	}
+	reg, ok := asRegistration(r)
+	return reg, ok, nil
 }
 
 // Secret is the subscription's method secret (JMAP's Web Push keys, raw); false when there is
@@ -225,27 +274,44 @@ func (s *Service) Secret(_ context.Context, subscriptionID string) ([]byte, bool
 	return raw, true, nil
 }
 
-// SetDeviceToken takes the APNs token, from every launch. A registered device whose token changed
-// tells the relay; a failure there is tried again on the next call. A device the relay no longer
-// knows is forgotten, and the next Enable registers it again.
+// SetDeviceToken takes the APNs token, from every launch: it is this launch's token at once, and
+// the relay is told behind the answer. A registered device whose token changed tells the relay; a
+// failure there is tried again on the next call. A device the relay no longer knows is forgotten,
+// and the next Enable registers it again.
 func (s *Service) SetDeviceToken(ctx context.Context, token []byte) {
-	if !s.acquireFirst(ctx) {
-		return
-	}
-	defer s.release()
 	s.mu.Lock()
 	s.token = bytes.Clone(token)
 	s.mu.Unlock()
+	s.later(ctx, s.tellRelayToken)
+	s.wishesAwaitingToken(ctx)
+}
+
+// tellRelayToken tells the relay this launch's token, with push's slot held.
+func (s *Service) tellRelayToken(ctx context.Context) {
+	if !s.acquire(ctx) {
+		return
+	}
+	defer s.release()
+	token := s.currentToken()
 	device, stored, ok, err := s.device(ctx)
-	if err != nil || !ok || bytes.Equal(stored, token) {
+	if err != nil {
+		s.cfg.Log.Warn("push device token", "step", "device", "error", err)
+	}
+	if err != nil || !ok || token == nil || bytes.Equal(stored, token) {
 		return
 	}
 	err = s.retrying(ctx, func() error { return s.cfg.Relay.UpdateToken(ctx, token, device) })
 	switch {
 	case err == nil:
-		_ = s.cfg.Store.SetPushDevice(ctx, store.PushDevice{ID: device.ID, Token: token})
+		if err := s.cfg.Store.SetPushDevice(ctx, store.PushDevice{ID: device.ID, Token: token}); err != nil {
+			s.cfg.Log.Warn("push device token", "step", "store", "error", err.Error())
+		}
 	case isGoneAtRelay(err):
-		_ = s.forgetDevice(ctx)
+		if err := s.forgetDevice(ctx); err != nil {
+			s.cfg.Log.Warn("push device token", "step", "forget", "error", err.Error())
+		}
+	default:
+		s.cfg.Log.Warn("push device token", "step", "relay", "error", err.Error())
 	}
 }
 
@@ -264,17 +330,26 @@ func (s *Service) SetIncluded(ctx context.Context, included bool) (changed bool,
 
 // Enable switches push on: with the account's issued address when there is one (taking over from
 // any other method once its check passes), else with the first method that offers push.
-func (s *Service) Enable(ctx context.Context, a model.Account) error {
-	if !s.acquireFirst(ctx) {
+func (s *Service) Enable(ctx context.Context, a model.Account) (err error) {
+	defer func() { s.reportFault(err) }()
+	if !s.acquire(ctx) {
 		return ctx.Err()
 	}
 	defer s.release()
+	// An account turned off on this device is synced nowhere here: its push waits until it is on.
+	if off, err := s.cfg.Store.IsAccountOff(ctx, a.ID); err != nil {
+		return ErrStorage
+	} else if off {
+		return nil
+	}
 	// The owner's word: a refusal renewal kept no longer holds.
-	_ = s.cfg.Store.ForgetPushRetry(ctx, a.ID)
+	s.forgetRetry(ctx, a.ID)
 	if issued, ok := s.issued(ctx, a.ID); ok {
 		return s.enableIssued(ctx, a, issued)
 	}
-	if _, ok := s.registrationOf(ctx, a.ID); ok {
+	if _, ok, err := s.registrationOf(ctx, a.ID); err != nil {
+		return ErrStorage
+	} else if ok {
 		return nil
 	}
 	// Asked before the token: a server with no push is said at once, with no wait for APNs.
@@ -317,7 +392,9 @@ func (s *Service) enableHeld(ctx context.Context, a model.Account, token []byte,
 		if err := s.startRenewals(ctx, sub.ID); err != nil {
 			return err
 		}
-		if err := s.save(ctx, Registration{Account: a, Relay: sub, Method: m.Kind(), Handle: made}); err != nil {
+		reg := s.folded(ctx, Registration{Account: a, Relay: sub, Method: m.Kind(), Handle: made}, s.access(sub, device))
+		handle = reg.Handle
+		if err := s.save(ctx, reg); err != nil {
 			return err
 		}
 		return s.retrying(ctx, func() error { return s.cfg.Relay.Activate(ctx, sub, device) })
@@ -339,8 +416,9 @@ func (s *Service) enableHeld(ctx context.Context, a model.Account, token []byte,
 
 // Disable removes both subscriptions and everything kept for them. What is kept here goes
 // whatever the servers answer; the first server failure is answered afterwards.
-func (s *Service) Disable(ctx context.Context, account model.AccountID) error {
-	if !s.acquireFirst(ctx) {
+func (s *Service) Disable(ctx context.Context, account model.AccountID) (err error) {
+	defer func() { s.reportFault(err) }()
+	if !s.acquire(ctx) {
 		return ctx.Err()
 	}
 	defer s.release()
@@ -351,8 +429,11 @@ func (s *Service) Disable(ctx context.Context, account model.AccountID) error {
 func (s *Service) disableHeld(ctx context.Context, account model.AccountID) error {
 	s.removeIssuedHeld(ctx, account)
 	// The owner's word: what renewal kept of its failures and refusals is forgotten.
-	_ = s.cfg.Store.ForgetPushRetry(ctx, account)
-	r, ok := s.registrationOf(ctx, account)
+	s.forgetRetry(ctx, account)
+	r, ok, err := s.registrationOf(ctx, account)
+	if err != nil {
+		return ErrStorage
+	}
 	if !ok {
 		return nil
 	}
@@ -394,32 +475,71 @@ func (s *Service) disableHeld(ctx context.Context, account model.AccountID) erro
 	return failure
 }
 
-// AccountChanged takes the account as it is now (its name, its mail server) into its
-// registration, which the notification extension reads. Nothing for one without push.
-func (s *Service) AccountChanged(ctx context.Context, a model.Account) {
-	if !s.acquireFirst(ctx) {
-		return
+// forgetRetry forgets what renewal kept of the account's failures and refusals; a store that
+// will not is logged.
+func (s *Service) forgetRetry(ctx context.Context, account model.AccountID) {
+	if err := s.cfg.Store.ForgetPushRetry(ctx, account); err != nil {
+		s.cfg.Log.Warn("push retry", "account", string(account), "step", "forget", "error", err)
 	}
-	defer s.release()
-	_ = s.cfg.Store.UpdatePushAccount(ctx, a)
 }
 
-// MailboxChanged is the account now signed in to another mailbox (another user name or IMAP host):
-// a subscription made on the old mail server is taken off it and made again on the new one, and
-// every registration takes the account as it is now. Without this launch's device token, or for
-// push through an issued address, the registration only takes the account: the next RenewAll finds
-// the new server without the subscription and makes it there. A failure of the new server is
-// answered, and the next RenewAll tries again.
-func (s *Service) MailboxChanged(ctx context.Context, a model.Account) error {
-	if !s.acquireFirst(ctx) {
-		return ctx.Err()
+// AccountChanged takes the account as it is now (its name, its mail server) into its
+// registration, which the notification extension reads, behind the answer. Nothing for one
+// without push.
+func (s *Service) AccountChanged(ctx context.Context, a model.Account) {
+	s.later(ctx, func(ctx context.Context) {
+		if !s.acquire(ctx) {
+			return
+		}
+		defer s.release()
+		_ = s.cfg.Store.UpdatePushAccount(ctx, s.latest(ctx, a))
+	})
+}
+
+// latest is the account as the store has it when the work behind an answer runs: that work starts
+// in no order, so each takes the owner's last change from the store and never the account it was
+// given; a where the store cannot say.
+func (s *Service) latest(ctx context.Context, a model.Account) model.Account {
+	if n, err := s.cfg.Store.Account(ctx, a.ID); err == nil {
+		return n
+	}
+	return a
+}
+
+// MailboxChanged is the account now signed in to another mailbox (another user name or IMAP host),
+// carried out behind the answer: a subscription made on the old mail server is taken off it and
+// made again on the new one, and every registration takes the account as it is now. Without this
+// launch's device token, or for push through an issued address, the registration only takes the
+// account: the next RenewAll finds the new server without the subscription and makes it there. An
+// account with push is told how it ended (Config.Told); a failure of the new server is tried again
+// by the next RenewAll.
+func (s *Service) MailboxChanged(ctx context.Context, a model.Account) {
+	s.later(ctx, func(ctx context.Context) {
+		had, err := s.mailboxChanged(ctx, a)
+		if !had {
+			return
+		}
+		s.tellResult(a.ID, s.IsEnabled(ctx, a.ID), err)
+	})
+}
+
+// mailboxChanged is MailboxChanged's work, with push's slot held: had is whether the account had
+// push.
+func (s *Service) mailboxChanged(ctx context.Context, a model.Account) (had bool, err error) {
+	if !s.acquire(ctx) {
+		return false, ctx.Err()
 	}
 	defer s.release()
+	a = s.latest(ctx, a)
 	// Other servers: what renewal kept of the old ones' failures and refusals no longer holds.
-	_ = s.cfg.Store.ForgetPushRetry(ctx, a.ID)
+	s.forgetRetry(ctx, a.ID)
 	token := s.currentToken()
+	regs, err := s.registrationsOf(ctx, a.ID)
+	if err != nil {
+		return true, ErrStorage
+	}
 	var failed error
-	for _, r := range s.registrationsOf(ctx, a.ID) {
+	for _, r := range regs {
 		if _, addressed := s.method(r.Method).(AddressedMethod); addressed || token == nil {
 			continue
 		}
@@ -427,7 +547,7 @@ func (s *Service) MailboxChanged(ctx context.Context, a model.Account) error {
 			failed = errors.Join(failed, ErrDeferred)
 		}
 	}
-	return errors.Join(failed, s.cfg.Store.UpdatePushAccount(ctx, a))
+	return len(regs) > 0, errors.Join(failed, s.cfg.Store.UpdatePushAccount(ctx, a))
 }
 
 // ErrDeferred is push that could not be made again now, for a passing reason: it is tried again.
@@ -457,13 +577,11 @@ func (s *Service) RenewAll(ctx context.Context) Renewed {
 	if !s.acquire(ctx) {
 		return Renewed{Deferred: true}
 	}
-	held := true
-	defer func() {
-		if held {
-			s.release()
-		}
-	}()
-	regs := s.registrations(ctx)
+	defer s.release()
+	regs, err := s.registrations(ctx)
+	if err != nil {
+		return Renewed{Deferred: true, RetryAt: s.retryAt(ctx)}
+	}
 	if len(regs) == 0 {
 		return Renewed{Deferred: s.restore(ctx, s.currentToken()), RetryAt: s.retryAt(ctx)}
 	}
@@ -471,20 +589,6 @@ func (s *Service) RenewAll(ctx context.Context) Renewed {
 	device, token := s.checkedDevice(ctx)
 	deferred := token == nil
 	for _, r := range regs {
-		if s.op.ownerWaiting() {
-			// The owner's operation goes first; it may change the device, its token and the
-			// registrations, so the renewal reads them again after it.
-			s.release()
-			if held = s.acquire(ctx); !held {
-				return Renewed{Deferred: true}
-			}
-			var ok bool
-			if r, ok = s.Registration(ctx, r.Relay.ID); !ok {
-				continue
-			}
-			device, token = s.checkedDevice(ctx)
-			deferred = deferred || token == nil
-		}
 		if ctx.Err() != nil {
 			return Renewed{Deferred: true}
 		}
@@ -536,32 +640,80 @@ func (s *Service) checkOne(ctx context.Context, r Registration, device *relay.De
 // whose app is never opened keeps its push.
 func (s *Service) RenewIfDue(ctx context.Context, subscriptionID string) {
 	now := s.cfg.Now()
-	r, ok := s.Registration(ctx, subscriptionID)
-	if !ok {
+	r, ok, err := s.Registration(ctx, subscriptionID)
+	if err != nil || !ok {
 		return
 	}
 	m := s.method(r.Method)
 	if m == nil {
 		return
 	}
-	if claimed, err := s.cfg.Store.ClaimPushRenewal(ctx, subscriptionID, now, RenewEvery); err != nil || !claimed {
+	claimed, err := s.cfg.Store.ClaimPushRenewal(ctx, subscriptionID, now, RenewEvery)
+	if err != nil {
+		s.cfg.Log.Warn("push renewal", "account", string(r.Account.ID), "step", "claim", "error", err)
+	}
+	if err != nil || !claimed {
 		return
 	}
 	var access *RelayAccess
 	if device, _, ok, err := s.device(ctx); err == nil && ok {
 		access = s.access(r.Relay, device)
 	}
-	_ = m.Renew(ctx, r.Handle, r.Account, now.Add(Lifetime), access)
+	renewed, cause := m.Renew(ctx, r.Handle, r.Account, now.Add(Lifetime), access)
+	// What follows is written whatever the push's deadline left: the renewal is over.
+	settle := context.WithoutCancel(ctx)
+	if renewed == Unknown {
+		s.logRenewal(r, cause)
+		s.backOff(settle, r, now, cause)
+	}
 	// Push switched off meanwhile (here or in another process) removed the registration before
 	// its server side, so a renewal that wrote that side again finds it gone and takes it back.
-	if _, still := s.Registration(ctx, subscriptionID); !still {
+	if _, still, err := s.Registration(settle, subscriptionID); err == nil && !still {
 		_ = m.Remove(ctx, r.Handle, r.Account, access)
+		return
+	}
+	// The alerting folders are told again too, as RenewAll tells them: what a method keeps for
+	// them lapses with the subscription (the worker's entry), and a phone only pushes wake renews here.
+	if renewed != Kept || !s.acquire(ctx) {
+		return
+	}
+	defer s.release()
+	// Read again under the lock: an alert switched meanwhile has told the folders and kept its handle.
+	if r, still, err := s.Registration(ctx, subscriptionID); err == nil && still {
+		if told := s.folded(ctx, r, access); told.Handle != r.Handle || told.CoversFolders != r.CoversFolders {
+			_ = s.save(ctx, told)
+		}
 	}
 }
 
+// backOff gives back the claim of a renewal made at now that failed with cause: an arrival
+// renewBackOff on tries again, but a cause that will not pass by itself (lasting) keeps the whole
+// claim, so a refused password is not sent again on each push.
+func (s *Service) backOff(ctx context.Context, r Registration, now time.Time, cause error) {
+	if lasting(cause) {
+		return
+	}
+	err := s.cfg.Store.ReleasePushRenewal(ctx, r.Relay.ID, now, now.Add(renewBackOff-RenewEvery))
+	if err != nil {
+		s.cfg.Log.Warn("push renewal", "account", string(r.Account.ID), "step", "release", "error", err)
+	}
+}
+
+// lasting is whether a renewal's failure will not pass by itself: the sign-in refused or not to be
+// made (the owner mends it), or the device unknown at the relay (the next RenewAll mends it).
+func lasting(cause error) bool {
+	for _, target := range []error{ErrSignIn, ErrNoRelayAccess, accounts.ErrNeedsSignIn, accounts.ErrNoPassword,
+		imap.ErrAuthenticationFailed} {
+		if errors.Is(cause, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // subscribed is a new relay subscription and the device it is on. A stored device the relay
-// refuses (deleted after a bad APNs token, or an App Attest key it does not know) is registered
-// again, once.
+// no longer knows (deleted after a bad APNs token) is registered again, once. A refusal of the
+// app says nothing of the device, which is kept.
 func (s *Service) subscribed(ctx context.Context, token []byte) (relay.Subscription, relay.Device, error) {
 	device, fresh, err := s.registeredDevice(ctx, token)
 	if err != nil {
@@ -571,8 +723,7 @@ func (s *Service) subscribed(ctx context.Context, token []byte) (relay.Subscript
 	if err == nil {
 		return sub, device, nil
 	}
-	// A device the relay refuses is registered again; App Attest failing here is no word on it.
-	if fresh || errors.Is(err, errAttestHere) || !(errors.Is(err, relay.ErrAttest) || isGoneAtRelay(err)) {
+	if fresh || !isGoneAtRelay(err) {
 		return relay.Subscription{}, relay.Device{}, err
 	}
 	// The old device would go on pushing to the token beside the new one: it goes at the relay too.
@@ -591,38 +742,17 @@ func (s *Service) subscribed(ctx context.Context, token []byte) (relay.Subscript
 }
 
 func (s *Service) subscribe(ctx context.Context, device relay.Device) (relay.Subscription, error) {
-	keyID, err := s.cfg.Attest.KeyID(ctx)
-	if err != nil {
-		return relay.Subscription{}, attestFailed(err)
-	}
 	var sub relay.Subscription
-	try := func() error {
-		return s.retrying(ctx, func() error {
-			challenge, err := s.cfg.Relay.Challenge(ctx)
-			if err != nil {
-				return err
-			}
-			assertion, err := s.cfg.Attest.Assert(ctx, keyID, challenge)
-			if err != nil {
-				return attestFailed(err)
-			}
-			sub, err = s.cfg.Relay.Subscribe(ctx, challenge, assertion, device)
-			return err
-		})
-	}
-	// An assertion the relay refuses (a challenge it lost in a restart) is asked again once with a
-	// fresh challenge.
-	err = try()
-	if isRelayAttestRefusal(err) {
-		err = try()
-	}
+	err := s.retrying(ctx, func() error {
+		var err error
+		sub, err = s.cfg.Relay.Subscribe(ctx, device)
+		return err
+	})
 	return sub, err
 }
 
-// registeredDevice is the relay device, registered (with an attestation) the first time; fresh
-// when it was registered just now. A kept key App Attest will not attest (one another install
-// made: the keychain outlives the app), or an attestation the relay refuses (a key it will not
-// take, a challenge it lost), is tried again once with a fresh key and a fresh challenge.
+// registeredDevice is the relay device, registered the first time; fresh when it was registered
+// just now.
 func (s *Service) registeredDevice(ctx context.Context, token []byte) (relay.Device, bool, error) {
 	device, _, ok, err := s.device(ctx)
 	if err != nil {
@@ -631,11 +761,11 @@ func (s *Service) registeredDevice(ctx context.Context, token []byte) (relay.Dev
 	if ok {
 		return device, false, nil
 	}
-	device, err = s.registerDevice(ctx, token)
-	if isUnusableKey(err) || isRelayAttestRefusal(err) {
-		s.cfg.Attest.ForgetKey(ctx)
-		device, err = s.registerDevice(ctx, token)
-	}
+	err = s.retrying(ctx, func() error {
+		var err error
+		device, err = s.cfg.Relay.RegisterDevice(ctx, token, s.cfg.Environment)
+		return err
+	})
 	if err != nil {
 		return relay.Device{}, false, err
 	}
@@ -648,32 +778,11 @@ func (s *Service) registeredDevice(ctx context.Context, token []byte) (relay.Dev
 	return device, true, nil
 }
 
-// registerDevice registers the device at the relay with an attestation of the attester's key.
-func (s *Service) registerDevice(ctx context.Context, token []byte) (relay.Device, error) {
-	keyID, err := s.cfg.Attest.KeyID(ctx)
-	if err != nil {
-		return relay.Device{}, fmt.Errorf("%w: %w", relay.ErrAttest, err)
-	}
-	var device relay.Device
-	err = s.retrying(ctx, func() error {
-		challenge, err := s.cfg.Relay.Challenge(ctx)
-		if err != nil {
-			return err
-		}
-		attestation, err := s.cfg.Attest.Attest(ctx, keyID, challenge)
-		if err != nil {
-			return fmt.Errorf("%w: %w", relay.ErrAttest, err)
-		}
-		device, err = s.cfg.Relay.RegisterDevice(ctx, keyID, attestation, challenge, token, s.cfg.Environment)
-		return err
-	})
-	return device, err
-}
-
 // held asks the relay for the pending body until match takes it. A 429 skips that poll; polling
-// goes on to the deadline.
+// goes on to the deadline, with one last poll once it has passed.
 func (s *Service) held(ctx context.Context, sub relay.Subscription, device relay.Device, match func([]byte) (string, bool)) (string, error) {
-	deadline := time.Now().Add(s.cfg.Timing.VerifyWithin)
+	expired := s.after(waitVerify, s.cfg.Timing.VerifyWithin)
+	last := false
 	for range maxPolls {
 		body, err := s.cfg.Relay.PendingBody(ctx, sub, device)
 		if err != nil && !errors.Is(err, relay.ErrRateLimited) {
@@ -687,11 +796,15 @@ func (s *Service) held(ctx context.Context, sub relay.Subscription, device relay
 				return found, nil
 			}
 		}
-		if !time.Now().Before(deadline) || ctx.Err() != nil {
+		if last || ctx.Err() != nil {
 			break
 		}
-		if err := sleep(ctx, s.cfg.Timing.Poll); err != nil {
-			return "", err
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-expired:
+			last = true
+		case <-s.after(waitPoll, s.cfg.Timing.Poll):
 		}
 	}
 	if ctx.Err() != nil {
@@ -804,7 +917,106 @@ func (s *Service) markOn(ctx context.Context, account model.AccountID) {
 
 // markOffIfNone forgets the account's push mark once no registration of it is left.
 func (s *Service) markOffIfNone(ctx context.Context, account model.AccountID) {
-	if _, ok := s.registrationOf(ctx, account); !ok {
+	if _, ok, err := s.registrationOf(ctx, account); err == nil && !ok {
 		_ = s.cfg.Store.ForgetMark(ctx, account, store.MarkPushes)
 	}
+}
+
+// AlertsChanged tells the account's push the folders whose new mail alerts, as they are now. A
+// method that could not be told keeps what it had; the next renewal tells it again.
+func (s *Service) AlertsChanged(ctx context.Context, account model.AccountID) error {
+	if !s.acquire(ctx) {
+		return ctx.Err()
+	}
+	defer s.release()
+	device, _, ok, err := s.device(ctx)
+	if err != nil {
+		return ErrStorage
+	}
+	regs, err := s.registrationsOf(ctx, account)
+	if err != nil {
+		return ErrStorage
+	}
+	for _, r := range regs {
+		if _, telling := s.method(r.Method).(FolderMethod); !telling {
+			continue
+		}
+		var access *RelayAccess
+		if ok {
+			access = s.access(r.Relay, device)
+		}
+		if told := s.folded(ctx, r, access); told.Handle != r.Handle || told.CoversFolders != r.CoversFolders {
+			if err := s.save(ctx, told); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// TellAlerts is AlertsChanged in the background, so the owner's switch answers at once; it ends
+// within tellLimit, or at Close.
+func (s *Service) TellAlerts(account model.AccountID) {
+	s.beside(func() {
+		ctx, cancel := context.WithTimeout(s.quit, tellLimit)
+		defer cancel()
+		_ = s.AlertsChanged(ctx, account)
+	})
+}
+
+// tellLimit is the longest telling a push method the alerting folders may take.
+const tellLimit = 2 * time.Minute
+
+// CoversFolders is whether the account's push wakes the phone for its alerting folders too: every
+// registration's server side covers them, or needs no telling (it wakes it for every folder).
+func (s *Service) CoversFolders(ctx context.Context, account model.AccountID) bool {
+	regs, err := s.registrationsOf(ctx, account)
+	if err != nil {
+		return false
+	}
+	for _, r := range regs {
+		if _, telling := s.method(r.Method).(FolderMethod); telling && !r.CoversFolders {
+			return false
+		}
+	}
+	return len(regs) > 0
+}
+
+// folded is r after its method, when it is a FolderMethod, was told the account's alerting
+// folders: the handle it answered and whether it covers them. A failure answers r as it was.
+func (s *Service) folded(ctx context.Context, r Registration, access *RelayAccess) Registration {
+	m, ok := s.method(r.Method).(FolderMethod)
+	if !ok {
+		return r
+	}
+	folders, err := s.alerting(ctx, r.Account.ID)
+	if err != nil {
+		return r
+	}
+	next, covered, err := m.SetFolders(ctx, r.Handle, r.Account, folders, access)
+	if err != nil || next == "" {
+		return r
+	}
+	r.Handle, r.CoversFolders = next, covered
+	return r
+}
+
+// alerting is the account's folders besides the Inbox whose new mail alerts.
+func (s *Service) alerting(ctx context.Context, account model.AccountID) ([]model.Folder, error) {
+	ids, err := s.cfg.Store.AlertFolders(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.Folder, 0, len(ids))
+	for _, id := range ids {
+		f, err := s.cfg.Store.Folder(ctx, id)
+		if errors.Is(err, store.ErrNoSuchFolder) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, nil
 }

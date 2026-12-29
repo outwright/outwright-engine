@@ -9,7 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 )
+
+// ruleTime is the longest setting a standing rule may take.
+const ruleTime = 10 * time.Second
 
 // The gate's standing rules for a class of an account.
 const (
@@ -45,7 +49,9 @@ func (s *Store) SetRule(account, class, rule string) error {
 	if !slices.Contains(ruleClasses, class) {
 		return fmt.Errorf("store: class %q has no standing rule", class)
 	}
-	_, err := s.exec(context.Background(), `INSERT INTO gate_rules (account, class, rule) VALUES (?, ?, ?)
+	ctx, cancel := context.WithTimeout(context.Background(), ruleTime)
+	defer cancel()
+	_, err := s.exec(ctx, `INSERT INTO gate_rules (account, class, rule) VALUES (?, ?, ?)
 		ON CONFLICT (account, class) DO UPDATE SET rule = excluded.rule`, account, class, rule)
 	if err != nil {
 		return fmt.Errorf("store: set rule: %w", err)

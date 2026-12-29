@@ -22,11 +22,13 @@ type PendingEventChange struct {
 	ICS        []byte
 	Calendar   model.CalendarID
 	Revision   int
+	// QueuedAt is when the change began to wait (zero for one queued before it was kept).
+	QueuedAt time.Time
 }
 
 // PendingEventChanges is one entry per event of the account with changes not sent yet.
 func (s *Store) PendingEventChanges(ctx context.Context, account model.AccountID) ([]PendingEventChange, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, calendar, href, etag, ics, pending_json, revision FROM event
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT id, calendar, href, etag, ics, pending_json, revision, queued_at FROM event
 		WHERE account = ? AND pending_json IS NOT NULL ORDER BY id LIMIT ?`, string(account), maxRows)
 	if err != nil {
 		return nil, wrap("pending event changes", err)
@@ -36,13 +38,14 @@ func (s *Store) PendingEventChanges(ctx context.Context, account model.AccountID
 	for rows.Next() {
 		var p PendingEventChange
 		var href, etag, pending sql.NullString
-		if err := rows.Scan(&p.Event, &p.Calendar, &href, &etag, &p.ICS, &pending, &p.Revision); err != nil {
+		var queued int64
+		if err := rows.Scan(&p.Event, &p.Calendar, &href, &etag, &p.ICS, &pending, &p.Revision, &queued); err != nil {
 			return nil, wrap("pending event changes", err)
 		}
 		if p.Edits = decodeEdits(pending); len(p.Edits) == 0 {
 			continue
 		}
-		p.Href, p.ETag = href.String, etag.String
+		p.Href, p.ETag, p.QueuedAt = href.String, etag.String, queuedAt(queued)
 		out = append(out, p)
 	}
 	return out, wrap("pending event changes", rows.Err())
@@ -54,7 +57,7 @@ func (s *Store) PendingEventChanges(ctx context.Context, account model.AccountID
 func (s *Store) EventCreateTarget(ctx context.Context, id model.EventID) (string, []byte, bool, error) {
 	var href sql.NullString
 	var ics []byte
-	err := s.db.QueryRowContext(ctx, `SELECT new_href, new_ics FROM event WHERE id = ?`, int64(id)).Scan(&href, &ics)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT new_href, new_ics FROM event WHERE id = ?`, int64(id)).Scan(&href, &ics)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil, false, nil
 	}
@@ -213,12 +216,16 @@ func (s *Store) EventChangeFailed(ctx context.Context, id model.EventID, revisio
 }
 
 // EventChangeAttempted: the server could not take the change that is revision this time (its
-// own trouble, not the connection's). It counts the try, at most once per gap (and when the clock
+// own trouble, not the connection's), with code (kept as the change's last, for the support
+// report). It counts the try, at most once per gap (and when the clock
 // went back), and gives how many there have been: however often the queue runs, a change the server
 // keeps refusing fails only after its tries' time.
-func (s *Store) EventChangeAttempted(ctx context.Context, id model.EventID, revision int, now time.Time, gap time.Duration) (int, error) {
+func (s *Store) EventChangeAttempted(ctx context.Context, id model.EventID, revision int, code string, now time.Time, gap time.Duration) (int, error) {
 	var n int
 	err := s.write(ctx, "event change attempted", func(tx execer) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE event SET code = ? WHERE id = ? AND revision = ?`, code, int64(id), revision); err != nil {
+			return err
+		}
 		at := now.Unix()
 		res, err := tx.ExecContext(ctx, `UPDATE event SET attempts = attempts + 1 WHERE id = ? AND revision = ? AND (attempts = 0 OR
 			NOT EXISTS (SELECT 1 FROM event_try t WHERE t.event = event.id AND ? - t.counted_at < ? AND ? >= t.counted_at))`,
@@ -312,11 +319,13 @@ type PendingContactChange struct {
 	VCard      []byte
 	Book       model.AddressBookID
 	Revision   int
+	// QueuedAt is when the change began to wait (zero for one queued before it was kept).
+	QueuedAt time.Time
 }
 
 // PendingContactChanges is the account's contacts with a change not sent yet.
 func (s *Store) PendingContactChanges(ctx context.Context, account model.AccountID) ([]PendingContactChange, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, address_book, href, etag, vcard, pending_change, revision FROM contact
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT id, address_book, href, etag, vcard, pending_change, revision, queued_at FROM contact
 		WHERE account = ? AND pending_change IS NOT NULL ORDER BY id LIMIT ?`, string(account), maxRows)
 	if err != nil {
 		return nil, wrap("pending contact changes", err)
@@ -327,7 +336,8 @@ func (s *Store) PendingContactChanges(ctx context.Context, account model.Account
 		var p PendingContactChange
 		var href, etag sql.NullString
 		var change string
-		if err := rows.Scan(&p.Contact, &p.Book, &href, &etag, &p.VCard, &change, &p.Revision); err != nil {
+		var queued int64
+		if err := rows.Scan(&p.Contact, &p.Book, &href, &etag, &p.VCard, &change, &p.Revision, &queued); err != nil {
 			return nil, wrap("pending contact changes", err)
 		}
 		switch p.Change = model.ContactChange(change); p.Change {
@@ -335,7 +345,7 @@ func (s *Store) PendingContactChanges(ctx context.Context, account model.Account
 		default:
 			continue
 		}
-		p.Href, p.ETag = href.String, etag.String
+		p.Href, p.ETag, p.QueuedAt = href.String, etag.String, queuedAt(queued)
 		out = append(out, p)
 	}
 	return out, wrap("pending contact changes", rows.Err())
@@ -346,7 +356,7 @@ func (s *Store) PendingContactChanges(ctx context.Context, account model.Account
 func (s *Store) ContactCreateTarget(ctx context.Context, id model.ContactID) (string, []byte, bool, error) {
 	var href sql.NullString
 	var card []byte
-	err := s.db.QueryRowContext(ctx, `SELECT new_href, new_card FROM contact WHERE id = ?`, int64(id)).Scan(&href, &card)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT new_href, new_card FROM contact WHERE id = ?`, int64(id)).Scan(&href, &card)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil, false, nil
 	}
@@ -469,11 +479,14 @@ func (s *Store) ContactChangeFailed(ctx context.Context, id model.ContactID, rev
 	return wrap("contact change failed", err)
 }
 
-// ContactChangeAttempted counts a try the server could not take this time, at most once per gap
+// ContactChangeAttempted keeps code as the change's last and counts a try the server could not take this time, at most once per gap
 // (and when the clock went back), and gives how many there have been.
-func (s *Store) ContactChangeAttempted(ctx context.Context, id model.ContactID, revision int, now time.Time, gap time.Duration) (int, error) {
+func (s *Store) ContactChangeAttempted(ctx context.Context, id model.ContactID, revision int, code string, now time.Time, gap time.Duration) (int, error) {
 	var n int
 	err := s.write(ctx, "contact change attempted", func(tx execer) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE contact SET code = ? WHERE id = ? AND revision = ?`, code, int64(id), revision); err != nil {
+			return err
+		}
 		at := now.Unix()
 		res, err := tx.ExecContext(ctx, `UPDATE contact SET attempts = attempts + 1 WHERE id = ? AND revision = ? AND (attempts = 0 OR
 			NOT EXISTS (SELECT 1 FROM contact_try t WHERE t.contact = contact.id AND ? - t.counted_at < ? AND ? >= t.counted_at))`,
@@ -541,7 +554,7 @@ func (s *Store) EventConflicts(ctx context.Context) ([]model.EventID, error) {
 // one (or one that cannot be read).
 func (s *Store) HeldEventConflict(ctx context.Context, id model.EventID) ([]model.EventEdit, error) {
 	var held sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT conflict_json FROM event WHERE id = ?`, int64(id)).Scan(&held)
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT conflict_json FROM event WHERE id = ?`, int64(id)).Scan(&held)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNoSuchEvent
 	}
@@ -558,7 +571,7 @@ func (s *Store) ContactConflicts(ctx context.Context) ([]model.ContactID, error)
 }
 
 func conflictIDs[ID ~int64](ctx context.Context, s *Store, what, query string) ([]ID, error) {
-	rows, err := s.db.QueryContext(ctx, query, maxRows)
+	rows, err := s.readDB(ctx).QueryContext(ctx, query, maxRows)
 	if err != nil {
 		return nil, wrap(what, err)
 	}

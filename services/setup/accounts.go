@@ -5,6 +5,7 @@ package setup
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"strings"
@@ -54,8 +55,10 @@ type AccountsConfig struct {
 	Title string
 }
 
-// AccountsPart carries the accounts, each with its password or OAuth refresh token. A refresh
-// token records the client id it was issued to: a build that signs in with another one drops it
+// AccountsPart carries the accounts, each with its password or OAuth refresh token, except an
+// own-server OAuth account's, which is the device's alone, and in a direct move, which carries no
+// token at all. A refresh token records the client id
+// it was issued to: a build that signs in with another one drops it
 // and asks the owner to sign in again. A refresh token rotates on renewal, so another one here
 // than the file's tells nothing: an OAuth account differs only when this device's sign-in is
 // refused.
@@ -107,7 +110,11 @@ func (p *AccountsPart) Export(ctx context.Context) ([]byte, error) {
 		if err != nil {
 			return nil, adapter.ErrUnavailable
 		}
-		if ok && !secret.IsZero() {
+		// An own server's refresh token is this device's alone (draft-ietf-mailmaint-oauth-public):
+		// the receiving device signs in once.
+		// Nor is any sign-in token moved directly: the receiving device signs in itself.
+		moved := a.Auth == model.AuthOAuth && ctx.Value(forMoveKey{}) != nil
+		if ok && !secret.IsZero() && !accounts.UsesOAuthBearer(a) && !moved {
 			value := secret.Reveal()
 			if a.Auth == model.AuthOAuth {
 				e.RefreshToken = &value
@@ -356,11 +363,14 @@ func refusesSignIn(err error) bool {
 // came along (the owner signs in again); an error for an entry not to be added.
 func (p *AccountsPart) usableSecret(e entry) (string, error) {
 	var secret string
-	if e.account.Auth == model.AuthOAuth {
+	switch {
+	case accounts.UsesOAuthBearer(e.account):
+		// An own server's refresh token never comes from another device.
+	case e.account.Auth == model.AuthOAuth:
 		if ours := p.clientID(e.account.Provider); ours != "" && e.clientID == ours {
 			secret = e.refreshToken
 		}
-	} else {
+	default:
 		secret = e.password
 	}
 	if strings.TrimSpace(e.account.Email) == "" || len(secret) > MaxSecretLength {
@@ -451,4 +461,14 @@ func (s *sortPlace) next() int {
 		return math.MaxInt
 	}
 	return s.last + 1
+}
+
+// Merge is local with the accounts of remote that keepRemote names (by address, lower-cased) and
+// local lacks, each entry as remote has it. Both contents are hostile; an entry of remote without
+// an address is left out.
+func (p *AccountsPart) Merge(local, remote []byte, keepRemote func(item string) bool) ([]byte, error) {
+	return mergeList(local, remote, "accounts", func(raw json.RawMessage) (string, bool) {
+		address := addressOf(raw)
+		return strings.ToLower(address), IsPartAddress(address)
+	}, keepRemote)
 }

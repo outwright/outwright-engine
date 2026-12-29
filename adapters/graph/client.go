@@ -56,6 +56,50 @@ type Client struct {
 	// uploadAllowed is whether an upload session's URL may be sent to; nil is microsoftUpload
 	// (tests allow loopback).
 	uploadAllowed func(u *url.URL) bool
+	// Account is the account (its id) the client is for, named with its server's asks to wait;
+	// "" for none.
+	Account string
+	// MaxPages is the most pages one listing is followed over; zero is maxPages.
+	MaxPages int
+	// Limits are the other bounds on what is read and sent; a zero field is the usual one. Only
+	// tests set them, to cross a bound with little data.
+	Limits Limits
+}
+
+// Limits are bounds a client keeps: an answer's size, a listing's size in all, the mail folders
+// read, and the size past which an attachment goes by an upload session and the size of each
+// piece of one.
+type Limits struct {
+	Answer, Listing, Folders, UploadThreshold, UploadChunk int
+}
+
+// limits is c.Limits with each zero field the usual bound.
+func (c *Client) limits() Limits {
+	l := c.Limits
+	if l.Answer <= 0 {
+		l.Answer = maxAnswer
+	}
+	if l.Listing <= 0 {
+		l.Listing = maxListing
+	}
+	if l.Folders <= 0 {
+		l.Folders = maxMailFolders
+	}
+	if l.UploadThreshold <= 0 {
+		l.UploadThreshold = uploadThreshold
+	}
+	if l.UploadChunk <= 0 {
+		l.UploadChunk = uploadChunk
+	}
+	return l
+}
+
+// named is ctx naming the client's account (retry.WithAccount), for its server's asks to wait.
+func (c *Client) named(ctx context.Context) context.Context {
+	if c.Account == "" || retry.AccountOf(ctx) != "" {
+		return ctx
+	}
+	return retry.WithAccount(ctx, c.Account)
 }
 
 var defaultHTTP = sync.OnceValue(func() *http.Client { return NewHTTPClient(lineconn.Options{}) })
@@ -141,7 +185,7 @@ func (c *Client) send(ctx context.Context, method string, u *url.URL, r request)
 		return nil, err
 	}
 	if r.limit <= 0 {
-		r.limit = maxAnswer
+		r.limit = c.limits().Answer
 	}
 	if r.accept == "" {
 		r.accept = "application/json"
@@ -155,7 +199,7 @@ func (c *Client) send(ctx context.Context, method string, u *url.URL, r request)
 		if err != nil {
 			return nil, &Error{Kind: KindToken, Err: err}
 		}
-		req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(r.body))
+		req, err := http.NewRequestWithContext(c.named(ctx), method, u.String(), bytes.NewReader(r.body))
 		if err != nil {
 			return nil, fail(KindMalformed)
 		}
@@ -247,19 +291,27 @@ func (c *Client) check(u *url.URL) error {
 	return nil
 }
 
+// pageLimit is the pages one listing is followed over.
+func (c *Client) pageLimit() int {
+	if c.MaxPages > 0 {
+		return c.MaxPages
+	}
+	return maxPages
+}
+
 // pages is every page of a listing, following @odata.nextLink on the same host.
 func (c *Client) pages(ctx context.Context, first *url.URL, prefer string) ([][]byte, error) {
 	next := first
 	seen := map[string]bool{first.String(): true}
 	var pages [][]byte
 	total := 0
-	for range maxPages {
+	for range c.pageLimit() {
 		data, err := c.send(ctx, http.MethodGet, next, request{prefer: prefer})
 		if err != nil {
 			return nil, err
 		}
 		total += len(data)
-		if total > maxListing {
+		if total > c.limits().Listing {
 			return nil, fail(KindTooLarge)
 		}
 		pages = append(pages, data)
@@ -344,4 +396,18 @@ func isReachable(u string) bool {
 		return httpx.IsLoopback(parsed.Hostname())
 	}
 	return false
+}
+
+// Pace waits for the place of a paced ctx's requests on Graph, by the account's token
+// (httpx.Pace).
+func (c *Client) Pace(ctx context.Context) error {
+	if !retry.IsPaced(ctx) {
+		return nil
+	}
+	bearer, err := c.token(ctx)
+	if err != nil {
+		// The call that follows meets it and says so.
+		return nil
+	}
+	return httpx.Pace(ctx, c.http(), c.base, "Bearer "+lineconn.Clean(bearer.Reveal()))
 }

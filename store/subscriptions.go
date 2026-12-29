@@ -55,7 +55,7 @@ func (s *Store) AddFeedSubscription(ctx context.Context, key, host, name string,
 
 // Subscriptions is the subscribed calendars, by name.
 func (s *Store) Subscriptions(ctx context.Context) ([]model.CalendarSubscription, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+calendarColumns+`, s.key, s.host, s.fetched_at, s.failure, s.name_from_feed
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT `+calendarColumns+`, s.key, s.host, s.fetched_at, s.failure, s.name_from_feed
 		FROM calendar_subscription s JOIN calendar c ON c.id = s.calendar ORDER BY c.name, c.id LIMIT ?`, maxSubscriptions)
 	if err != nil {
 		return nil, wrap("subscriptions", err)
@@ -97,7 +97,7 @@ func knownFailure(text string) model.SubscriptionFailure {
 // SubscriptionValidators is what the subscription's last answer gave.
 func (s *Store) SubscriptionValidators(ctx context.Context, cal model.CalendarID) (SubscriptionValidators, error) {
 	var etag, modified, hash sql.NullString
-	err := s.db.QueryRowContext(ctx, `SELECT etag, last_modified, body_hash FROM calendar_subscription WHERE calendar = ?`, int64(cal)).
+	err := s.readDB(ctx).QueryRowContext(ctx, `SELECT etag, last_modified, body_hash FROM calendar_subscription WHERE calendar = ?`, int64(cal)).
 		Scan(&etag, &modified, &hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SubscriptionValidators{}, nil

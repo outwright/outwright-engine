@@ -10,844 +10,532 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
-	adapter "github.com/outwright/outwright-engine/adapters/setup"
+	"github.com/outwright/outwright-engine/adapters/graph"
+	"github.com/outwright/outwright-engine/adapters/imap"
+	"github.com/outwright/outwright-engine/adapters/smtp"
+	"github.com/outwright/outwright-engine/fakes/wait"
 	"github.com/outwright/outwright-engine/model"
+	"github.com/outwright/outwright-engine/platform/fake"
 	"github.com/outwright/outwright-engine/services/accounts"
-	"github.com/outwright/outwright-engine/services/calendar"
 )
 
-// futurePart is a part only a later build has: it exports, and nothing reads it here.
-type futurePart struct{}
+// Where the other device's setup differs from this one, each difference is asked once, the
+// answer is remembered until either side changes, and nothing is added when the run is cancelled.
+func TestExchangeAsksAndRemembers(t *testing.T) {
+	ctx := context.Background()
+	s := newAccountsSender(t)
+	content := s.content(t, "client-a")
+	pat := "password:pat@example.org"
 
-func (futurePart) Name() string                                     { return "future" }
-func (futurePart) Title() string                                    { return "Future things" }
-func (futurePart) Version() int                                     { return 1 }
-func (futurePart) Export(context.Context) ([]byte, error)           { return []byte(`{"keys":[1,2]}`), nil }
-func (futurePart) Summary([]byte) ([]Item, error)                   { return nil, nil }
-func (futurePart) Items(context.Context) []Item                     { return nil }
-func (futurePart) Differences(context.Context, []byte) []Difference { return nil }
-func (futurePart) Import(context.Context, []byte, int, Choices) Report {
-	return Report{}
-}
-
-// brokenPart is a part this build reads, whose content it cannot read.
-type brokenPart struct{ t *testing.T }
-
-func (brokenPart) Name() string                                     { return "broken" }
-func (brokenPart) Title() string                                    { return "Broken things" }
-func (brokenPart) Version() int                                     { return 1 }
-func (brokenPart) Export(context.Context) ([]byte, error)           { return []byte(`{}`), nil }
-func (brokenPart) Summary([]byte) ([]Item, error)                   { return nil, adapter.ErrMalformed }
-func (brokenPart) Items(context.Context) []Item                     { return nil }
-func (brokenPart) Differences(context.Context, []byte) []Difference { return nil }
-func (b brokenPart) Import(context.Context, []byte, int, Choices) Report {
-	b.t.Error("an unreadable part is never imported")
-	return Report{}
-}
-
-// renamedPart is another part's export under a name of its own.
-type renamedPart struct {
-	Part
-	name string
-}
-
-func (r renamedPart) Name() string  { return r.name }
-func (r renamedPart) Title() string { return r.name }
-
-// recordingPart logs the order it is imported in.
-type recordingPart struct {
-	name string
-	log  *orderLog
-}
-
-type orderLog struct {
-	mu    sync.Mutex
-	names []string
-}
-
-func (r recordingPart) Name() string                                   { return r.name }
-func (r recordingPart) Title() string                                  { return r.name }
-func (recordingPart) Version() int                                     { return 1 }
-func (recordingPart) Export(context.Context) ([]byte, error)           { return []byte(`{}`), nil }
-func (recordingPart) Summary([]byte) ([]Item, error)                   { return nil, nil }
-func (recordingPart) Items(context.Context) []Item                     { return nil }
-func (recordingPart) Differences(context.Context, []byte) []Difference { return nil }
-func (r recordingPart) Import(context.Context, []byte, int, Choices) Report {
-	r.log.mu.Lock()
-	defer r.log.mu.Unlock()
-	r.log.names = append(r.log.names, r.name)
-	return Report{}
-}
-
-func passphrase(t testing.TB) adapter.Passphrase {
-	t.Helper()
-	p, err := adapter.GeneratePassphrase()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
-func makeFile(t testing.TB, e *Exchange, p adapter.Passphrase) []byte {
-	t.Helper()
-	file, _, err := e.Export(context.Background(), p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return file
-}
-
-func previewFile(t testing.TB, e *Exchange, file []byte, p adapter.Passphrase) Preview {
-	t.Helper()
-	preview, err := e.PreviewFile(context.Background(), file, p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return preview
-}
-
-func restore(e *Exchange, p Preview, replacing []Difference, leavingOff ...string) Report {
-	return e.Restore(context.Background(), p, replacing, leavingOff)
-}
-
-func partNames(p Preview) []string {
-	out := []string{}
-	for _, items := range p.Items {
-		out = append(out, items.Name)
-	}
-	return out
-}
-
-func TestSubscriptionsMoveWithTheirAddresses(t *testing.T) {
-	pass := passphrase(t)
-	file := makeFile(t, sender(t).exchange(), pass)
-	here := newDevice(t)
-
-	r := restore(here.exchange(), previewFile(t, here.exchange(), file, pass), nil)
-
-	if !slices.Contains(r.Added, calendarItem("Holidays")) {
-		t.Errorf("report %+v", r)
-	}
-	held := subscriptionsOf(t, here)
-	if len(held) != 1 || held[0].Calendar.Name != "Holidays" || held[0].Host != "cal.example.org" ||
-		held[0].Calendar.Color != 0x2E9E6B {
-		t.Fatalf("held %+v", held)
-	}
-	if v := secretOf(t, here.secrets, calendar.SubscriptionKey(held[0].Key)); v != holidaysAddress {
-		t.Errorf("address %q", v)
-	}
-}
-
-func TestACalendarAlreadyHereIsSkipped(t *testing.T) {
-	pass := passphrase(t)
-	d := sender(t)
-	file := makeFile(t, d.exchange(), pass)
-
-	r := restore(d.exchange(), previewFile(t, d.exchange(), file, pass), nil)
-
-	if len(r.Added) != 0 || len(r.Skipped) == 0 {
-		t.Errorf("report %+v", r)
-	}
-	for _, s := range r.Skipped {
-		if s.Reason != AlreadyHere {
-			t.Errorf("skip %+v", s)
+	if !t.Run("a different password is a difference, a missing one is filled in, the same one or a token another client made is none", func(t *testing.T) {
+		here := newDevice(t)
+		mustSave(t, here.store, s.password)
+		mustSave(t, here.store, s.oauth)
+		mustSet(t, here.secrets, accounts.PasswordKey(s.password.ID), "chosen here")
+		mustSet(t, here.secrets, accounts.RefreshKey(s.oauth.ID), "refresh-1")
+		ds := receiver(here.store, here.secrets, receiverOptions{}).Differences(ctx, content)
+		if len(ds) != 1 || ds[0].Kind != DifferenceAccountSecret || ds[0].Label != "pat@example.org" || ds[0].ID != pat || ds[0].Here != "" || ds[0].There != "" {
+			t.Fatalf("differences %+v", ds)
 		}
-	}
-	if n := len(subscriptionsOf(t, d)); n != 1 {
-		t.Errorf("%d calendars", n)
-	}
-}
-
-func TestAnUnknownPartIsListedNotMoved(t *testing.T) {
-	pass := passphrase(t)
-	file := makeFile(t, sender(t).exchange(futurePart{}), pass)
-	here := newDevice(t)
-
-	preview := previewFile(t, here.exchange(), file, pass)
-	// Shown by the title its writer gave it.
-	if !reflect.DeepEqual(preview.NotInThisBuild, []string{"Future things"}) ||
-		!reflect.DeepEqual(partNames(preview), []string{"accounts", "subscriptions"}) {
-		t.Errorf("preview %+v", preview)
-	}
-	r := restore(here.exchange(), preview, nil)
-	if !reflect.DeepEqual(r.Skipped, []Skip{{Item: Item{Kind: ItemPart, Label: "Future things"}, Reason: NotInThisBuild}}) {
-		t.Errorf("report %+v", r)
-	}
-	if got := emails(accountsOf(t, here.store)); !reflect.DeepEqual(got, []string{"pat@example.org"}) {
-		t.Errorf("accounts %v", got)
-	}
-	if n := len(subscriptionsOf(t, here)); n != 1 {
-		t.Errorf("%d calendars", n)
-	}
-}
-
-// Files made before settings stopped coming along hold a settings part: it is passed over, never
-// shown as left out.
-func TestARetiredSettingsPartIsSkippedSilently(t *testing.T) {
-	b := exportBundle(t, sender(t).exchange())
-	b.Parts["settings"] = adapter.Part{Version: 1, Title: "Settings", Content: []byte(`{"values":{"focusedInbox":true}}`)}
-	here := newDevice(t)
-
-	preview := here.exchange().Preview(context.Background(), b)
-	if len(preview.NotInThisBuild) != 0 || len(preview.Unreadable) != 0 {
-		t.Errorf("preview %+v", preview)
-	}
-	r := restore(here.exchange(), preview, nil)
-	for _, s := range r.Skipped {
-		if s.Item.Kind == ItemPart {
-			t.Errorf("skip %+v", s)
+		for _, text := range []string{fmt.Sprint(ds), fmt.Sprintf("%+v", ds), fmt.Sprintf("%#v", ds)} {
+			if strings.Contains(text, "hunter2") || strings.Contains(text, "chosen here") {
+				t.Errorf("a secret in %s", text)
+			}
 		}
-	}
-	if got := emails(accountsOf(t, here.store)); !reflect.DeepEqual(got, []string{"pat@example.org"}) {
-		t.Errorf("accounts %v", got)
-	}
-}
-
-func TestAnExportedBundleHoldsEveryPart(t *testing.T) {
-	b, items, err := sender(t).exchange(futurePart{}).ExportBundle(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for name := range b.Parts {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	if !reflect.DeepEqual(names, []string{"accounts", "future", "subscriptions"}) || b.Device != "Test phone" ||
-		b.Parts["future"].Title != "Future things" || b.Version != adapter.BundleVersion {
-		t.Errorf("bundle %+v", b)
-	}
-	if !slices.Contains(items, accountItem("pat@example.org")) || !slices.Contains(items, calendarItem("Holidays")) {
-		t.Errorf("items %+v", items)
-	}
-}
-
-func TestThePreviewOfABundleIsThePreviewOfItsFile(t *testing.T) {
-	pass := passphrase(t)
-	file := makeFile(t, sender(t).exchange(futurePart{}), pass)
-	e := newDevice(t).exchange()
-
-	b, err := adapter.ReadBundle(file, pass)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a, f := e.Preview(context.Background(), b), previewFile(t, e, file, pass); !reflect.DeepEqual(a, f) {
-		t.Errorf("bundle %+v\nfile %+v", a, f)
-	}
-}
-
-func TestACorruptFileRestoresNothing(t *testing.T) {
-	pass := passphrase(t)
-	file := makeFile(t, sender(t).exchange(), pass)
-	here := newDevice(t)
-	file[len(file)/2] ^= 0x01
-
-	if _, err := here.exchange().PreviewFile(context.Background(), file, pass); err == nil {
-		t.Error("a corrupt file opened")
-	}
-	if len(accountsOf(t, here.store)) != 0 || len(subscriptionsOf(t, here)) != 0 {
-		t.Error("something was added")
-	}
-}
-
-func TestAccountsAreRestoredFirst(t *testing.T) {
-	log := &orderLog{}
-	r := &Registry{}
-	for _, name := range []string{"b", "accounts", "a"} {
-		r.Register(recordingPart{name: name, log: log})
-	}
-	e := &Exchange{Parts: r, Device: "Test phone", Parameters: quick}
-	pass := passphrase(t)
-
-	_ = restore(e, previewFile(t, e, makeFile(t, e, pass), pass), nil)
-
-	if !reflect.DeepEqual(log.names, []string{"accounts", "a", "b"}) {
-		t.Errorf("order %v", log.names)
-	}
-}
-
-// One part that cannot be read is listed as such; the others are restored.
-func TestAPartThatCannotBeReadDoesNotStopTheOthers(t *testing.T) {
-	pass := passphrase(t)
-	file := makeFile(t, sender(t).exchange(renamedPart{Part: futurePart{}, name: "broken"}), pass)
-	here := newDevice(t)
-	e := here.exchange(brokenPart{t: t})
-
-	preview := previewFile(t, e, file, pass)
-	if !reflect.DeepEqual(preview.Unreadable, []string{"Broken things"}) ||
-		!reflect.DeepEqual(partNames(preview), []string{"accounts", "subscriptions"}) {
-		t.Errorf("preview %+v", preview)
-	}
-	r := restore(e, preview, nil)
-	if !reflect.DeepEqual(r.Skipped, []Skip{{Item: Item{Kind: ItemPart, Label: "Broken things"}, Reason: Failed}}) {
-		t.Errorf("report %+v", r)
-	}
-	if n := len(accountsOf(t, here.store)); n != 1 {
-		t.Errorf("%d accounts", n)
-	}
-}
-
-// A part with neither a title nor a name fit to show is listed with an empty title, for the
-// screens to name.
-func TestAPartWithNothingFitToShowIsListedWithoutATitle(t *testing.T) {
-	pass := passphrase(t)
-	file := makeFile(t, sender(t).exchange(renamedPart{Part: futurePart{}, name: "odd‮"}), pass)
-	here := newDevice(t)
-
-	preview := previewFile(t, here.exchange(), file, pass)
-	if !reflect.DeepEqual(preview.NotInThisBuild, []string{""}) {
-		t.Errorf("preview %+v", preview.NotInThisBuild)
-	}
-	r := restore(here.exchange(), preview, nil)
-	if !reflect.DeepEqual(r.Skipped, []Skip{{Item: Item{Kind: ItemPart, Label: ""}, Reason: NotInThisBuild}}) {
-		t.Errorf("report %+v", r)
-	}
-}
-
-// A device restored from a backup: its store came back, its secret store did not. The file fills
-// in the secrets and leaves the rest as the device has it.
-func TestADeviceWithRowsButNoSecretsGetsTheSecretsFilledIn(t *testing.T) {
-	pass := passphrase(t)
-	original := sender(t)
-	file := makeFile(t, original.exchange(), pass)
-	restored := newDevice(t)
-	for _, a := range accountsOf(t, original.store) {
-		mustSave(t, restored.store, a)
-	}
-	for _, s := range subscriptionsOf(t, original) {
-		addSubscription(t, restored, s.Key, "Renamed here", s.Calendar.Color, "")
+		other := newAccountsSender(t)
+		for _, c := range []struct {
+			password string
+			want     bool
+		}{{"hunter2", false}, {"hunter3", true}} {
+			d := newDevice(t)
+			mustSave(t, d.store, other.password)
+			mustSet(t, d.secrets, accounts.PasswordKey(other.password.ID), c.password)
+			if got := len(receiver(d.store, d.secrets, receiverOptions{}).Differences(ctx, other.content(t, "client-a"))) > 0; got != c.want {
+				t.Errorf("%s: a difference is %v", c.password, got)
+			}
+		}
+		same := newDevice(t)
+		mustSave(t, same.store, s.password)
+		part := receiver(same.store, same.secrets, receiverOptions{})
+		if len(part.Differences(ctx, content)) != 0 {
+			t.Error("a missing password is a difference")
+		}
+		if r := importAll(part, content); !slices.Contains(r.Restored, accountItem("pat@example.org")) || secretOf(t, same.secrets, accounts.PasswordKey(s.password.ID)) != "hunter2" {
+			t.Errorf("a missing password was not filled in: %+v", r)
+		}
+		for name, o := range map[string]receiverOptions{"another client": {clientID: "client-b"}, "no provider": {withoutCloud: true}} {
+			d := newDevice(t)
+			mustSave(t, d.store, s.oauth)
+			mustSet(t, d.secrets, accounts.RefreshKey(s.oauth.ID), "refresh-here")
+			p := receiver(d.store, d.secrets, o)
+			if len(p.Differences(ctx, content)) != 0 {
+				t.Errorf("%s: a difference", name)
+			}
+			importAll(p, content, "password:olle@example.org")
+			if secretOf(t, d.secrets, accounts.RefreshKey(s.oauth.ID)) != "refresh-here" {
+				t.Errorf("%s: the token here was replaced", name)
+			}
+		}
+		twice := newAccountsSender(t)
+		dup := passwordAccount("PAT@example.org")
+		dup.User, dup.SortOrder = "pat@example.org", 9
+		mustSave(t, twice.store, dup)
+		mustSet(t, twice.secrets, accounts.PasswordKey(dup.ID), "hunter3")
+		again := newDevice(t)
+		mustSave(t, again.store, s.password)
+		mustSet(t, again.secrets, accounts.PasswordKey(s.password.ID), "chosen here")
+		if got := ids(receiver(again.store, again.secrets, receiverOptions{}).Differences(ctx, twice.content(t, "client-a"))); !reflect.DeepEqual(got, []string{pat}) {
+			t.Errorf("an address twice in a file: %v", got)
+		}
+	}) {
+		return
 	}
 
-	r := restore(restored.exchange(), previewFile(t, restored.exchange(), file, pass), nil)
+	if !t.Run("a refused sign-in takes the file's refresh token, a working one with another token is no difference, the same address under another id may take the password", func(t *testing.T) {
+		for _, refusal := range []error{accounts.ErrNeedsSignIn, imap.ErrAuthenticationFailed, &smtp.Error{Kind: smtp.KindAuthenticationFailed}, graph.ErrUnauthorized} {
+			here := newDevice(t)
+			mustSave(t, here.store, s.oauth)
+			mustSet(t, here.secrets, accounts.RefreshKey(s.oauth.ID), "refresh-here")
+			part := receiver(here.store, here.secrets, receiverOptions{lastError: fmt.Errorf("sync: %w", refusal)})
+			ds := part.Differences(ctx, content)
+			if !reflect.DeepEqual(ids(ds), []string{"password:olle@example.org"}) || ds[0].State != "" {
+				t.Fatalf("%v: differences %+v", refusal, ds)
+			}
+			if r := importAll(part, content, "password:olle@example.org"); !reflect.DeepEqual(r.Replaced, []Item{accountItem("olle@example.org")}) || secretOf(t, here.secrets, accounts.RefreshKey(s.oauth.ID)) != "refresh-1" {
+				t.Errorf("%v: report %+v", refusal, r)
+			}
+		}
+		for _, lastError := range []error{nil, imap.ErrNet, errors.New("oauth: transport")} {
+			here := newDevice(t)
+			mustSave(t, here.store, s.oauth)
+			mustSet(t, here.secrets, accounts.RefreshKey(s.oauth.ID), "refresh-rotated")
+			part := receiver(here.store, here.secrets, receiverOptions{lastError: lastError})
+			if len(part.Differences(ctx, content)) != 0 {
+				t.Errorf("%v: a working sign-in is a difference", lastError)
+			}
+			if r := importAll(part, content, "password:olle@example.org"); len(r.Replaced) != 0 || secretOf(t, here.secrets, accounts.RefreshKey(s.oauth.ID)) != "refresh-rotated" {
+				t.Errorf("%v: replaced %+v", lastError, r)
+			}
+		}
+		here := newDevice(t)
+		own := passwordAccount("Pat@Example.org")
+		mustSave(t, here.store, own)
+		mustSet(t, here.secrets, accounts.PasswordKey(own.ID), "chosen here")
+		part := receiver(here.store, here.secrets, receiverOptions{})
+		if got := ids(part.Differences(ctx, content)); !reflect.DeepEqual(got, []string{pat, "servers:pat@example.org"}) {
+			t.Errorf("differences %v", got)
+		}
+		r := importAll(part, content, pat)
+		if !reflect.DeepEqual(r.Replaced, []Item{accountItem("pat@example.org")}) || secretOf(t, here.secrets, accounts.PasswordKey(own.ID)) != "hunter2" {
+			t.Errorf("report %+v", r)
+		}
+		refused := newDevice(t)
+		mustSave(t, refused.store, s.password)
+		mustSave(t, refused.store, s.oauth)
+		mustSet(t, refused.secrets, accounts.PasswordKey(s.password.ID), "chosen here")
+		mustSet(t, refused.secrets, accounts.RefreshKey(s.oauth.ID), "refresh-1")
+		rr := importAll(receiver(refused.store, refusingSecrets{Secrets: refused.secrets, refused: accounts.PasswordKey(s.password.ID)}, receiverOptions{}), content, pat)
+		if len(rr.Replaced) != 0 || !containsSkip(rr, Skip{Item: accountItem("pat@example.org"), Reason: Failed}) || rr.ChangedAnything() || secretOf(t, refused.secrets, accounts.PasswordKey(s.password.ID)) != "chosen here" {
+			t.Errorf("a refused replacement: %+v", rr)
+		}
+	}) {
+		return
+	}
 
-	if len(r.Added) != 0 || len(r.Restored) != 2 || !slices.Contains(r.Restored, accountItem("pat@example.org")) ||
-		!slices.Contains(r.Restored, calendarItem("Holidays")) {
-		t.Errorf("report %+v", r)
-	}
-	a := accountsOf(t, restored.store)[0]
-	if v := secretOf(t, restored.secrets, accounts.PasswordKey(a.ID)); v != "hunter2" {
-		t.Errorf("password %q", v)
-	}
-	s := subscriptionsOf(t, restored)[0]
-	if v := secretOf(t, restored.secrets, calendar.SubscriptionKey(s.Key)); v != holidaysAddress || s.Calendar.Name != "Renamed here" {
-		t.Errorf("address %q, name %q", v, s.Calendar.Name)
-	}
-}
+	if !t.Run("servers and signatures differ as the owner would say, the default signature in any language is none, and the daemon's default never moves", func(t *testing.T) {
+		account := passwordAccount("pat@example.org")
+		here := oneAccount(t, account, "hunter2")
+		movedTo := movedAccount(account)
+		file := exportPart(t, oneAccount(t, movedTo, "hunter2").accountsPart())
+		ds := here.accountsPart().Differences(ctx, file)
+		if len(ds) != 1 || ds[0].Kind != DifferenceServers || ds[0].ID != "servers:pat@example.org" || ds[0].Here == "" || ds[0].There == "" || ds[0].Here == ds[0].There || ds[0].State == "" {
+			t.Errorf("a server difference: %+v", ds)
+		}
+		importAll(here.accountsPart(), file)
+		if accountsOf(t, here.store)[0].IMAP != account.IMAP {
+			t.Error("the kept servers were taken")
+		}
+		if r := importAll(here.accountsPart(), file, "servers:pat@example.org"); !reflect.DeepEqual(r.Replaced, []Item{accountItem("pat@example.org")}) {
+			t.Errorf("report %+v", r)
+		}
+		want := account
+		want.IMAP, want.SMTP, want.User = movedTo.IMAP, movedTo.SMTP, movedTo.User
+		if got := accountsOf(t, here.store); !reflect.DeepEqual(got, []model.Account{want}) || secretOf(t, here.secrets, accounts.PasswordKey(account.ID)) != "hunter2" {
+			t.Errorf("accounts %+v", got)
+		}
+		upper := account
+		upper.ID, upper.IMAP.Host = model.NewAccountID(), "IMAP.Example.org"
+		same := oneAccount(t, passwordAccount("pat@example.org"), "hunter2")
+		if len(same.accountsPart().Differences(ctx, exportPart(t, oneAccount(t, upper, "hunter2").accountsPart()))) != 0 {
+			t.Error("a host in another case is a difference")
+		}
+		cloudHere := oneAccount(t, setupAccount("olle@example.org", model.AuthOAuth, cloud), "")
+		there := movedAccount(accountsOf(t, cloudHere.store)[0])
+		there.Provider, there.Auth = model.Standard, model.AuthPassword
+		for _, d := range cloudHere.accountsPart().Differences(ctx, exportPart(t, oneAccount(t, there, "hunter2").accountsPart())) {
+			if d.Kind == DifferenceServers {
+				t.Errorf("another provider's servers: %+v", d)
+			}
+		}
+		bound := newDevice(t)
+		importAll(bound.accountsPart(), exportPart(t, here.accountsPart()))
+		if v, ok, err := accounts.ReadSecret(bound.secrets, accounts.PasswordKey(account.ID), want); err != nil || !ok || v.Reveal() != "hunter2" {
+			t.Errorf("the account's servers: %v %v", ok, err)
+		}
+		elsewhere := want
+		elsewhere.IMAP.Host = "imap.example.net"
+		if _, ok, _ := accounts.ReadSecret(bound.secrets, accounts.PasswordKey(account.ID), elsewhere); ok {
+			t.Error("a secret given to other servers")
+		}
+		copied := newDevice(t)
+		mustSave(t, copied.store, elsewhere)
+		if err := accounts.KeepSecret(copied.secrets, accounts.PasswordKey(account.ID), want, model.NewSecret("hunter2")); err != nil {
+			t.Fatal(err)
+		}
+		if secretOf(t, newDeviceWith(t, exportPart(t, copied.accountsPart())), accounts.PasswordKey(account.ID)) != "" {
+			t.Error("a secret exported for other servers")
+		}
 
-// deviceWithAnotherPassword has the sender's account under its id, its password, name and
-// signature changed since.
-func deviceWithAnotherPassword(t testing.TB, original *device) *device {
-	t.Helper()
-	d := newDevice(t)
-	for _, a := range accountsOf(t, original.store) {
-		a.DisplayName = "Chosen here"
-		a.Signature = "Signed here"
+		content, h := pair(t, "Pat at work", "Pat on the phone")
+		sd := h.part().Differences(ctx, content)
+		if len(sd) != 1 || sd[0].Kind != DifferenceSignature || sd[0].ID != "signature:pat@example.org" || sd[0].Here != "Pat on the phone" || sd[0].There != "Pat at work" {
+			t.Fatalf("signature differences %+v", sd)
+		}
+		importAll(h.part(), content)
+		if h.signature(t) != "Pat on the phone" {
+			t.Error("a kept signature changed")
+		}
+		if r := importAll(h.part(), content, "signature:pat@example.org"); h.signature(t) != "Pat at work" || !reflect.DeepEqual(r.Replaced, []Item{accountItem("pat@example.org")}) {
+			t.Errorf("a taken signature: %q %+v", h.signature(t), r)
+		}
+		handwritten, there2 := pair(t, "Pat at work", swedishDefault)
+		if len(there2.part().Differences(ctx, handwritten)) != 0 {
+			t.Error("handwritten there and the default here asks")
+		}
+		importAll(there2.part(), handwritten)
+		if there2.signature(t) != "Pat at work" {
+			t.Errorf("signature %q", there2.signature(t))
+		}
+		for _, mine := range []string{"Pat on the phone", ""} {
+			c, d := pair(t, englishDefault, mine)
+			importAll(d.part(), c)
+			if len(d.part().Differences(ctx, c)) != 0 || d.signature(t) != mine {
+				t.Errorf("the default there changed %q to %q", mine, d.signature(t))
+			}
+		}
+		if c, d := pair(t, "Pat", ""); len(d.part().Differences(ctx, c)) != 1 {
+			t.Error("an empty signature is not handwritten")
+		}
+		if c, d := pair(t, englishDefault, swedishDefault); len(d.part().Differences(ctx, c)) != 0 {
+			t.Error("the default in another language is a difference")
+		}
+		first := newSigned(t, "Pat", "chosen here", swedishRule)
+		a1 := first.part().Differences(ctx, exportPart(t, newSigned(t, "Pat", "hunter2", swedishRule).part()))
+		a2 := first.part().Differences(ctx, exportPart(t, newSigned(t, "Pat", "hunter2", swedishRule).part()))
+		a3 := first.part().Differences(ctx, exportPart(t, newSigned(t, "Pat", "hunter3", swedishRule).part()))
+		if len(a1) != 1 || a1[0].State != a2[0].State || a1[0].State == a3[0].State || strings.Contains(a1[0].State, "hunter2") {
+			t.Errorf("the state does not follow the two sides: %+v %+v %+v", a1, a2, a3)
+		}
+
+		const macDefault = "Sent from my Mac, with Outwright"
+		daemon := NewSignatureRule(func() string { return macDefault })
+		mac := exportPart(t, newSigned(t, macDefault, "hunter2", daemon).part())
+		if strings.Contains(string(mac), macDefault) {
+			t.Errorf("the daemon's default went into the file: %s", mac)
+		}
+		phone := newSigned(t, "Pat on the phone", "hunter2", swedishRule)
+		importAll(phone.part(), mac)
+		if len(phone.part().Differences(ctx, mac)) != 0 || phone.signature(t) != "Pat on the phone" {
+			t.Errorf("the phone's signature became %q", phone.signature(t))
+		}
+		for _, theirs := range []string{englishDefault, swedishDefault, " " + englishDefault + "\n"} {
+			fromPhone := exportPart(t, newSigned(t, theirs, "hunter2", swedishRule).part())
+			mine := newSigned(t, macDefault, "hunter2", daemon)
+			importAll(mine.part(), fromPhone)
+			empty := newDevice(t)
+			importAll(emptyDevicePart(t, empty, daemon), fromPhone)
+			if mine.signature(t) != macDefault || accountsOf(t, empty.store)[0].Signature != macDefault {
+				t.Errorf("%q: the daemon's default became %q or %q", theirs, mine.signature(t), accountsOf(t, empty.store)[0].Signature)
+			}
+		}
+		for _, sig := range []string{"Sent from Outwright for agents on macOS", "Skickat från Outwright för agenter på macOS", "Sent from Outwright for macOS", englishDefault, swedishDefault} {
+			if !NewSignatureRule(func() string { return "" }).IsDefault(sig) {
+				t.Errorf("%q is not a default", sig)
+			}
+		}
+		if NewSignatureRule(func() string { return "" }).IsDefault("Sent from my desk") {
+			t.Error("an owner's signature is a default")
+		}
+		for _, c := range []struct {
+			there, here string
+			want        string
+		}{{englishDefault, "", swedishDefault}, {"Pat, Example Org", "", "Pat, Example Org"}} {
+			content := exportPart(t, newSigned(t, c.there, "hunter2", swedishRule).part())
+			empty := newDevice(t)
+			importAll(emptyDevicePart(t, empty, swedishRule), content)
+			if got := accountsOf(t, empty.store)[0].Signature; got != c.want {
+				t.Errorf("a new account with %q has %q", c.there, got)
+			}
+		}
+		own := newDevice(t)
+		importAll(emptyDevicePart(t, own, NewSignatureRule(func() string { return "" })), phoneStartTLS(t))
+		got := accountsOf(t, own.store)[0]
+		back := exportPart(t, emptyDevicePart(t, own, NewSignatureRule(func() string { return "" })))
+		if got.Signature != "" || !got.SignatureIsDefault || !strings.Contains(string(back), `"signature":"`+PhoneDefaultSignature+`"`) {
+			t.Errorf("the phone's default: %q, %v, %s", got.Signature, got.SignatureIsDefault, back)
+		}
+		failed := newDevice(t)
+		fa := passwordAccount("pat@example.org")
+		fa.Signature = swedishDefault
+		mustSave(t, failed.store, fa)
+		mustSet(t, failed.secrets, accounts.PasswordKey(fa.ID), "chosen here")
+		part := NewAccountsPart(AccountsConfig{Store: failed.store, Secrets: refusingSecrets{Secrets: failed.secrets, refused: accounts.PasswordKey(fa.ID)}, Providers: providers(false, ""), Signatures: swedishRule})
+		atWork := exportPart(t, newSigned(t, "Pat at work", "hunter2", swedishRule).part())
+		if r := importAll(part, atWork, pat); !reflect.DeepEqual(r.Skipped, []Skip{{Item: accountItem("pat@example.org"), Reason: Failed}}) || len(r.Replaced) != 0 {
+			t.Errorf("a failed secret with a taken signature: %+v", r)
+		}
+	}) {
+		return
+	}
+
+	if !t.Run("a run asks each difference and keeps each answer, a second run asks only the list, and either side changing asks again", func(t *testing.T) {
+		original := sender(t)
+		b := exportBundle(t, original.exchange())
+		d := deviceWithAnotherPassword(t, original)
+		asker := &scripted{useOther: map[string]bool{"signature:pat@example.org": true}}
+		r, err := d.exchange().Run(ctx, b, asker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(asker.asked) != 3 || asker.asked[0].Kind != QuestionList || asker.asked[0].Title.English != "Import" || asker.asked[0].Title.Swedish != "Läs in" {
+			t.Fatalf("asked %+v", asker.asked)
+		}
+		password, signature := asker.asked[1], asker.asked[2]
+		if password.Kind != QuestionAccountSecret || password.Account != "pat@example.org" || password.Use.English != "Use it" || password.Keep.Swedish != "Behåll den här enhetens" ||
+			signature.Kind != QuestionSignature || signature.Here != "Signed here" || signature.There != "-- \nOwner" {
+			t.Errorf("questions %+v %+v", password, signature)
+		}
+		for _, q := range asker.asked {
+			if text := fmt.Sprintf("%+v", q); strings.Contains(text, "hunter2") || strings.Contains(text, "chosen here") {
+				t.Errorf("a secret in %s", text)
+			}
+		}
+		a := accountsOf(t, d.store)[0]
+		if secretOf(t, d.secrets, accounts.PasswordKey(a.ID)) != "chosen here" || a.Signature != "-- \nOwner" || !reflect.DeepEqual(r.Replaced, []Item{accountItem("pat@example.org")}) {
+			t.Errorf("the answers were not kept: %+v", r)
+		}
+		again := &scripted{}
+		if _, err := d.exchange().Run(ctx, b, again); err != nil || len(again.asked) != 1 || again.asked[0].Kind != QuestionList {
+			t.Errorf("asked again %+v %v", again.asked, err)
+		}
+
+		original = sender(t)
+		b = exportBundle(t, original.exchange())
+		d = deviceWithAnotherPassword(t, original)
+		first := d.exchange().Preview(ctx, b)
+		if len(first.Differences) != 2 {
+			t.Fatalf("differences %+v", first.Differences)
+		}
+		restore(d.exchange(), first, nil)
+		if ds := d.exchange().Preview(ctx, b).Differences; len(ds) != 0 {
+			t.Errorf("a kept answer, still asked: %v", ids(ds))
+		}
+		a = accountsOf(t, d.store)[0]
+		mustSet(t, d.secrets, accounts.PasswordKey(a.ID), "changed here")
+		if got := ids(d.exchange().Preview(ctx, b).Differences); !reflect.DeepEqual(got, []string{pat}) {
+			t.Errorf("after this side's password: %v", got)
+		}
+		restore(d.exchange(), d.exchange().Preview(ctx, b), nil)
+		a.Signature = "Signed here, again"
 		mustSave(t, d.store, a)
-		mustSet(t, d.secrets, accounts.PasswordKey(a.ID), "chosen here")
-	}
-	return d
-}
-
-func TestReplacingTakesOnlyTheSecret(t *testing.T) {
-	pass := passphrase(t)
-	original := sender(t)
-	file := makeFile(t, original.exchange(), pass)
-	d := deviceWithAnotherPassword(t, original)
-	before := accountsOf(t, d.store)
-
-	preview := previewFile(t, d.exchange(), file, pass)
-	// The signature written here differs too, and is its own question.
-	if got := ids(preview.Differences); !reflect.DeepEqual(got, []string{"password:pat@example.org", "signature:pat@example.org"}) {
-		t.Fatalf("differences %v", got)
-	}
-	r := restore(d.exchange(), preview, preview.Differences[:1])
-
-	if !reflect.DeepEqual(r.Replaced, []Item{accountItem("pat@example.org")}) || !r.ChangedAnything() {
-		t.Errorf("report %+v", r)
-	}
-	if after := accountsOf(t, d.store); !reflect.DeepEqual(after, before) {
-		t.Errorf("accounts changed: %+v", after)
-	}
-	if v := secretOf(t, d.secrets, accounts.PasswordKey(before[0].ID)); v != "hunter2" {
-		t.Errorf("password %q", v)
-	}
-}
-
-// The default: restoring without a choice leaves the device as it is.
-func TestKeepingChangesNothing(t *testing.T) {
-	pass := passphrase(t)
-	original := sender(t)
-	file := makeFile(t, original.exchange(), pass)
-	d := deviceWithAnotherPassword(t, original)
-	before := accountsOf(t, d.store)
-
-	r := restore(d.exchange(), previewFile(t, d.exchange(), file, pass), nil)
-
-	if len(r.Replaced) != 0 || !containsSkip(r, Skip{Item: accountItem("pat@example.org"), Reason: AlreadyHere}) {
-		t.Errorf("report %+v", r)
-	}
-	if after := accountsOf(t, d.store); !reflect.DeepEqual(after, before) {
-		t.Errorf("accounts changed")
-	}
-	if v := secretOf(t, d.secrets, accounts.PasswordKey(before[0].ID)); v != "chosen here" {
-		t.Errorf("password %q", v)
-	}
-}
-
-func TestAFileRestoredTwiceHasNoDifferences(t *testing.T) {
-	pass := passphrase(t)
-	file := makeFile(t, sender(t).exchange(), pass)
-	d := newDevice(t)
-
-	_ = restore(d.exchange(), previewFile(t, d.exchange(), file, pass), nil)
-
-	if ds := previewFile(t, d.exchange(), file, pass).Differences; len(ds) != 0 {
-		t.Errorf("differences %+v", ds)
-	}
-}
-
-// An OAuth account's refresh token rotates on renewal between the two restores: still none.
-func TestAFileRestoredTwiceHasNoDifferencesAfterARotatedToken(t *testing.T) {
-	pass := passphrase(t)
-	original := sender(t)
-	oauth := setupAccount("olle@example.org", model.AuthOAuth, cloud)
-	mustSave(t, original.store, oauth)
-	mustSet(t, original.secrets, accounts.RefreshKey(oauth.ID), "refresh-1")
-	file := makeFile(t, original.exchange(), pass)
-	d := newDevice(t)
-
-	_ = restore(d.exchange(), previewFile(t, d.exchange(), file, pass), nil)
-	if v := secretOf(t, d.secrets, accounts.RefreshKey(oauth.ID)); v != "refresh-1" {
-		t.Fatalf("token %q", v)
-	}
-	mustSet(t, d.secrets, accounts.RefreshKey(oauth.ID), "refresh-2")
-
-	if ds := previewFile(t, d.exchange(), file, pass).Differences; len(ds) != 0 {
-		t.Errorf("differences %+v", ds)
-	}
-}
-
-// A setup is brought more than once: an answer kept is not asked again until either side
-// changes, and an account left off stays off.
-
-func TestASecondRunAsksNothing(t *testing.T) {
-	original := sender(t)
-	b := exportBundle(t, original.exchange())
-	d := deviceWithAnotherPassword(t, original)
-	ctx := context.Background()
-
-	first := d.exchange().Preview(ctx, b)
-	if len(first.Differences) != 2 {
-		t.Fatalf("differences %+v", first.Differences)
-	}
-	_ = restore(d.exchange(), first, nil)
-
-	again := d.exchange().Preview(ctx, b)
-	if len(again.Differences) != 0 {
-		t.Errorf("asked again: %v", ids(again.Differences))
-	}
-	if r := restore(d.exchange(), again, nil); len(r.Replaced) != 0 || r.ChangedAnything() {
-		t.Errorf("report %+v", r)
-	}
-}
-
-func TestAChangedOtherSideAsksAgain(t *testing.T) {
-	original := sender(t)
-	b := exportBundle(t, original.exchange())
-	d := deviceWithAnotherPassword(t, original)
-	ctx := context.Background()
-	_ = restore(d.exchange(), d.exchange().Preview(ctx, b), nil)
-
-	a := accountsOf(t, original.store)[0]
-	mustSet(t, original.secrets, accounts.PasswordKey(a.ID), "changed there")
-	changed := exportBundle(t, original.exchange())
-
-	if got := ids(d.exchange().Preview(ctx, changed).Differences); !reflect.DeepEqual(got, []string{"password:pat@example.org"}) {
-		t.Errorf("differences %v", got)
-	}
-}
-
-func TestAReplacedAnswerIsNotRemembered(t *testing.T) {
-	original := sender(t)
-	b := exportBundle(t, original.exchange())
-	d := deviceWithAnotherPassword(t, original)
-	ctx := context.Background()
-	first := d.exchange().Preview(ctx, b)
-	_ = restore(d.exchange(), first, first.Differences[:1])
-
-	a := accountsOf(t, d.store)[0]
-	mustSet(t, d.secrets, accounts.PasswordKey(a.ID), "changed here")
-
-	if got := ids(d.exchange().Preview(ctx, b).Differences); !reflect.DeepEqual(got, []string{"password:pat@example.org"}) {
-		t.Errorf("differences %v", got)
-	}
-}
-
-// The plan's: a kept answer is remembered only while both sides stay as they were; this
-// device's side changing asks again too, and so does each kind of difference.
-func TestAKeptAnswerIsAskedAgainWhenEitherSideChanges(t *testing.T) {
-	original := sender(t)
-	ctx := context.Background()
-	b := exportBundle(t, original.exchange())
-	d := deviceWithAnotherPassword(t, original)
-	_ = restore(d.exchange(), d.exchange().Preview(ctx, b), nil)
-	if ds := d.exchange().Preview(ctx, b).Differences; len(ds) != 0 {
-		t.Fatalf("kept, still asked: %v", ids(ds))
-	}
-
-	// This side's password changes.
-	a := accountsOf(t, d.store)[0]
-	mustSet(t, d.secrets, accounts.PasswordKey(a.ID), "changed here")
-	if got := ids(d.exchange().Preview(ctx, b).Differences); !reflect.DeepEqual(got, []string{"password:pat@example.org"}) {
-		t.Errorf("after this side's password: %v", got)
-	}
-	_ = restore(d.exchange(), d.exchange().Preview(ctx, b), nil)
-
-	// This side's signature changes.
-	a.Signature = "Signed here, again"
-	mustSave(t, d.store, a)
-	if got := ids(d.exchange().Preview(ctx, b).Differences); !reflect.DeepEqual(got, []string{"signature:pat@example.org"}) {
-		t.Errorf("after this side's signature: %v", got)
-	}
-	_ = restore(d.exchange(), d.exchange().Preview(ctx, b), nil)
-
-	// The other side's servers change.
-	there := accountsOf(t, original.store)[0]
-	there.IMAP.Host = "imap.new.example.org"
-	mustSave(t, original.store, there)
-	changed := exportBundle(t, original.exchange())
-	if got := ids(d.exchange().Preview(ctx, changed).Differences); !reflect.DeepEqual(got, []string{"servers:pat@example.org"}) {
-		t.Errorf("after the other side's servers: %v", got)
-	}
-	_ = restore(d.exchange(), d.exchange().Preview(ctx, changed), nil)
-
-	// Unchanged, never asked again.
-	for range 2 {
-		if ds := d.exchange().Preview(ctx, changed).Differences; len(ds) != 0 {
-			t.Errorf("unchanged, asked: %v", ids(ds))
+		if got := ids(d.exchange().Preview(ctx, b).Differences); !reflect.DeepEqual(got, []string{"signature:pat@example.org"}) {
+			t.Errorf("after this side's signature: %v", got)
 		}
-	}
-}
-
-func TestALeftOffAccountIsNotAddedAndIsRemembered(t *testing.T) {
-	original := sender(t)
-	work := passwordAccount("work@example.org")
-	mustSave(t, original.store, work)
-	mustSet(t, original.secrets, accounts.PasswordKey(work.ID), "work")
-	b := exportBundle(t, original.exchange())
-	d := newDevice(t)
-	ctx := context.Background()
-
-	first := d.exchange().Preview(ctx, b)
-	if len(first.LeftOff) != 0 {
-		t.Errorf("left off %v", first.LeftOff)
-	}
-	r := restore(d.exchange(), first, nil, "work@example.org")
-	if got := emails(accountsOf(t, d.store)); !reflect.DeepEqual(got, []string{"pat@example.org"}) {
-		t.Errorf("accounts %v", got)
-	}
-	if !containsSkip(r, Skip{Item: accountItem("work@example.org"), Reason: LeftOff}) {
-		t.Errorf("report %+v", r)
-	}
-
-	again := d.exchange().Preview(ctx, b)
-	if !reflect.DeepEqual(again.LeftOff, []string{"work@example.org"}) {
-		t.Errorf("left off %v", again.LeftOff)
-	}
-	_ = restore(d.exchange(), again, nil)
-	got := emails(accountsOf(t, d.store))
-	slices.Sort(got)
-	if !reflect.DeepEqual(got, []string{"pat@example.org", "work@example.org"}) {
-		t.Errorf("accounts %v", got)
-	}
-	if l := d.exchange().Preview(ctx, b).LeftOff; len(l) != 0 {
-		t.Errorf("left off %v", l)
-	}
-}
-
-// An account already here that the owner switches off is left as it is, whatever was chosen.
-func TestALeftOffAccountHereIsLeftAlone(t *testing.T) {
-	original := sender(t)
-	b := exportBundle(t, original.exchange())
-	d := deviceWithAnotherPassword(t, original)
-	preview := d.exchange().Preview(context.Background(), b)
-
-	r := restore(d.exchange(), preview, preview.Differences, "pat@example.org")
-
-	a := accountsOf(t, d.store)[0]
-	if v := secretOf(t, d.secrets, accounts.PasswordKey(a.ID)); v != "chosen here" || a.Signature != "Signed here" ||
-		len(r.Replaced) != 0 {
-		t.Errorf("password %q, signature %q, report %+v", v, a.Signature, r)
-	}
-}
-
-// A difference of an account left off was never asked: switched on again, it is asked.
-func TestAnUnaskedDifferenceIsNotRemembered(t *testing.T) {
-	original := sender(t)
-	b := exportBundle(t, original.exchange())
-	d := deviceWithAnotherPassword(t, original)
-	ctx := context.Background()
-	_ = restore(d.exchange(), d.exchange().Preview(ctx, b), nil, "pat@example.org")
-
-	if got := ids(d.exchange().Preview(ctx, b).Differences); !reflect.DeepEqual(got,
-		[]string{"password:pat@example.org", "signature:pat@example.org"}) {
-		t.Errorf("differences %v", got)
-	}
-}
-
-// A memory that cannot be read is left as it is, never written over with nothing.
-func TestAnUnreadableMemoryIsLeftAlone(t *testing.T) {
-	original := sender(t)
-	b := exportBundle(t, original.exchange())
-	d := deviceWithAnotherPassword(t, original)
-	mustSet(t, d.secrets, MemoryKey, "not json")
-
-	_ = restore(d.exchange(), d.exchange().Preview(context.Background(), b), nil)
-
-	if v := secretOf(t, d.secrets, MemoryKey); v != "not json" {
-		t.Errorf("memory %q", v)
-	}
-}
-
-// scripted answers each question in turn, and records them.
-type scripted struct {
-	mu        sync.Mutex
-	asked     []Question
-	useOther  map[string]bool
-	leaveOff  []string
-	failAfter int
-	block     bool
-}
-
-func (s *scripted) Ask(ctx context.Context, q Question) (Answer, error) {
-	s.mu.Lock()
-	s.asked = append(s.asked, q)
-	n := len(s.asked)
-	block := s.block && n > s.failAfter
-	s.mu.Unlock()
-	if block {
-		<-ctx.Done()
-		return Answer{}, ctx.Err()
-	}
-	if q.Kind == QuestionList {
-		return Answer{LeaveOff: s.leaveOff}, nil
-	}
-	return Answer{UseOther: s.useOther[q.ID]}, nil
-}
-
-// The run lists what comes with its switches, asks each difference one at a time with the spec's
-// wording, and keeps each answer.
-func TestARunAsksEachDifferenceAndKeepsEachAnswer(t *testing.T) {
-	original := sender(t)
-	b := exportBundle(t, original.exchange())
-	d := deviceWithAnotherPassword(t, original)
-	asker := &scripted{useOther: map[string]bool{"signature:pat@example.org": true}}
-
-	r, err := d.exchange().Run(context.Background(), b, asker)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(asker.asked) != 3 || asker.asked[0].Kind != QuestionList {
-		t.Fatalf("asked %+v", asker.asked)
-	}
-	list := asker.asked[0]
-	if !slices.Contains(list.Items, accountItem("pat@example.org")) || list.Title.English != "Import" || list.Title.Swedish != "Läs in" {
-		t.Errorf("list %+v", list)
-	}
-	password, signature := asker.asked[1], asker.asked[2]
-	if password.Kind != QuestionAccountSecret || password.Account != "pat@example.org" ||
-		password.Text.English != "The password for pat@example.org is different in the file. Use it here?" ||
-		password.Text.Swedish != "Lösenordet för pat@example.org är ett annat i filen. Vill du använda det på den här enheten?" ||
-		password.Use.English != "Use it" || password.Keep.Swedish != "Behåll den här enhetens" ||
-		password.Title.English != "Different on this device" {
-		t.Errorf("password question %+v", password)
-	}
-	if signature.Kind != QuestionSignature || signature.Here != "Signed here" || signature.There != "-- \nOwner" {
-		t.Errorf("signature question %+v", signature)
-	}
-	for _, q := range asker.asked {
-		text := fmt.Sprintf("%+v", q)
-		if strings.Contains(text, "hunter2") || strings.Contains(text, "chosen here") {
-			t.Errorf("a secret in %s", text)
+		restore(d.exchange(), d.exchange().Preview(ctx, b), nil)
+		there := accountsOf(t, original.store)[0]
+		there.IMAP.Host = "imap.new.example.org"
+		mustSave(t, original.store, there)
+		changed := exportBundle(t, original.exchange())
+		if got := ids(d.exchange().Preview(ctx, changed).Differences); !reflect.DeepEqual(got, []string{"servers:pat@example.org"}) {
+			t.Errorf("after the other side's servers: %v", got)
 		}
-	}
-	a := accountsOf(t, d.store)[0]
-	if v := secretOf(t, d.secrets, accounts.PasswordKey(a.ID)); v != "chosen here" || a.Signature != "-- \nOwner" {
-		t.Errorf("password %q, signature %q", v, a.Signature)
-	}
-	if !reflect.DeepEqual(r.Replaced, []Item{accountItem("pat@example.org")}) {
-		t.Errorf("report %+v", r)
-	}
-
-	// Kept, the password is not asked again; with nothing to choose, only the list is shown.
-	again := &scripted{}
-	if _, err := d.exchange().Run(context.Background(), b, again); err != nil {
-		t.Fatal(err)
-	}
-	if len(again.asked) != 1 || again.asked[0].Kind != QuestionList {
-		t.Errorf("asked again %+v", again.asked)
-	}
-}
-
-// A move asks with the other device's words.
-func TestAMoveAsksAboutTheOtherDevice(t *testing.T) {
-	original := sender(t)
-	b := exportBundle(t, original.exchange())
-	d := deviceWithAnotherPassword(t, original)
-	asker := &scripted{}
-
-	if _, err := d.exchange().RunMove(context.Background(), b, asker); err != nil {
-		t.Fatal(err)
-	}
-	if asker.asked[0].Title.English != "Bring here" || asker.asked[0].Title.Swedish != "Hämta hit" ||
-		asker.asked[1].Text.English != "The password for pat@example.org is different on your other device. Use it here?" ||
-		asker.asked[2].Text.Swedish != "Signaturen för pat@example.org skiljer sig på din andra enhet. Vill du använda den på den här enheten?" {
-		t.Errorf("asked %+v", asker.asked)
-	}
-}
-
-// An account switched off in the list is neither added nor asked about, and stays off.
-func TestARunLeavesOffWhatTheListSwitchesOff(t *testing.T) {
-	original := sender(t)
-	b := exportBundle(t, original.exchange())
-	d := deviceWithAnotherPassword(t, original)
-	asker := &scripted{leaveOff: []string{"PAT@example.org"}, useOther: map[string]bool{"password:pat@example.org": true}}
-
-	r, err := d.exchange().Run(context.Background(), b, asker)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(asker.asked) != 1 || !containsSkip(r, Skip{Item: accountItem("pat@example.org"), Reason: LeftOff}) {
-		t.Errorf("asked %+v, report %+v", asker.asked, r)
-	}
-	again := &scripted{leaveOff: []string{"pat@example.org"}}
-	_, _ = d.exchange().Run(context.Background(), b, again)
-	if !reflect.DeepEqual(again.asked[0].LeftOff, []string{"pat@example.org"}) {
-		t.Errorf("list %+v", again.asked[0])
-	}
-}
-
-// Two questions pending while the owner's app goes away: the run waits; its job cancelled, it
-// ends with nothing added and nothing remembered.
-func TestACancelledRunAddsNothing(t *testing.T) {
-	original := sender(t)
-	work := passwordAccount("work@example.org")
-	mustSave(t, original.store, work)
-	mustSet(t, original.secrets, accounts.PasswordKey(work.ID), "work")
-	b := exportBundle(t, original.exchange())
-	d := deviceWithAnotherPassword(t, original)
-	before := accountsOf(t, d.store)
-	ctx, cancel := context.WithCancel(context.Background())
-	asker := &scripted{block: true, failAfter: 1}
-	done := make(chan error, 1)
-	go func() {
-		_, err := d.exchange().Run(ctx, b, asker)
-		done <- err
-	}()
-	for {
-		asker.mu.Lock()
-		n := len(asker.asked)
-		asker.mu.Unlock()
-		if n == 2 {
-			break
+		restore(d.exchange(), d.exchange().Preview(ctx, changed), nil)
+		for range 2 {
+			if ds := d.exchange().Preview(ctx, changed).Differences; len(ds) != 0 {
+				t.Errorf("unchanged, asked: %v", ids(ds))
+			}
 		}
-	}
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Errorf("run ended with %v", err)
-	}
-	if after := accountsOf(t, d.store); !reflect.DeepEqual(after, before) {
-		t.Errorf("accounts %v", emails(after))
-	}
-	if len(subscriptionsOf(t, d)) != 0 {
-		t.Error("a calendar was added")
-	}
-	if v := secretOf(t, d.secrets, MemoryKey); v != "" {
-		t.Error("an answer was remembered")
-	}
-}
 
-func TestARegistryKeepsTheFirstOfANameAndPutsAccountsFirst(t *testing.T) {
-	log := &orderLog{}
-	r := &Registry{}
-	r.Register(recordingPart{name: "zeta", log: log})
-	r.Register(recordingPart{name: "accounts", log: log})
-	r.Register(futurePart{})
-	r.Register(renamedPart{Part: futurePart{}, name: "future"})
-	var names []string
-	for _, p := range r.Parts() {
-		names = append(names, p.Name())
+		replaced := sender(t)
+		rb := exportBundle(t, replaced.exchange())
+		rd := deviceWithAnotherPassword(t, replaced)
+		rp := rd.exchange().Preview(ctx, rb)
+		restore(rd.exchange(), rp, rp.Differences[:1])
+		mustSet(t, rd.secrets, accounts.PasswordKey(accountsOf(t, rd.store)[0].ID), "changed here")
+		if got := ids(rd.exchange().Preview(ctx, rb).Differences); !reflect.DeepEqual(got, []string{pat}) {
+			t.Errorf("a replaced answer is remembered: %v", got)
+		}
+		mustSet(t, rd.secrets, MemoryKey, "not json")
+		restore(rd.exchange(), rd.exchange().Preview(ctx, rb), nil)
+		if secretOf(t, rd.secrets, MemoryKey) != "not json" {
+			t.Error("an unreadable memory was overwritten")
+		}
+		kept := deviceWithAnotherPassword(t, replaced)
+		before := accountsOf(t, kept.store)
+		if r := restore(kept.exchange(), kept.exchange().Preview(ctx, rb), nil); len(r.Replaced) != 0 || !containsSkip(r, Skip{Item: accountItem("pat@example.org"), Reason: AlreadyHere}) ||
+			!reflect.DeepEqual(accountsOf(t, kept.store), before) || secretOf(t, kept.secrets, accounts.PasswordKey(before[0].ID)) != "chosen here" {
+			t.Errorf("keeping changed something: %+v", r)
+		}
+		taken := deviceWithAnotherPassword(t, replaced)
+		tp := taken.exchange().Preview(ctx, rb)
+		if got := ids(tp.Differences); !reflect.DeepEqual(got, []string{pat, "signature:pat@example.org"}) {
+			t.Fatalf("differences %v", got)
+		}
+		if r := restore(taken.exchange(), tp, tp.Differences[:1]); !reflect.DeepEqual(r.Replaced, []Item{accountItem("pat@example.org")}) || !r.ChangedAnything() ||
+			secretOf(t, taken.secrets, accounts.PasswordKey(accountsOf(t, taken.store)[0].ID)) != "hunter2" {
+			t.Errorf("replacing took more than the secret: %+v", r)
+		}
+	}) {
+		return
 	}
-	if !reflect.DeepEqual(names, []string{"accounts", "future", "zeta"}) {
-		t.Errorf("parts %v", names)
-	}
-	if _, ok := r.Parts()[1].(futurePart); !ok {
-		t.Error("the second of a name replaced the first")
-	}
-}
 
-// lateAsker answers every question, but its last one only after the run's job was cancelled.
-type lateAsker struct {
-	cancel context.CancelFunc
-	asked  int
-	last   int
-}
+	if !t.Run("a left-off account is not added and is remembered, one here is left alone, an unasked difference is not remembered", func(t *testing.T) {
+		original := sender(t)
+		work := passwordAccount("work@example.org")
+		mustSave(t, original.store, work)
+		mustSet(t, original.secrets, accounts.PasswordKey(work.ID), "work")
+		b := exportBundle(t, original.exchange())
+		d := newDevice(t)
+		first := d.exchange().Preview(ctx, b)
+		if len(first.LeftOff) != 0 {
+			t.Errorf("left off %v", first.LeftOff)
+		}
+		r := restore(d.exchange(), first, nil, "work@example.org")
+		if got := emails(accountsOf(t, d.store)); !reflect.DeepEqual(got, []string{"pat@example.org"}) || !containsSkip(r, Skip{Item: accountItem("work@example.org"), Reason: LeftOff}) {
+			t.Errorf("accounts %v, report %+v", got, r)
+		}
+		again := d.exchange().Preview(ctx, b)
+		if !reflect.DeepEqual(again.LeftOff, []string{"work@example.org"}) {
+			t.Errorf("left off %v", again.LeftOff)
+		}
+		restore(d.exchange(), again, nil)
+		got := emails(accountsOf(t, d.store))
+		slices.Sort(got)
+		if !reflect.DeepEqual(got, []string{"pat@example.org", "work@example.org"}) || len(d.exchange().Preview(ctx, b).LeftOff) != 0 {
+			t.Errorf("accounts %v", got)
+		}
 
-func (l *lateAsker) Ask(_ context.Context, q Question) (Answer, error) {
-	l.asked++
-	if l.asked == l.last {
-		l.cancel()
+		o := sender(t)
+		ob := exportBundle(t, o.exchange())
+		mine := deviceWithAnotherPassword(t, o)
+		preview := mine.exchange().Preview(ctx, ob)
+		rr := restore(mine.exchange(), preview, preview.Differences, "pat@example.org")
+		a := accountsOf(t, mine.store)[0]
+		if secretOf(t, mine.secrets, accounts.PasswordKey(a.ID)) != "chosen here" || a.Signature != "Signed here" || len(rr.Replaced) != 0 {
+			t.Errorf("an account left off here was changed: %+v", rr)
+		}
+		if got := ids(mine.exchange().Preview(ctx, ob).Differences); !reflect.DeepEqual(got, []string{pat, "signature:pat@example.org"}) {
+			t.Errorf("an unasked difference was remembered: %v", got)
+		}
+		asker := &scripted{leaveOff: []string{"PAT@example.org"}, useOther: map[string]bool{pat: true}}
+		lr, err := mine.exchange().Run(ctx, ob, asker)
+		if err != nil || len(asker.asked) != 1 || !containsSkip(lr, Skip{Item: accountItem("pat@example.org"), Reason: LeftOff}) {
+			t.Errorf("asked %+v, report %+v, %v", asker.asked, lr, err)
+		}
+		next := &scripted{leaveOff: []string{"pat@example.org"}}
+		_, _ = mine.exchange().Run(ctx, ob, next)
+		if !reflect.DeepEqual(next.asked[0].LeftOff, []string{"pat@example.org"}) {
+			t.Errorf("the list %+v", next.asked[0])
+		}
+		moving := &scripted{}
+		other := deviceWithAnotherPassword(t, o)
+		if _, err := other.exchange().RunMove(ctx, ob, moving); err != nil || moving.asked[0].Title.English != "Bring here" || moving.asked[0].Title.Swedish != "Hämta hit" ||
+			moving.asked[1].Text.English != "The password for pat@example.org is different on your other device. Use it here?" {
+			t.Errorf("a move asks about the other device: %+v %v", moving.asked, err)
+		}
+	}) {
+		return
 	}
-	return Answer{UseOther: q.Kind != QuestionList}, nil
-}
 
-// A job cancelled while its last answer was on the way adds nothing, even when the answer comes.
-func TestARunCancelledAtItsLastAnswerAddsNothing(t *testing.T) {
-	original := sender(t)
-	b := exportBundle(t, original.exchange())
-	d := deviceWithAnotherPassword(t, original)
-	before := accountsOf(t, d.store)
-	ctx, cancel := context.WithCancel(context.Background())
-	asker := &lateAsker{cancel: cancel, last: 3}
+	if !t.Run("a cancelled run adds nothing, also at its last answer; a run without accounts still asks; the list says where and when it was made", func(t *testing.T) {
+		original := sender(t)
+		w := passwordAccount("work@example.org")
+		mustSave(t, original.store, w)
+		mustSet(t, original.secrets, accounts.PasswordKey(w.ID), "work")
+		b := exportBundle(t, original.exchange())
+		d := deviceWithAnotherPassword(t, original)
+		before := accountsOf(t, d.store)
+		cancelled, cancel := context.WithCancel(ctx)
+		asker := &scripted{block: true, failAfter: 1, t: t}
+		done := make(chan error, 1)
+		go func() { _, err := d.exchange().Run(cancelled, b, asker); done <- err }()
+		wait.Until(t, "the second question", func() bool { return asker.count() == 2 })
+		cancel()
+		if err := wait.Recv(t, "the run's end", done); !errors.Is(err, context.Canceled) {
+			t.Errorf("run ended with %v", err)
+		}
+		if !reflect.DeepEqual(accountsOf(t, d.store), before) || len(subscriptionsOf(t, d)) != 0 || secretOf(t, d.secrets, MemoryKey) != "" {
+			t.Error("a cancelled run added or remembered something")
+		}
+		late, stop := context.WithCancel(ctx)
+		last := &lateAsker{cancel: stop, last: 3}
+		e := deviceWithAnotherPassword(t, original)
+		if _, err := e.exchange().Run(late, exportBundle(t, sender(t).exchange()), last); !errors.Is(err, context.Canceled) || len(subscriptionsOf(t, e)) != 0 {
+			t.Errorf("run ended with %v", err)
+		}
+		bare := newDevice(t)
+		addSubscription(t, bare, "6f1d3c0e8b2a4d7e9a512c4b7e0f1a33", "Holidays", 0x2E9E6B, holidaysAddress)
+		none := newDevice(t)
+		asked := &scripted{}
+		if _, err := none.exchange().Run(ctx, exportBundle(t, bare.exchange()), asked); err != nil || len(asked.asked) != 1 || asked.asked[0].Kind != QuestionList || !slices.Contains(asked.asked[0].Items, calendarItem("Holidays")) {
+			t.Errorf("asked %+v %v", asked.asked, err)
+		}
 
-	if _, err := d.exchange().Run(ctx, b, asker); !errors.Is(err, context.Canceled) {
-		t.Errorf("run ended with %v", err)
+		mixed := exportBundle(t, sender(t).exchange(futurePart{}, recordingPart{name: "broken", log: &orderLog{}}))
+		listed := &scripted{}
+		if _, err := newDevice(t).exchange(brokenPart{t: t}).Run(ctx, mixed, listed); err != nil {
+			t.Fatal(err)
+		}
+		list := listed.asked[0]
+		if list.Device != "Test phone" || list.Created == "" || !slices.Equal(list.NotInThisBuild, []string{"Future things"}) || !slices.Equal(list.Unreadable, []string{"Broken things"}) {
+			t.Errorf("the list %+v", list)
+		}
+		saving, plain := passwordAccount("pat@example.org"), passwordAccount("bo@example.org")
+		saving.SavesContactsToPhone = true
+		o := newDevice(t)
+		mustSave(t, o.store, saving)
+		mustSave(t, o.store, plain)
+		rep, err := newDevice(t).exchange().Run(ctx, exportBundle(t, o.exchange()), &scripted{})
+		if err != nil || !slices.Equal(rep.SavesContactsToPhone, []Item{accountItem("pat@example.org")}) {
+			t.Errorf("saving to the phone %+v %v", rep.SavesContactsToPhone, err)
+		}
+	}) {
+		return
 	}
-	if after := accountsOf(t, d.store); !reflect.DeepEqual(after, before) || len(subscriptionsOf(t, d)) != 0 {
-		t.Error("something was added")
-	}
-	if v := secretOf(t, d.secrets, accounts.PasswordKey(before[0].ID)); v != "chosen here" {
-		t.Errorf("password %q", v)
-	}
-}
 
-// A setup without accounts (only a subscribed calendar) still lists what comes, and asks before
-// adding it.
-func TestARunWithoutAccountsStillAsks(t *testing.T) {
-	original := newDevice(t)
-	addSubscription(t, original, "6f1d3c0e8b2a4d7e9a512c4b7e0f1a33", "Holidays", 0x2E9E6B, holidaysAddress)
-	b := exportBundle(t, original.exchange())
-	d := newDevice(t)
-	asker := &scripted{}
-
-	if _, err := d.exchange().Run(context.Background(), b, asker); err != nil {
-		t.Fatal(err)
+	if !t.Run("the memory round trips through the secret store; a missing or unreadable one is empty", func(t *testing.T) {
+		secrets := &fake.Secrets{}
+		m := Memory{Kept: map[string]string{"accounts/password:pat@example.org": "abc"}, LeftOff: []string{"work@example.org"}}
+		if err := m.Save(secrets); err != nil || !reflect.DeepEqual(LoadMemory(secrets), m) || !reflect.DeepEqual(secrets.Keys(), []string{MemoryKey}) {
+			t.Errorf("loaded %+v %v", LoadMemory(secrets), err)
+		}
+		if !reflect.DeepEqual(LoadMemory(&fake.Secrets{}), Memory{}) {
+			t.Error("a missing memory is not empty")
+		}
+		for _, held := range []string{"not json", `{"kept":{"a":1}}`, `{"leftOff":[` + strings.Repeat(`"a@example.org",`, maxMemoryEntries) + `"b@example.org"]}`} {
+			bad := &fake.Secrets{}
+			mustSet(t, bad, MemoryKey, held)
+			if _, ok := storedMemory(bad); ok || !reflect.DeepEqual(LoadMemory(bad), Memory{}) {
+				t.Errorf("%.20s: read as held", held)
+			}
+		}
+		if _, ok := storedMemory(&fake.Secrets{Err: errors.New("locked")}); ok {
+			t.Error("a locked store read as empty")
+		}
+		memorySeeds(t, func(held []byte) { checkMemory(t, held) })
+	}) {
+		return
 	}
-	if len(asker.asked) != 1 || asker.asked[0].Kind != QuestionList || !slices.Contains(asker.asked[0].Items, calendarItem("Holidays")) {
-		t.Errorf("asked %+v", asker.asked)
-	}
-}
-
-// PreviewFile opens the file with pass and reads what each part holds, and how it differs from
-// this device; nothing is added.
-func (e *Exchange) PreviewFile(ctx context.Context, file []byte, pass adapter.Passphrase) (Preview, error) {
-	b, err := adapter.ReadBundle(file, pass)
-	if err != nil {
-		return Preview{}, err
-	}
-	return e.Preview(ctx, b), nil
 }

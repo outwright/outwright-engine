@@ -20,8 +20,12 @@ import (
 
 var endTurn = acp.PromptResponse{StopReason: acp.StopReasonEndTurn}
 
+// receivedKey carries when the router took a prompt, for the command's log line (execute).
+type receivedKey struct{}
+
 // Prompt routes one prompt: a control envelope, the control plane, the catalog, or a command.
 func (c *conn) Prompt(ctx context.Context, p acp.PromptRequest) (acp.PromptResponse, error) {
+	ctx = context.WithValue(ctx, receivedKey{}, time.Now())
 	<-c.ready
 	// A cancel of the session ends whatever runs on it.
 	ctx, done := c.running(p.SessionId, ctx)
@@ -98,6 +102,10 @@ func (c *conn) command(ctx, fctx context.Context, f *flight, session acp.Session
 	// A read writes nothing and asks nothing: it runs on the asking connection, as no job.
 	id := newID()
 	sink := &sessionSink{c: c, session: session, jobID: id}
+	if c.ownersApp() {
+		// The owner's reads have a connection of their own, none the engine's work waits for.
+		fctx = model.OwnersRead(fctx)
+	}
 	ev, _ := c.s.execute(fctx, id, spec, creq, sink)
 	c.emit(ctx, session, ev)
 }
@@ -119,8 +127,12 @@ func (s *Server) execute(ctx context.Context, jobID string, spec commands.Spec, 
 			ev = errorEvent(jobID, protocol.FailedCode(spec.Name), "the command failed unexpectedly")
 		}
 		ev = scrubEvent(ev, secrets)
-		s.log.Info("command", append([]any{"job", jobID, "command", spec.Name, "outcome", outcome(ev),
-			"ms", time.Since(started).Milliseconds()}, logged...)...)
+		line := []any{"job", jobID, "command", spec.Name, "outcome", outcome(ev), "ms", time.Since(started).Milliseconds()}
+		if received, ok := ctx.Value(receivedKey{}).(time.Time); ok {
+			// How long it waited from the router taking it to its start: ms alone cannot show it.
+			line = append(line, "waited_ms", started.Sub(received).Milliseconds())
+		}
+		s.log.Info("command", append(line, logged...)...)
 	}()
 	if s.cfg.Active != nil {
 		s.cfg.Active()
@@ -183,14 +195,14 @@ type sessionSink struct {
 }
 
 func (k *sessionSink) Progress(note string) {
-	k.c.emit(context.Background(), k.session, protocol.Event{Type: protocol.TypeProgress, JobID: k.jobID, Note: note})
+	k.c.emit(k.c.life, k.session, protocol.Event{Type: protocol.TypeProgress, JobID: k.jobID, Note: note})
 }
 
 // Report tells the submitting client what the read found so far (commands.Reporter).
 func (k *sessionSink) Report(note string, payload any) {
 	e := progressEvent(note, payload)
 	e.JobID = k.jobID
-	k.c.emit(context.Background(), k.session, e)
+	k.c.emit(k.c.life, k.session, e)
 }
 
 func (k *sessionSink) Ask(ctx context.Context, q protocol.Ask) (protocol.Answer, error) {

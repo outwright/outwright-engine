@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"github.com/outwright/outwright-engine/model"
 )
 
 // Upkeep is the store's own work in the background: what a migration leaves to be done to the
@@ -31,6 +33,10 @@ type UpkeepOptions struct {
 	// NamesFromBody is the names a held body gives its parts, by section (the reader's, for the
 	// parts the sender named); nil leaves the files kept without a name for their opening.
 	NamesFromBody func(raw []byte) map[string]string
+	// EventSeries is the series a calendar object the store keeps reads as (Graph's JSON for a
+	// Graph account, else iCalendar), for the join links' fill (joinsStep); nil leaves the fill
+	// for a run that has one.
+	EventSeries func(object []byte, graph bool) (model.EventSeries, bool)
 }
 
 // spaceMargin is the room the upkeep leaves free on the store's disk beside four times the last
@@ -68,7 +74,8 @@ func (s *Store) RunUpkeep(ctx context.Context, o UpkeepOptions) error {
 		}
 		return true, s.statisticsKept(ctx, newest)
 	}
-	steps := []func(context.Context) (bool, error){s.fillStep, s.copiesStep, s.peopleStep, s.namesStep(o.DecodeName, o.NamesFromBody), s.mergeStep, statistics,
+	steps := []func(context.Context) (bool, error){s.fillStep, s.copiesStep, s.peopleStep, s.peopleAccountStep, s.namesStep(o.DecodeName, o.NamesFromBody),
+		s.joinsStep(o.EventSeries), s.mergeStep, statistics,
 		roomy(s.moveStep), roomy(s.compactStep), statistics}
 	// Removals cut off go first; one that fails is tried again at the next run, and keeps none of
 	// the other steps from theirs.
@@ -104,6 +111,14 @@ func (s *Store) RunUpkeep(ctx context.Context, o UpkeepOptions) error {
 	return leavingErr
 }
 
+// lowSpaceTimer fires once the upkeep has waited d for room (Store.lowSpaceAfter).
+func (s *Store) lowSpaceTimer(d time.Duration) <-chan time.Time {
+	if s.lowSpaceAfter != nil {
+		return s.lowSpaceAfter(d)
+	}
+	return time.After(d)
+}
+
 // roomFor waits while the store's disk has less free than four times the body move's last group
 // and spaceMargin, looking again every lowSpaceWait, until ctx ends.
 func (s *Store) roomFor(ctx context.Context, o UpkeepOptions) error {
@@ -119,7 +134,7 @@ func (s *Store) roomFor(ctx context.Context, o UpkeepOptions) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(s.lowSpaceWait):
+		case <-s.lowSpaceTimer(s.lowSpaceWait):
 		}
 	}
 }
@@ -137,26 +152,44 @@ const mergePages = 1
 // into one, mergePages at a time. Each write of mail adds a segment, which FTS5 merges only level
 // by level, so a word checked through the index (find.go) would seek in each of a dozen or more;
 // merged, it seeks in one. done is whether the index is one segment, or the merge did nothing.
+//
+// A group carries on the merge under way, or merges a level that has filled (a positive merge);
+// only when it finds none does it begin merging every segment into one (a negative merge). A
+// negative merge gathers every segment there is into the merge it begins, the ones written since
+// included, so asked for between writes it is never done, and the index grows to FTS5's 2000
+// segments, where every write of it fails; a positive one finishes it, a store already there too.
+// FTS5 tells a merge that did nothing by total_changes growing by less than two.
 func (s *Store) mergeStep(ctx context.Context) (bool, error) {
 	var done bool
 	err := s.writeClassRows(ctx, classUpkeep, opMerge, 0, func(tx execer) error {
-		var segments, before, after int64
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT segid), total_changes() FROM message_fts_idx`).
-			Scan(&segments, &before); err != nil {
+		var segments int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT segid) FROM message_fts_idx`).Scan(&segments); err != nil {
 			return err
 		}
 		if segments <= 1 {
 			done = true
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO message_fts (message_fts, rank) VALUES ('merge', ?)`, -mergePages); err != nil {
+		merged := func(pages int) (bool, error) {
+			var before, after int64
+			if err := tx.QueryRowContext(ctx, `SELECT total_changes()`).Scan(&before); err != nil {
+				return false, err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO message_fts (message_fts, rank) VALUES ('merge', ?)`, pages); err != nil {
+				return false, err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT total_changes()`).Scan(&after); err != nil {
+				return false, err
+			}
+			return after-before >= 2, nil
+		}
+		worked, err := merged(mergePages)
+		if err != nil || worked {
 			return err
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT total_changes()`).Scan(&after); err != nil {
-			return err
-		}
-		done = after == before
-		return nil
+		worked, err = merged(-mergePages)
+		done = !worked
+		return err
 	})
 	return done, err
 }

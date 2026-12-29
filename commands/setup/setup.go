@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/outwright/outwright-engine/commands"
 	"github.com/outwright/outwright-engine/commands/transfer"
@@ -27,16 +28,21 @@ type Deps struct {
 	// Transfers holds the setup files between their pieces, read and sent through the transfer
 	// commands; nil gets one of the commands' own.
 	Transfers *transfer.Transfers
+	// MaxFile is the largest setup file taken; zero is the format's (protocol.SetupMaxFile).
+	MaxFile int
+	// PairingOnly is setups moving by pairing alone: no setup.export and no setup.import.
+	PairingOnly bool
+	// OwnerSign makes, on the owner of a pairing's sink, what a part signs with, put in the
+	// pairing's context (setupservice.WithSignFunc); nil gives none.
+	OwnerSign func(commands.Owner) setupservice.SignFunc
 }
 
 // ExportAnswer is setup.export's answer: the download its file is read through (transfer.download)
-// and the file's size, and the passphrase made for it when none was given. Only the client that
-// asked sees the download and the passphrase.
+// and the file's size. Only the client that asked sees the download.
 type ExportAnswer struct {
-	Download   string              `json:"download"`
-	Size       int                 `json:"size"`
-	Passphrase string              `json:"passphrase,omitempty"`
-	Items      []setupservice.Item `json:"items"`
+	Download string              `json:"download"`
+	Size     int                 `json:"size"`
+	Items    []setupservice.Item `json:"items"`
 }
 
 // PairAnswer is setup.pair's answer: which way the setup went, the other device's name, and on
@@ -46,6 +52,9 @@ type PairAnswer struct {
 	Device   string               `json:"device,omitempty"`
 	Restored bool                 `json:"restored,omitempty"`
 	Report   *setupservice.Report `json:"report,omitempty"`
+	// SignIn is, on the receiving side, how the accounts a part named got their sign-in
+	// (setupservice.Paired.SignIn).
+	SignIn string `json:"signIn,omitempty"`
 }
 
 const group = "Setup"
@@ -54,19 +63,23 @@ const group = "Setup"
 // setup's.
 var reportTrusted = []string{"kind", "reason", "failure"}
 
-// secretsReport is the confirm's report for a command whose asker can take every password and
+// SecretsReport is the confirm's report for a command whose asker can take every password and
 // key: the program that asked gets the file, or can hold the code of the device it goes to.
-var secretsReport = json.RawMessage(`{"requester_gets_secrets":true}`)
+var SecretsReport = json.RawMessage(`{"requester_gets_secrets":true}`)
 
 // Commands is setup.items and setup.words (read), and setup.export, setup.import, setup.pair and
-// setup.send, of the accounts class.
+// setup.send, of the accounts class; where setups move by pairing alone (PairingOnly), without the
+// setup file's two.
 // setup.export and setup.send hand the program asking every password and key: they are not for
 // agents, and their confirm says so.
 func Commands(d Deps) []commands.Spec {
 	if d.Transfers == nil {
 		d.Transfers = transfer.New()
 	}
-	return []commands.Spec{
+	if d.MaxFile <= 0 {
+		d.MaxFile = protocol.SetupMaxFile
+	}
+	specs := []commands.Spec{
 		{
 			Command: protocol.Command{
 				Name: "setup.items", CLIPath: "setup preview", Title: "What a setup carries", Group: group,
@@ -91,18 +104,35 @@ func Commands(d Deps) []commands.Spec {
 		},
 		{
 			Command: protocol.Command{
+				Name: "setup.strength", Title: "How strong a passphrase being typed is", Group: group,
+				Summary: "How far a passphrase being typed has got toward what a setup file needs, and whether it is there.",
+				Class:   protocol.ClassRead, Read: true, NotForAgents: true,
+				Params:  []protocol.Param{{Name: "passphrase", Kind: protocol.KindString, Required: true, Secret: true}},
+				Trusted: []string{"share", "enough"},
+			},
+			Run: func(_ context.Context, req commands.Request, _ commands.Sink) (commands.Result, error) {
+				share, enough := setupservice.PassphraseStrength(req.Params["passphrase"])
+				answer := "Not strong enough yet."
+				if enough {
+					answer = "Strong enough."
+				}
+				return commands.Result{Payload: StrengthAnswer{Share: share, Enough: enough}, Answer: answer}, nil
+			},
+		},
+		{
+			Command: protocol.Command{
 				Name: "setup.export", CLIPath: "setup export", CLICommon: true, Title: "Make a setup file", Group: group,
 				Summary: "Make a setup file of this computer's accounts and keys, to bring them to another device. " +
-					"It is locked with a passphrase you type, or with six words made for you and shown once.",
+					"It is locked with a passphrase you choose: a sentence only you would think of.",
 				Class: protocol.ClassAccounts, NotForAgents: true, CLI: true,
-				Params: []protocol.Param{{Name: "passphrase", Kind: protocol.KindString, Secret: true, Twice: true,
-					Help: "Passphrase (Enter to have one made for you)"}},
-				Trusted: []string{"download", "size", "passphrase", "kind", "failure"},
+				Params: []protocol.Param{{Name: "passphrase", Kind: protocol.KindString, Required: true, Secret: true, Twice: true,
+					Help: "Passphrase (a sentence only you would think of)"}},
+				Trusted: []string{"download", "size", "kind", "failure"},
 			},
 			Run: d.export,
 			Confirm: func(commands.Request) protocol.Ask {
 				return protocol.Ask{Text: "Make a setup file of your accounts and keys? Whoever gets the file and its passphrase gets every password and key in it.",
-					Report: secretsReport}
+					Report: SecretsReport}
 			},
 		},
 		{
@@ -123,7 +153,7 @@ func Commands(d Deps) []commands.Spec {
 			// The file is taken as the job starts, so an upload goes from the daemon's hold however the
 			// job ends.
 			Prepare: func(_ context.Context, req commands.Request) (any, error) {
-				return importedFile(d.Transfers, req.Params)
+				return importedFile(d.Transfers, d.MaxFile, req.Params)
 			},
 			Run:     d.importFile,
 			Confirm: func(commands.Request) protocol.Ask { return protocol.Ask{Text: "Bring a setup here from a file?"} },
@@ -166,10 +196,18 @@ func Commands(d Deps) []commands.Spec {
 				if req.Params["code"] != "" {
 					text = "Send your accounts and keys to the device that shows this code?"
 				}
-				return protocol.Ask{Text: text + " The device it goes to gets every password and key.", Report: secretsReport}
+				return protocol.Ask{Text: text + " The device it goes to gets every password and key.", Report: SecretsReport}
 			},
 		},
 	}
+	if d.PairingOnly {
+		specs = slices.DeleteFunc(specs, func(s commands.Spec) bool { return s.Name == "setup.export" || s.Name == "setup.import" })
+		// Pairing is then the everyday way, as the file is elsewhere.
+		for i := range specs {
+			specs[i].CLICommon = specs[i].CLICommon || specs[i].Name == "setup.pair"
+		}
+	}
+	return specs
 }
 
 func (d Deps) exchange() (*setupservice.Exchange, error) {
@@ -185,6 +223,13 @@ const suggestedWords = 4
 // WordsAnswer is setup.words' answer: the list's words that begin with what was typed.
 type WordsAnswer struct {
 	Words []string `json:"words"`
+}
+
+// StrengthAnswer is setup.strength's answer: how far the passphrase has got toward a setup file's
+// floor, in percent, and whether it is there.
+type StrengthAnswer struct {
+	Share  int  `json:"share"`
+	Enough bool `json:"enough"`
 }
 
 // ItemsAnswer is setup.items' answer: what a setup made now would carry.
@@ -209,7 +254,7 @@ func (d Deps) export(ctx context.Context, req commands.Request, _ commands.Sink)
 	if err != nil {
 		return commands.Result{}, err
 	}
-	file, generated, items, err := e.ExportTyped(ctx, req.Params["passphrase"])
+	file, items, err := e.ExportTyped(ctx, req.Params["passphrase"])
 	if err != nil {
 		return commands.Result{}, setupErr("setup.export", err)
 	}
@@ -217,16 +262,11 @@ func (d Deps) export(ctx context.Context, req commands.Request, _ commands.Sink)
 		items = []setupservice.Item{}
 	}
 	token := d.Transfers.Offer(file)
-	res := commands.Result{
-		Payload: ExportAnswer{Download: token, Size: len(file), Passphrase: generated, Items: items},
+	return commands.Result{
+		Payload: ExportAnswer{Download: token, Size: len(file), Items: items},
 		Answer:  "Made a setup file of " + noun(len(items), "item") + ".",
 		Private: []string{token},
-	}
-	if generated != "" {
-		// Shown once, to the client that asked alone: the owner writes it down.
-		res.Private = append(res.Private, generated)
-	}
-	return res, nil
+	}, nil
 }
 
 func (d Deps) importFile(ctx context.Context, req commands.Request, sink commands.Sink) (commands.Result, error) {
@@ -236,7 +276,7 @@ func (d Deps) importFile(ctx context.Context, req commands.Request, sink command
 	}
 	file, prepared := req.Prepared.([]byte)
 	if !prepared {
-		if file, err = importedFile(d.Transfers, req.Params); err != nil {
+		if file, err = importedFile(d.Transfers, d.MaxFile, req.Params); err != nil {
 			return commands.Result{}, err
 		}
 	}
@@ -245,8 +285,8 @@ func (d Deps) importFile(ctx context.Context, req commands.Request, sink command
 		// The phone's handover: its own setup, brought to its new engine asking nothing.
 		report, err = e.ImportHandover(ctx, file, req.Params["passphrase"])
 	} else {
-		var asker asker
-		if asker, err = ownerAsker(sink); err != nil {
+		var asker setupservice.Asker
+		if asker, err = OwnerAsker(sink); err != nil {
 			return commands.Result{}, err
 		}
 		report, err = e.ImportTyped(ctx, file, req.Params["passphrase"], asker)
@@ -269,6 +309,9 @@ func (d Deps) pair(ctx context.Context, req commands.Request, sink commands.Sink
 	if err != nil {
 		return commands.Result{}, err
 	}
+	if d.OwnerSign != nil {
+		ctx = setupservice.WithSignFunc(ctx, d.OwnerSign(asker.owner))
+	}
 	pairing := d.Pairing
 	pairing.Exchange = e
 	show := func(code string) error {
@@ -287,7 +330,7 @@ func (d Deps) pair(ctx context.Context, req commands.Request, sink commands.Sink
 		if sends {
 			command = "setup.send"
 		}
-		return commands.Result{}, setupErr(command, err)
+		return commands.Result{}, d.pairingErr(command, err)
 	}
 	answer := PairAnswer{Sent: paired.Sent, Device: paired.Device, Restored: paired.Restored}
 	if paired.Sent {
@@ -298,6 +341,7 @@ func (d Deps) pair(ctx context.Context, req commands.Request, sink commands.Sink
 		return commands.Result{Payload: answer, Answer: text}, nil
 	}
 	answer.Report = &paired.Report
+	answer.SignIn = paired.SignIn
 	if err := d.changed(ctx, paired.Report); err != nil {
 		return commands.Result{}, err
 	}
@@ -309,6 +353,9 @@ var stepNotes = map[setupservice.StepName]string{
 	setupservice.StepFinding:   "Looking for the other device",
 	setupservice.StepConnected: "Connected to the other device",
 	setupservice.StepSent:      "Sent; the other device brings it in",
+	setupservice.StepConfirm:   "Type the code shown here on your other device",
+	setupservice.StepApprove:   "Approve the other device's sign-in on the page that opened",
+	setupservice.StepApproving: "Approve the sign-in on your other device",
 }
 
 func (d Deps) changed(ctx context.Context, r setupservice.Report) error {
@@ -341,6 +388,8 @@ const (
 	failureNotThisWay      = "notThisWay"
 	failureNotACode        = "notACode"
 	failureNewerCode       = "newerCode"
+	failureOlderCode       = "olderCode"
+	failureWrongCode       = "wrongCode"
 	failureWrongPassphrase = "wrongPassphrase"
 	failureTooLarge        = "tooLarge"
 	failureUnsupported     = "unsupported"
@@ -351,7 +400,11 @@ const (
 	failureTimedOut        = "timedOut"
 	failureStopped         = "stopped"
 	failureConnectionLost  = "connectionLost"
+	failureDeviceLimit     = "deviceLimit"
 )
+
+// codePlusRequired is protocol.md's code for what only Plus does.
+const codePlusRequired = "plus_required"
 
 // setupFailures is each failure a setup tells apart: its error, its code ("" for the command's
 // own <name>_failed), the failure named, and its text, which is ours: never the passphrase or
@@ -361,10 +414,13 @@ var setupFailures = []struct {
 	code, failure string
 	text          string
 }{
+	{setupservice.ErrDeviceLimit, codePlusRequired, failureDeviceLimit, "one more device needs Plus"},
 	{setupservice.ErrNotAPassphrase, protocol.CodeResolveFailed, failureNotAPassphrase, "the passphrase is empty or too long"},
-	{setupservice.ErrWeakPassphrase, protocol.CodeResolveFailed, failureWeakPassphrase, "the passphrase is too easy to guess"},
+	{setupservice.ErrWeakPassphrase, protocol.CodeResolveFailed, failureWeakPassphrase, "the passphrase is too easy to guess; write an unusual sentence of seven words or more"},
 	{setupservice.ErrNotThisWay, protocol.CodeResolveFailed, failureNotThisWay, "the code is for the other way round"},
 	{setupservice.ErrNewerCode, protocol.CodeResolveFailed, failureNewerCode, "the code is from a newer version of Outwright; update this one first"},
+	{setupservice.ErrOlderCode, protocol.CodeResolveFailed, failureOlderCode, "the other device has an older version of Outwright; update it, then try again"},
+	{setupservice.ErrWrongCode, "", failureWrongCode, "the code typed on the other device did not match; nothing was sent"},
 	{setupservice.ErrNotACode, protocol.CodeResolveFailed, failureNotACode, "that is not a code from Outwright on another device"},
 	{setupservice.ErrWrongPassphrase, "", failureWrongPassphrase, "the passphrase does not open the file"},
 	{setupservice.ErrTooLarge, protocol.CodeTooLarge, failureTooLarge, "the setup is larger than a setup can be"},
@@ -376,6 +432,21 @@ var setupFailures = []struct {
 	{setupservice.ErrTimedOut, "", failureTimedOut, "the other device was not found in time"},
 	{setupservice.ErrStopped, "", failureStopped, "the other device stopped the move; nothing was brought here"},
 	{setupservice.ErrConnectionLost, "", failureConnectionLost, "the connection to the other device was lost"},
+}
+
+// Failed is err as the setup commands name it, for another command that asks what a setup does
+// (a passphrase too easy to guess): its code, and why in its payload's failure.
+func Failed(command string, err error) error { return setupErr(command, err) }
+
+// pairingErr is setupErr for a pairing: where setups move by pairing alone there is no setup file
+// to make instead.
+func (d Deps) pairingErr(command string, err error) error {
+	out := setupErr(command, err)
+	var failure *commands.Failure
+	if d.PairingOnly && errors.Is(err, setupservice.ErrNoNeighbours) && errors.As(out, &failure) {
+		failure.Msg = "this computer can't look for the other device; check that Outwright may use the local network"
+	}
+	return out
 }
 
 // setupErr is a failed setup of the command named as its code, with why in its payload.
@@ -407,6 +478,10 @@ func setupErr(command string, err error) error {
 // question's structure as the report, its English words as the text.
 type asker struct{ owner commands.Owner }
 
+// OwnerAsker asks the owner through sink, as a setup brought here does: owner_needed when sink
+// cannot ask the owner.
+func OwnerAsker(sink commands.Sink) (setupservice.Asker, error) { return ownerAsker(sink) }
+
 func ownerAsker(sink commands.Sink) (asker, error) {
 	o, ok := sink.(commands.Owner)
 	if !ok {
@@ -421,12 +496,26 @@ func (a asker) Ask(ctx context.Context, q setupservice.Question) (setupservice.A
 		return setupservice.Answer{}, err
 	}
 	options := []string{protocol.AnswerUse, protocol.AnswerKeep, protocol.AnswerCancel}
-	if q.Kind == setupservice.QuestionList || q.Kind == setupservice.QuestionSend {
+	switch q.Kind {
+	case setupservice.QuestionList, setupservice.QuestionSend:
 		options = []string{protocol.AnswerUse, protocol.AnswerCancel}
+	case setupservice.QuestionCode:
+		// The answer's text is the code typed, or cancel.
+		options = []string{protocol.AnswerCancel}
 	}
-	answer, err := a.owner.AskOwner(ctx, protocol.Ask{Kind: protocol.KindSetup, Text: q.Text.English, Options: options, Report: report})
+	text := q.Text.English
+	if text == "" {
+		text = q.Title.English
+	}
+	answer, err := a.owner.AskOwner(ctx, protocol.Ask{Kind: protocol.KindSetup, Text: text, Options: options, Report: report})
 	if err != nil {
 		return setupservice.Answer{}, err
+	}
+	if q.Kind == setupservice.QuestionCode {
+		if answer.Text == protocol.AnswerCancel {
+			return setupservice.Answer{}, commands.Fail(protocol.CodeDeclined, "you stopped it; nothing was brought here")
+		}
+		return setupservice.Answer{Code: answer.Text}, nil
 	}
 	switch answer.Text {
 	case protocol.AnswerUse:

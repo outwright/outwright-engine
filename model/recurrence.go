@@ -38,17 +38,7 @@ func Occurrences(series EventSeries, from, to time.Time, phone *time.Location) [
 	if lo >= hi {
 		return nil
 	}
-	firstYear := minYear
-	if w, ok := wallAt(lo, 0); ok {
-		firstYear = w.date().year
-	}
-	lastYear := maxYear
-	if w, ok := wallAt(hi, 0); ok {
-		lastYear = w.date().year
-	}
-	lastYear = max(lastYear, firstYear)
-	zlo, zhi := zoneYears(series, firstYear-1, lastYear+1)
-	l := newLayout(lo, hi, newClockBook(phone, series.Zones, zlo, zhi))
+	l := layoutFor(series, lo, hi, phone)
 	l.skip(series)
 	if series.Base != nil {
 		l.addSeriesEvent(*series.Base, series)
@@ -69,6 +59,76 @@ func Occurrences(series EventSeries, from, to time.Time, phone *time.Location) [
 		return cmp.Or(a.Start.Compare(b.Start), a.End.Compare(b.End))
 	})
 	return l.found[:min(len(l.found), OccurrenceCap)]
+}
+
+// InstancesAt is, for each of ats, whether the series has an instance starting then (an
+// instance of its rule or an RDATE, less its EXDATEs; its overrides not read), and whether that
+// is known: not when the rule's expansion spent its budget before reaching it. One expansion over
+// the span of ats, however many they are.
+func InstancesAt(series EventSeries, ats []time.Time, phone *time.Location) (is, known []bool) {
+	is, known = make([]bool, len(ats)), make([]bool, len(ats))
+	if len(ats) == 0 {
+		return is, known
+	}
+	wanted := map[int64][]int{}
+	lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
+	for i, at := range ats {
+		k := at.Unix()
+		wanted[k] = append(wanted[k], i)
+		lo, hi = min(lo, k), max(hi, k)
+	}
+	if hi < math.MaxInt64 {
+		hi++
+	}
+	l := layoutFor(series, lo, hi, phone)
+	l.skip(EventSeries{ExDates: series.ExDates})
+	mark := func(start int64) {
+		if !l.excluded[start] {
+			for _, i := range wanted[start] {
+				is[i] = true
+			}
+		}
+	}
+	whole, reached := true, int64(math.MinInt64)
+	if series.Base != nil {
+		if sh, ok := newShape(*series.Base, l.book); ok {
+			if series.Rule != nil {
+				whole = l.walk(*series.Rule, sh, func(w wallTime) bool {
+					start := sh.occurrenceStart(w, sh.clock)
+					mark(start)
+					reached = max(reached, start)
+					return true
+				})
+			} else {
+				mark(sh.occurrenceStart(sh.start, sh.clock))
+			}
+			for _, r := range series.RDates[:min(len(series.RDates), listCap)] {
+				if w, clock, ok := l.book.locate(r); ok {
+					mark(sh.occurrenceStart(w, clock))
+				}
+			}
+		}
+	}
+	for i, at := range ats {
+		known[i] = whole || at.Unix() <= reached
+	}
+	return is, known
+}
+
+// layoutFor is an empty layout of the window [lo, hi), with the clocks of the series' zones over
+// the years it spans.
+func layoutFor(series EventSeries, lo, hi int64, phone *time.Location) *layout {
+	firstYear := minYear
+	if w, ok := wallAt(lo, 0); ok {
+		firstYear = w.date().year
+	}
+	lastYear := maxYear
+	if w, ok := wallAt(hi, 0); ok {
+		lastYear = w.date().year
+	}
+	lastYear = max(lastYear, firstYear)
+	zlo, zhi := zoneYears(series, firstYear-1, lastYear+1)
+	return newLayout(lo, hi, newClockBook(phone, series.Zones, zlo, zhi))
 }
 
 // RangeHolding is the override for this and later occurrences whose segment holds the series'
@@ -380,6 +440,13 @@ func (l *layout) addSeriesEvent(base EventDetails, series EventSeries) {
 }
 
 func (l *layout) expand(rule RecurrenceRule, sh shape, base EventDetails) {
+	l.walk(rule, sh, func(w wallTime) bool { return l.offer(w, sh.clock, sh, base, ptrTo(base.Start.moved(w))) })
+}
+
+// walk gives emit the rule's instances as wall times of the series' clock, in order, from near
+// the window to just past it, until emit returns false; false when the budget of work ran out
+// first.
+func (l *layout) walk(rule RecurrenceRule, sh shape, emit func(wallTime) bool) bool {
 	const slack = 2 * secondsPerDay
 	earlier, later := l.reach()
 	stopAfter, ok := wallAt(l.to, slack+earlier)
@@ -398,8 +465,9 @@ func (l *layout) expand(rule RecurrenceRule, sh shape, base EventDetails) {
 		if skipTo != nil && w < *skipTo {
 			return true
 		}
-		return l.offer(w, sh.clock, sh, base, ptrTo(base.Start.moved(w)))
+		return emit(w)
 	})
+	return budget > 0
 }
 
 // untilWall is UNTIL as a wall time of the series' clock; a date includes its whole day.

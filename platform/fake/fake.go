@@ -5,9 +5,15 @@ package fake
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
 	"net"
 	"slices"
-	"strconv"
 	"sync"
 	"time"
 
@@ -86,6 +92,13 @@ func (a *Alert) Withdrawn() int {
 type Peers struct {
 	mu       sync.Mutex
 	Verdicts []bool
+}
+
+// Say scripts the next verdicts in place of those left, while a daemon asks for them.
+func (p *Peers) Say(verdicts ...bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.Verdicts = verdicts
 }
 
 // IsOurApp answers the next scripted verdict.
@@ -176,6 +189,69 @@ func (s *Secrets) RemoveAll() error {
 	}
 	clear(s.values)
 	return nil
+}
+
+// List is every key with a value.
+func (s *Secrets) List() ([]string, error) {
+	s.mu.Lock()
+	err := s.Err
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return s.Keys(), nil
+}
+
+// Enclave is a device's security chip in memory: a value sealed by one Enclave opens with it
+// alone. Err fails every call, as a chip before the first unlock or one whose key is gone.
+type Enclave struct {
+	mu  sync.Mutex
+	key []byte
+	Err error
+}
+
+func (e *Enclave) aead() (cipher.AEAD, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.Err != nil {
+		return nil, e.Err
+	}
+	if e.key == nil {
+		e.key = make([]byte, 32)
+		if _, err := rand.Read(e.key); err != nil {
+			return nil, err
+		}
+	}
+	block, err := aes.NewCipher(e.key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+// Seal seals plain with the chip's key.
+func (e *Enclave) Seal(plain []byte) ([]byte, error) {
+	a, err := e.aead()
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, a.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return a.Seal(nonce, nonce, plain, nil), nil
+}
+
+// Unseal opens what this chip sealed.
+func (e *Enclave) Unseal(sealed []byte) ([]byte, error) {
+	a, err := e.aead()
+	if err != nil {
+		return nil, err
+	}
+	if len(sealed) < a.NonceSize() {
+		return nil, errors.New("fake: not sealed by this chip")
+	}
+	return a.Open(nil, sealed[:a.NonceSize()], sealed[a.NonceSize():], nil)
 }
 
 // Keys is every key with a value, for tests that look for what is left.
@@ -321,137 +397,69 @@ func (a *Announcer) Chimes() int {
 	return a.chimes
 }
 
-// Attester is a device attestation in memory: one key, whose attestations and assertions are the
-// challenge's bytes.
-type Attester struct {
-	mu      sync.Mutex
-	key     string
-	forgot  int
-	counter int
-	// AssertErr, while set, is what every assertion fails with.
-	AssertErr error
-	asserted  int
-	// keyErr, while set, is what every assertion with the key held now fails with, until it is
-	// forgotten (a key the system no longer has).
-	keyErr error
-	// attestKeyErr, while set, is what every attestation with the key held now fails with, until
-	// it is forgotten (a key another install made, which this one cannot attest).
-	attestKeyErr error
-	// AttestErr, while set, is what every attestation fails with, whatever the key.
-	AttestErr error
-	// keyIDErr, while set, is what every KeyID fails with (the keychain answering no).
-	keyIDErr error
-	attested int
+// DeviceKey is a device's signing key in memory. Err fails every call but Replace, which clears it
+// and makes another key.
+type DeviceKey struct {
+	mu  sync.Mutex
+	key *ecdsa.PrivateKey
+	Err error
 }
 
-// KeyID is the attester's key, made on first use.
-func (a *Attester) KeyID(context.Context) (string, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.keyIDErr != nil {
-		return "", a.keyIDErr
+func (d *DeviceKey) made() (*ecdsa.PrivateKey, error) {
+	if d.Err != nil {
+		return nil, d.Err
 	}
-	if a.key == "" {
-		a.counter++
-		a.key = "key" + strconv.Itoa(a.counter)
+	if d.key == nil {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		d.key = key
 	}
-	return a.key, nil
+	return d.key, nil
 }
 
-// Attest answers the challenge as the attestation.
-func (a *Attester) Attest(_ context.Context, _, challenge string) ([]byte, error) {
-	a.mu.Lock()
-	err := a.AttestErr
-	if err == nil {
-		err = a.attestKeyErr
-	}
-	a.attested++
-	a.mu.Unlock()
+// Fail has every call fail with err, until Replace; nil has them work.
+func (d *DeviceKey) Fail(err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.Err = err
+}
+
+// PublicKey is the key's public half.
+func (d *DeviceKey) PublicKey() ([]byte, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	key, err := d.made()
 	if err != nil {
 		return nil, err
 	}
-	return []byte("attest:" + challenge), nil
+	return key.PublicKey.Bytes()
 }
 
-// Attested is how many attestations were asked for, failed ones included.
-func (a *Attester) Attested() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.attested
-}
-
-// FailKeyID has every KeyID fail with err from now on; nil makes it work again.
-func (a *Attester) FailKeyID(err error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.keyIDErr = err
-}
-
-// FailAttests has every attestation fail with err from now on; nil makes them work again.
-func (a *Attester) FailAttests(err error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.AttestErr = err
-}
-
-// FailAttestsUntilForgotten has every attestation fail with err until the key is forgotten: the
-// key kept is one the system will not attest.
-func (a *Attester) FailAttestsUntilForgotten(err error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.attestKeyErr = err
-}
-
-// Assert answers the challenge as the assertion.
-func (a *Attester) Assert(_ context.Context, _, challenge string) ([]byte, error) {
-	a.mu.Lock()
-	err := a.AssertErr
-	if err == nil {
-		err = a.keyErr
-	}
-	a.asserted++
-	a.mu.Unlock()
+// Sign signs message.
+func (d *DeviceKey) Sign(message []byte) ([]byte, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	key, err := d.made()
 	if err != nil {
 		return nil, err
 	}
-	return []byte("assert:" + challenge), nil
+	sum := sha256.Sum256(message)
+	r, s, err := ecdsa.Sign(rand.Reader, key, sum[:])
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 64)
+	r.FillBytes(out[:32])
+	s.FillBytes(out[32:])
+	return out, nil
 }
 
-// Asserted is how many assertions were asked for, failed ones included.
-func (a *Attester) Asserted() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.asserted
-}
-
-// FailAsserts has every assertion fail with err from now on; nil makes them work again.
-func (a *Attester) FailAsserts(err error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.AssertErr = err
-}
-
-// FailAssertsUntilForgotten has every assertion fail with err until the key is forgotten: the
-// system no longer has the key the relay knows.
-func (a *Attester) FailAssertsUntilForgotten(err error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.keyErr = err
-}
-
-// ForgetKey drops the key; the next KeyID makes a new one.
-func (a *Attester) ForgetKey(context.Context) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.key = ""
-	a.keyErr = nil
-	a.attestKeyErr = nil
-	a.forgot++
-}
-
-// Forgotten is how often the key was forgotten.
-func (a *Attester) Forgotten() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.forgot
+// Replace drops the key and its failure.
+func (d *DeviceKey) Replace() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.key, d.Err = nil, nil
+	return nil
 }

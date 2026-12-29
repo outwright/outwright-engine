@@ -6,6 +6,7 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	acp "github.com/coder/acp-go-sdk"
 
@@ -53,6 +54,11 @@ func (k *jobSink) AskOwner(ctx context.Context, q protocol.Ask) (protocol.Answer
 		q.Kind = protocol.KindSetup
 	}
 	targets := k.owners()
+	if q.Kind == protocol.KindPresence {
+		// The signing key is the app's: a client that only says it can put questions to the owner
+		// could answer with anything.
+		targets = slices.DeleteFunc(targets, func(r reach) bool { return !r.c.ownersApp() })
+	}
 	return k.s.waitForAnswer(ctx, k.j, q, reasonOwner, func(ctx context.Context) (protocol.Answer, error) {
 		return askFirst(ctx, targets, q)
 	})

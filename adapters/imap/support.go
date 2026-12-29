@@ -15,14 +15,43 @@ import (
 // failure is the error of a command that ended NO or BAD.
 func failure(done *completion) error {
 	if done.status == statusBad {
-		return &Error{Kind: KindBad, Text: done.text}
+		return &Error{Kind: KindBad, Text: done.text, Command: done.verb}
 	}
 	code := responseCode(done.code, done.hasCode)
 	if code == "UNAVAILABLE" || code == "SERVERBUG" {
-		return &Error{Kind: KindUnavailable, Text: done.text, Code: code}
+		return &Error{Kind: KindUnavailable, Text: done.text, Code: code, Command: done.verb}
 	}
-	return &Error{Kind: KindNo, Text: done.text, Code: code}
+	return &Error{Kind: KindNo, Text: done.text, Code: code, Command: done.verb}
 }
+
+// signInFailure is the error of a LOGIN or AUTHENTICATE that did not end OK. A NO is a refused
+// sign-in (KindAuthenticationFailed), kept with its code: without one, with one that refuses the
+// credential (AUTHENTICATIONFAILED, AUTHORIZATIONFAILED, EXPIRED; RFC 5530), and with any other
+// (CONTACTADMIN, PRIVACYREQUIRED, ALERT, a server's own), which is the owner's to act on, never
+// the same credential sent again on a timer. Only a NO the server marks as its own failure of the
+// moment (UNAVAILABLE, SERVERBUG: KindUnavailable) or as an ask to wait (INUSE, LIMIT: KindNo) is
+// none. A BAD is KindBad with the sign-in's command. The server's words are never kept: they may
+// repeat what it was sent. No answer at all is a refusal.
+func signInFailure(done *completion) error {
+	if done == nil {
+		return &Error{Kind: KindAuthenticationFailed}
+	}
+	if done.status == statusBad {
+		return &Error{Kind: KindBad, Command: done.verb}
+	}
+	code := responseCode(done.code, done.hasCode)
+	switch code {
+	case "UNAVAILABLE", "SERVERBUG":
+		return &Error{Kind: KindUnavailable, Code: code}
+	case "INUSE", "LIMIT":
+		return &Error{Kind: KindNo, Code: code}
+	}
+	return &Error{Kind: KindAuthenticationFailed, Code: code}
+}
+
+// SignInCommand is whether command is a sign-in's (LOGIN or AUTHENTICATE): a BAD to it is the
+// account's sign-in, not a command refused for good.
+func SignInCommand(command string) bool { return command == "LOGIN" || command == "AUTHENTICATE" }
 
 // responseCode is a response code's name, upper case; empty for none or one past maxCode.
 func responseCode(code string, hasCode bool) string {

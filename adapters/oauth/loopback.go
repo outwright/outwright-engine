@@ -24,6 +24,10 @@ type LoopbackOptions struct {
 	Host string
 	// Timeout is how long the wait lasts; zero is DefaultLoopbackTimeout.
 	Timeout time.Duration
+	Issuer  IssuerCheck
+	// RunOut, once closed, ends the wait as if Timeout had passed; nil waits the real time. Only
+	// tests set it, to run the wait out by hand.
+	RunOut <-chan struct{}
 }
 
 // The pages the browser is shown when it comes back.
@@ -76,7 +80,7 @@ func Loopback(ctx context.Context, state string, o LoopbackOptions) (redirect st
 				http.NotFound(w, r)
 				return
 			}
-			code, err := Code(r.URL.Query(), state)
+			code, err := IssuedCode(r.URL.Query(), state, o.Issuer)
 			if errors.Is(err, ErrWrongState) {
 				// Not this sign-in's answer: refused, and the wait goes on for the right one.
 				http.Error(w, "not this sign-in", http.StatusBadRequest)
@@ -122,6 +126,8 @@ func Loopback(ctx context.Context, state string, o LoopbackOptions) (redirect st
 		case r := <-answered:
 			return r.code, r.err
 		case <-timer.C:
+			return "", fail(KindTimedOut)
+		case <-o.RunOut:
 			return "", fail(KindTimedOut)
 		case <-wctx.Done():
 			return "", &Error{Kind: KindCancelled, Err: wctx.Err()}

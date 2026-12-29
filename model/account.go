@@ -141,11 +141,27 @@ type Account struct {
 	MailVia MailVia `json:"mailVia,omitempty"`
 	// Tenant is the tenant id of the account's OAuth sign-in (Microsoft's), "" when unknown.
 	Tenant string `json:"tenant,omitempty"`
+	// OAuth is where an own-server account that signs in by OAuth gets its tokens: set exactly when
+	// Provider is Standard and Auth is AuthOAuth.
+	OAuth *OAuthServer `json:"oauth,omitempty"`
 	// Addresses are the extra addresses the account sends from, beside Email.
 	Addresses []SenderAddress `json:"addresses,omitempty"`
 	// ViewedFrom is, on a view of the account as one of its extra addresses (As), the account's
 	// own address; "" on the account itself. Never kept.
 	ViewedFrom string `json:"-"`
+}
+
+// OAuthServer is an own-server account's authorization server: its issuer, the client id it signs
+// in as (registered for the account by dynamic registration, or the build's client document), the
+// resources its token is for (the JMAP and DAV URLs, the bare IMAP and SMTP host names) and the
+// scopes it was signed in with, which a renewal asks for again. None of it is secret.
+type OAuthServer struct {
+	Issuer   string `json:"issuer"`
+	ClientID string `json:"clientID"`
+	// Registered: the client id was registered for this account (RFC 7591), not a client document.
+	Registered bool     `json:"registered"`
+	Resources  []string `json:"resources"`
+	Scopes     []string `json:"scopes,omitempty"`
 }
 
 // NewAccount is an account on the owner's own server, signed in with a password, its user name
@@ -191,7 +207,7 @@ func (a *Account) UnmarshalJSON(b []byte) error {
 var ErrInvalidAccount = errors.New("model: invalid account")
 
 // Validate is whether the account can be kept: an id, an address, both servers, a color, its
-// initials (CleanInitials), and its extra addresses (validateSenders).
+// authorization server exactly when it is an own-server OAuth account, its initials (CleanInitials), and its extra addresses (validateSenders).
 func (a Account) Validate() error {
 	switch {
 	case a.ID == "":
@@ -206,6 +222,8 @@ func (a Account) Validate() error {
 		return fmt.Errorf("%w: a server that is no host name or address", ErrInvalidAccount)
 	case a.ColorIndex < 0 || a.ColorIndex >= Colors:
 		return fmt.Errorf("%w: color %d", ErrInvalidAccount, a.ColorIndex)
+	case (a.OAuth != nil) != (a.Provider == Standard && a.Auth == AuthOAuth):
+		return fmt.Errorf("%w: an authorization server only for an own-server OAuth account", ErrInvalidAccount)
 	}
 	if clean, err := CleanInitials(a.Initials); err != nil || clean != a.Initials {
 		return fmt.Errorf("%w: initials %q", ErrInvalidAccount, a.Initials)

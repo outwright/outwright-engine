@@ -40,6 +40,10 @@ const (
 	WaitNetwork    Wait = "network"
 	WaitSetting    Wait = "setting"
 	WaitSignIn     Wait = "sign_in"
+	// WaitOwner is mail only the owner can set going again: its organization blocks it, or its
+	// server cannot be reached safely or does not exist. Nothing is asked of it until the owner
+	// acts.
+	WaitOwner Wait = "owner"
 )
 
 // Area is the part of an account a piece of work is in when it is in no one folder.

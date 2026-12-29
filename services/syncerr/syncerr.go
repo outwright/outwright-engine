@@ -3,7 +3,7 @@
 
 // Package syncerr is the failure of a calendar or contact sync, or of a queued change, as both
 // services name it: which part failed (the DAV server, Graph, the store, the credential), its
-// stable code, and whether another try is worth making.
+// stable code, and how it stands (failure.Of, which reads its OwnClass).
 package syncerr
 
 import (
@@ -14,7 +14,10 @@ import (
 
 	"github.com/outwright/outwright-engine/adapters/dav"
 	"github.com/outwright/outwright-engine/adapters/graph"
+	"github.com/outwright/outwright-engine/adapters/oauth"
+	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/services/accounts"
+	"github.com/outwright/outwright-engine/services/failure"
 )
 
 // Kind is which part of a sync failed.
@@ -36,6 +39,10 @@ const (
 	KindCancelled
 	// KindGraph is Graph's failure; Err is the *graph.Error.
 	KindGraph
+	// KindSignInServer is the sign-in server an OAuth token is renewed at, reached unsafely (its
+	// certificate does not verify) or not there (its name does not exist); Err is the
+	// *oauth.Error. The owner's to settle.
+	KindSignInServer
 )
 
 // Of is what syncs (calendars, contacts): each service's failures are of a type of their own, an
@@ -72,35 +79,56 @@ func (e *Error[O]) Code() string {
 	case KindStore:
 		return "store"
 	case KindNoPassword:
+		if errors.Is(e.Err, accounts.ErrNoPasswordYet) {
+			return "no_password_yet"
+		}
 		return "no_password"
 	case KindNeedsSignIn:
+		if errors.Is(e.Err, accounts.ErrNeverSignedIn) {
+			return "never_signed_in"
+		}
 		return "needs_sign_in"
 	case KindSecrets:
 		return "secrets"
 	case KindCancelled:
 		return "cancelled"
 	case KindGraph:
-		return "graph." + graphCode(e.Err)
+		return "graph." + failure.GraphCode(e.Err)
+	case KindSignInServer:
+		if errors.Is(e.Err, oauth.ErrUnknownHost) {
+			return "oauth.unknown_host"
+		}
+		return "oauth.certificate"
 	}
 	return "unknown"
 }
 
-// Retryable is whether another try is worth making without the owner doing anything: false when
-// the owner must act (no password, a sign-in gone, an address that sends the password nowhere it
-// may go).
-func (e *Error[O]) Retryable() bool {
+// CodeOf is err's Code when it is this service's failure; "" for any other.
+func CodeOf[O Of](err error) string {
+	var e *Error[O]
+	if errors.As(err, &e) {
+		return e.Code()
+	}
+	return ""
+}
+
+// OwnClass is the class syncerr's own kinds settle (failure.Owned): no password or a sign-in gone
+// wait for the owner to sign in; the store, the keychain and a sync cut short are passing. A DAV
+// or Graph failure is its error's to settle.
+func (e *Error[O]) OwnClass() (model.FailureClass, bool) {
 	switch e.Kind {
 	case KindNoPassword, KindNeedsSignIn:
-		return false
-	case KindDAV:
-		var de *dav.Error
-		if errors.As(e.Err, &de) {
-			return de.Kind != dav.KindPlainRefused && de.Kind != dav.KindOffDomainRedirect
+		return model.FailureSignIn, true
+	case KindStore, KindSecrets, KindCancelled:
+		return model.FailurePassing, true
+	case KindSignInServer:
+		// A sign-in server's name that does not exist is the network's, as imap's is.
+		if errors.Is(e.Err, oauth.ErrUnknownHost) {
+			return model.FailurePassing, true
 		}
-	case KindGraph:
-		return graphRetryable(e.Err)
+		return model.FailureOwner, true
 	}
-	return true
+	return model.FailureNone, false
 }
 
 var davCodes = map[dav.Kind]string{
@@ -108,7 +136,7 @@ var davCodes = map[dav.Kind]string{
 	dav.KindNotFound: "not_found", dav.KindPreconditionFailed: "precondition_failed",
 	dav.KindAttendeeChangeRefused: "attendee_change_refused", dav.KindTokenInvalid: "token_invalid",
 	dav.KindOffDomainRedirect: "off_domain_redirect", dav.KindStatus: "status", dav.KindMalformed: "malformed",
-	dav.KindTooLarge: "too_large",
+	dav.KindTooLarge: "too_large", dav.KindCertificate: "certificate", dav.KindUnknownHost: "unknown_host",
 }
 
 func davCode(err error) string {
@@ -123,38 +151,20 @@ func davCode(err error) string {
 	if de.Kind == dav.KindStatus {
 		name += "." + strconv.Itoa(de.Status)
 	}
-	return name
-}
-
-var graphCodes = map[graph.Kind]string{
-	graph.KindNet: "net", graph.KindToken: "net", graph.KindUnauthorized: "unauthorized", graph.KindNotFound: "not_found",
-	graph.KindForbidden: "forbidden", graph.KindConflict: "conflict", graph.KindPreconditionFailed: "precondition_failed",
-	graph.KindThrottled: "throttled", graph.KindStatus: "status", graph.KindMalformed: "malformed",
-	graph.KindTooLarge: "too_large", graph.KindOffHost: "off_host", graph.KindPlainRefused: "plain_refused",
-	graph.KindLoop: "too_large",
-}
-
-// graphCode is a Graph failure's name: "throttled", "status.503".
-func graphCode(err error) string {
-	var ge *graph.Error
-	if !errors.As(err, &ge) {
-		return "malformed"
-	}
-	name, ok := graphCodes[ge.Kind]
-	if !ok {
-		return "malformed"
-	}
-	if ge.Kind == graph.KindStatus {
-		name += "." + strconv.Itoa(ge.Status)
+	if de.Condition != "" && (de.Kind == dav.KindStatus || de.Kind == dav.KindPreconditionFailed) {
+		// dav.Condition keeps only lower-case letters, digits and '-'.
+		name += "." + de.Condition
 	}
 	return name
 }
 
-// graphRetryable: Graph's failures are worth another try, but for a link off its host or plain
-// http, which the same setup meets again.
-func graphRetryable(err error) bool {
-	var ge *graph.Error
-	return !errors.As(err, &ge) || (ge.Kind != graph.KindOffHost && ge.Kind != graph.KindPlainRefused)
+// DAVCode is the code sync gives a DAV call's failure (as DAV's Error has it): "cancelled" for a
+// context's end, "dav.malformed" for anything not the DAV adapter's.
+func DAVCode(err error) string {
+	if ended(err) {
+		return "cancelled"
+	}
+	return "dav." + davCode(err)
 }
 
 // ended is whether err is a context's end.
@@ -196,11 +206,14 @@ func Store[O Of](err error) error {
 // Credential is a credential that could not be had, as an Error: no password, a sign-in gone, a
 // context's end, else the secret store refusing.
 func Credential[O Of](err error) error {
+	if se := signInServer[O](err); se != nil {
+		return se
+	}
 	switch {
 	case errors.Is(err, accounts.ErrNoPassword):
-		return &Error[O]{Kind: KindNoPassword}
+		return &Error[O]{Kind: KindNoPassword, Err: err}
 	case errors.Is(err, accounts.ErrNeedsSignIn):
-		return &Error[O]{Kind: KindNeedsSignIn}
+		return &Error[O]{Kind: KindNeedsSignIn, Err: err}
 	case ended(err):
 		return &Error[O]{Kind: KindCancelled, Err: err}
 	}
@@ -224,11 +237,23 @@ func Graph[O Of](err error) error {
 	case ended(err):
 		return &Error[O]{Kind: KindCancelled, Err: err}
 	}
+	if se := signInServer[O](err); se != nil {
+		return se
+	}
 	var ge *graph.Error
 	if !errors.As(err, &ge) || ge.Kind == graph.KindToken {
 		return &Error[O]{Kind: KindGraph, Err: &graph.Error{Kind: graph.KindNet}}
 	}
 	return &Error[O]{Kind: KindGraph, Err: ge}
+}
+
+// signInServer is KindSignInServer when err is a renewal that failed on a sign-in server whose
+// certificate does not verify or whose name does not exist; nil for anything else.
+func signInServer[O Of](err error) *Error[O] {
+	if errors.Is(err, oauth.ErrCertificate) || errors.Is(err, oauth.ErrUnknownHost) {
+		return &Error[O]{Kind: KindSignInServer, Err: err}
+	}
+	return nil
 }
 
 // DAVKind is the DAV failure's kind; 0 for an error that is none.
@@ -257,11 +282,12 @@ func GraphKind[O Of](err error) (graph.Kind, bool) {
 	return ge.Kind, true
 }
 
-// StopsTheRound is a failure every other collection would meet too: the connection or the
-// sign-in.
+// StopsTheRound is a failure every other collection would meet too: the connection (one not made
+// safely, or to a host that does not exist, too), the sign-in or its server.
 func StopsTheRound[O Of](err error) bool {
 	k := DAVKind[O](err)
-	return k == dav.KindNet || k == dav.KindUnauthorized || errors.Is(err, &Error[O]{Kind: KindCancelled})
+	return k == dav.KindNet || k == dav.KindUnauthorized || k == dav.KindCertificate || k == dav.KindUnknownHost ||
+		errors.Is(err, &Error[O]{Kind: KindCancelled}) || errors.Is(err, &Error[O]{Kind: KindSignInServer})
 }
 
 // IsServerTrouble is a failure on the server's side: not the connection, not the sign-in, not the

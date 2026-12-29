@@ -62,12 +62,12 @@ func peopleCondition(keys []string, roles int) (string, []any) {
 func (s *Store) peopleSource(ctx context.Context, keys []string, roles int) mailSource {
 	src := mailSource{rare: true, loose: true, share: 1, path: pathCheck}
 	src.matches = func(n int) ([]int64, error) {
-		return idColumn(ctx, s.db, `SELECT DISTINCT message FROM person_message WHERE address IN (`+placeholders(len(keys))+`)
+		return idColumn(ctx, s.readDB(ctx), `SELECT DISTINCT message FROM person_message WHERE address IN (`+placeholders(len(keys))+`)
 			AND role & ? != 0 LIMIT ?`, append(anys(keys), roles, n)...)
 	}
 	src.check = func(ids []int64) ([]int64, error) {
 		cond, args := peopleCondition(keys, roles)
-		matched, err := idColumn(ctx, s.db, `SELECT m.id FROM message m WHERE m.id IN (`+placeholders(len(ids))+`) AND `+cond,
+		matched, err := idColumn(ctx, s.readDB(ctx), `SELECT m.id FROM message m WHERE m.id IN (`+placeholders(len(ids))+`) AND `+cond,
 			append(int64s(ids), args...)...)
 		if err != nil {
 			return nil, err

@@ -61,3 +61,39 @@ func checkPushIncluded(t *testing.T, value string) {
 		t.Fatalf("included %q: told %v, answered %+v", value, told, r.Payload)
 	}
 }
+
+// pushWaitSeeds are FuzzPushWait's seeds, run as unit cases by TestPushWaitSeeds.
+func pushWaitSeeds(_ testing.TB, add func(command, value string)) {
+	for _, v := range []string{"yes", "no", "", "NO", "no\n", "\x00"} {
+		add("push.enable", v)
+		add("push.disable", v)
+	}
+}
+
+func TestPushWaitSeeds(t *testing.T) {
+	pushWaitSeeds(t, func(command, value string) { checkPushWait(t, command, value) })
+}
+
+// checkPushWait is a switch given wait as value: refused when it does not resolve, else answered,
+// with no a wish kept for the service to carry out and yes the switch made.
+func checkPushWait(t *testing.T, command, value string) {
+	if command != "push.enable" && command != "push.disable" {
+		return
+	}
+	fx := newFixture(t, true)
+	spec, resolved, err := fx.reg.Resolve(command, map[string]string{"account": string(fx.account.ID), "wait": value})
+	if err != nil {
+		return
+	}
+	on := command == "push.enable"
+	r, err := spec.Run(ctx, commands.Request{Params: resolved, Owner: true}, nil)
+	if got := payload[SwitchAnswer](t, r); err != nil || got.Enabled != on {
+		t.Fatalf("%s wait %q: %+v %v", command, value, got, err)
+	}
+	fx.svc.mu.Lock()
+	defer fx.svc.mu.Unlock()
+	wished, kept := fx.svc.wished[fx.account.ID]
+	if later := resolved["wait"] == protocol.BoolNo; later != kept || kept && wished != on {
+		t.Fatalf("%s wait %q: wish %v %v", command, value, wished, kept)
+	}
+}

@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/outwright/outwright-engine/adapters/textcodec"
 )
 
 // decodeTransfer undoes a Content-Transfer-Encoding, leniently.
@@ -17,7 +19,7 @@ func decodeTransfer(b []byte, enc string) []byte {
 	case "base64":
 		return lenientBase64(b)
 	case "quoted-printable":
-		return quotedPrintable(b, false)
+		return textcodec.QuotedPrintable(b, false)
 	}
 	return b
 }
@@ -100,53 +102,6 @@ func appendDigits(out, digits []byte) []byte {
 			bits -= 8
 			out = append(out, byte(acc>>bits))
 			acc &= 1<<bits - 1
-		}
-	}
-	return out
-}
-
-func hexDigit(c byte) (byte, bool) {
-	switch {
-	case c >= '0' && c <= '9':
-		return c - '0', true
-	case c >= 'A' && c <= 'F':
-		return c - 'A' + 10, true
-	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10, true
-	}
-	return 0, false
-}
-
-// quotedPrintable reads quoted-printable, leniently; in a header, _ is a space.
-func quotedPrintable(in []byte, header bool) []byte {
-	out := make([]byte, 0, len(in))
-	for i := 0; i < len(in); {
-		c := in[i]
-		if c != '=' {
-			if header && c == '_' {
-				c = ' '
-			}
-			out = append(out, c)
-			i++
-			continue
-		}
-		if i+2 < len(in) {
-			if hi, ok := hexDigit(in[i+1]); ok {
-				if lo, ok := hexDigit(in[i+2]); ok {
-					out = append(out, hi<<4|lo)
-					i += 3
-					continue
-				}
-			}
-		}
-		switch {
-		case i+1 < len(in) && in[i+1] == '\n':
-			i += 2
-		case i+2 < len(in) && in[i+1] == '\r' && in[i+2] == '\n':
-			i += 3
-		default:
-			out = append(out, c)
-			i++
 		}
 	}
 	return out
@@ -274,7 +229,7 @@ func decodeWord(tok string) (string, bool) {
 	case "b":
 		b = lenientBase64([]byte(parts[2]))
 	case "q":
-		b = quotedPrintable([]byte(parts[2]), true)
+		b = textcodec.QuotedPrintable([]byte(parts[2]), true)
 	default:
 		return "", false
 	}

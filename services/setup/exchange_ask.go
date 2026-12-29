@@ -26,6 +26,9 @@ const (
 	// QuestionSend is the sending side's one question in a direct move: whether to send what it
 	// would to the device named, answered with a yes (no error) or a no (an error).
 	QuestionSend QuestionKind = "send"
+	// QuestionCode is the receiving side's question in a direct move: the confirmation code the
+	// other device shows, answered with Answer.Code.
+	QuestionCode QuestionKind = "code"
 )
 
 // Source is where a setup comes from, which a question names.
@@ -69,7 +72,10 @@ type Question struct {
 	// this build does not read, and those whose content could not be read ("" for a part with
 	// nothing fit to show).
 	NotInThisBuild []string `json:"notInThisBuild,omitempty"`
-	Unreadable     []string `json:"unreadable,omitempty"`
+	// Fixed is, for the list from another device, the accounts (addresses, lower case) the owner
+	// may not leave off: they come whatever the answer says.
+	Fixed      []string `json:"fixed,omitempty"`
+	Unreadable []string `json:"unreadable,omitempty"`
 	// Title, Text, Use and Keep are the question's words: its title, what it says, the answer that
 	// takes the other side's (the default) or brings the list here, and the one that keeps this
 	// device's ("" for the list).
@@ -84,6 +90,8 @@ type Question struct {
 type Answer struct {
 	UseOther bool     `json:"useOther,omitempty"`
 	LeaveOff []string `json:"leaveOff,omitempty"`
+	// Code is the confirmation code the owner typed, for QuestionCode.
+	Code string `json:"code,omitempty"`
 }
 
 // Asker asks the owner, and waits for the answer until ctx ends.
@@ -108,14 +116,21 @@ func (e *Exchange) run(ctx context.Context, b adapter.Bundle, source Source, a A
 	leaving := p.LeftOff
 	accounts := p.accounts()
 	// The list is asked whenever anything comes, accounts or not: nothing is added unseen.
+	var fixed []string
+	if source == SourceDevice {
+		fixed = e.fixed(b)
+		leaving = slices.DeleteFunc(leaving, func(address string) bool { return slices.Contains(fixed, address) })
+	}
 	if slices.ContainsFunc(p.Items, func(part PartItems) bool { return len(part.Items) > 0 }) {
-		answer, err := a.Ask(ctx, listQuestion(p, source))
+		q := listQuestion(p, source)
+		q.Fixed = fixed
+		answer, err := a.Ask(ctx, q)
 		if err != nil {
 			return Report{}, err
 		}
 		leaving = nil
 		for _, address := range answer.LeaveOff {
-			if address = strings.ToLower(address); accounts[address] {
+			if address = strings.ToLower(address); accounts[address] && !slices.Contains(fixed, address) {
 				leaving = append(leaving, address)
 			}
 		}
@@ -126,7 +141,7 @@ func (e *Exchange) run(ctx context.Context, b adapter.Bundle, source Source, a A
 		if off[strings.ToLower(d.Label)] {
 			continue
 		}
-		answer, err := a.Ask(ctx, differenceQuestion(d, source))
+		answer, err := a.Ask(ctx, DifferenceQuestion(d, source))
 		if err != nil {
 			return Report{}, err
 		}
@@ -139,7 +154,23 @@ func (e *Exchange) run(ctx context.Context, b adapter.Bundle, source Source, a A
 	}
 	// Once begun, the adding runs to its end: each item is whole or not there, and stopping
 	// between parts would leave some of the owner's answers carried out and others not.
-	return e.Restore(context.WithoutCancel(ctx), p, replacing, leaving), nil
+	return e.restore(context.WithoutCancel(ctx), p, replacing, leaving, Choices{File: source == SourceFile}), nil
+}
+
+// fixed is the accounts the parts of b that take part in a direct move fix: lower case, sorted.
+func (e *Exchange) fixed(b adapter.Bundle) []string {
+	var out []string
+	for _, pr := range pairers(e.Parts) {
+		part, ok := b.Parts[pr.(Part).Name()]
+		if !ok {
+			continue
+		}
+		for _, address := range pr.Fixed(part.Content) {
+			out = append(out, strings.ToLower(address))
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 func listQuestion(p Preview, source Source) Question {
@@ -186,8 +217,9 @@ func sendQuestion(device string, items []Item) Question {
 	return q
 }
 
-// differenceQuestion is the spec's pop-up for d: what was noticed and for which account.
-func differenceQuestion(d Difference, source Source) Question {
+// DifferenceQuestion is the spec's pop-up for d: what was noticed and for which account, as a
+// setup brought from source asks it.
+func DifferenceQuestion(d Difference, source Source) Question {
 	q := Question{Kind: QuestionKind(d.Kind), Source: source, Part: d.Part, ID: d.ID, Account: d.Label,
 		Here: d.Here, There: d.There,
 		Title: Wording{"Different on this device", "Annorlunda på den här enheten"},
@@ -211,6 +243,15 @@ func differenceQuestion(d Difference, source Source) Question {
 		} else {
 			q.Text = Wording{"The signature for " + address + " is different in the file. Use it here?",
 				"Signaturen för " + address + " skiljer sig i filen. Vill du använda den på den här enheten?"}
+		}
+	case DifferenceOwnKey:
+		// Draft, waiting for Jörgen's approval of the copy.
+		if device {
+			q.Text = Wording{"The key in use for " + address + " is a different one on your other device. Use it here?",
+				"Nyckeln som används för " + address + " är en annan på din andra enhet. Vill du använda den på den här enheten?"}
+		} else {
+			q.Text = Wording{"The key in use for " + address + " is a different one in the file. Use it here?",
+				"Nyckeln som används för " + address + " är en annan i filen. Vill du använda den på den här enheten?"}
 		}
 	case DifferenceServers:
 		q.Use = Wording{"Use them", "Använd"}

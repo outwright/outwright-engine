@@ -27,10 +27,13 @@ func padding(r rune) bool {
 // two or more of them inside a word, and those after its last visible one, except a zero width
 // joiner or non-joiner right after it (a Malayalam chillu, an emoji sequence). A lone one inside
 // a word (a joiner, a word break in Thai or Khmer, a soft hyphen) stays.
+// Bytes that are no UTF-8 go with the padding: left in, two of them could meet where padding was
+// taken out and make a new padding character.
 func WithoutPadding(text string) string {
 	if !strings.ContainsFunc(text, padding) {
 		return text
 	}
+	text = strings.ToValidUTF8(text, "")
 	var b strings.Builder
 	b.Grow(len(text))
 	for i := 0; i < len(text); {

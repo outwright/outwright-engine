@@ -130,6 +130,7 @@ func Change(d Deps) []commands.Spec {
 			Confirm:  d.confirmDelete,
 			Accounts: d.idAccounts,
 		},
+		unsubscribeSpec(d),
 	}, folderSpecs(d)...)
 }
 

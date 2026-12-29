@@ -394,14 +394,14 @@ type Person struct {
 // People are those mail was exchanged with, the most messages (sent and received) first, then by
 // address; at most limit. ErrNotFilled until the people's fill is done.
 func (s *Store) People(ctx context.Context, limit int) ([]Person, error) {
-	done, err := fillDone(ctx, s.db, fillPeople)
+	done, err := fillDone(ctx, s.readDB(ctx), fillPeople)
 	if err != nil {
 		return nil, wrap("people", err)
 	}
 	if !done {
 		return nil, ErrNotFilled
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT address, name, sent, received FROM person WHERE sent + received > 0
+	rows, err := s.readDB(ctx).QueryContext(ctx, `SELECT address, name, sent, received FROM person WHERE sent + received > 0
 		ORDER BY sent + received DESC, address LIMIT ?`, clampLimit(limit, maxRows))
 	if err != nil {
 		return nil, wrap("people", err)

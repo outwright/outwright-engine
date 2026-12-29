@@ -76,6 +76,30 @@ func (s *Service) Software(ctx context.Context, a model.Account, mailID func(con
 	return kept
 }
 
+// SoftwareChecked is Software once no check of the account is under way: servers that have to be
+// asked have answered. It stops waiting when ctx ends, and answers what is kept then.
+func (s *Service) SoftwareChecked(ctx context.Context, a model.Account, mailID func(context.Context) (map[string]string, error)) Software {
+	answered := s.Software(ctx, a, mailID)
+	if !answered.Checking {
+		return answered
+	}
+	s.softwareMu.Lock()
+	done := s.checking[a.ID]
+	s.softwareMu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return answered
+		}
+	}
+	kept, ok := s.keptSoftware(context.WithoutCancel(ctx), a)
+	if !ok {
+		return Software{}
+	}
+	return kept
+}
+
 // keptSoftware is what is kept of the account's servers' software, when it is of the servers the
 // account has now.
 func (s *Service) keptSoftware(ctx context.Context, a model.Account) (Software, bool) {
@@ -99,17 +123,19 @@ func (s *Service) keptSoftware(ctx context.Context, a model.Account) (Software, 
 func (s *Service) checkSoftware(ctx context.Context, a model.Account, kept Software, mailID func(context.Context) (map[string]string, error)) bool {
 	s.softwareMu.Lock()
 	defer s.softwareMu.Unlock()
-	if s.checking[a.ID] {
+	if s.checking[a.ID] != nil {
 		return true
 	}
 	if s.checking == nil {
-		s.checking = map[model.AccountID]bool{}
+		s.checking = map[model.AccountID]chan struct{}{}
 	}
+	done := make(chan struct{})
 	started := s.behind().Go(ctx, func(behind context.Context) {
 		defer func() {
 			s.softwareMu.Lock()
 			delete(s.checking, a.ID)
 			s.softwareMu.Unlock()
+			close(done)
 		}()
 		check, cancel := context.WithTimeout(behind, softwareCheckTime)
 		defer cancel()
@@ -134,7 +160,7 @@ func (s *Service) checkSoftware(ctx context.Context, a model.Account, kept Softw
 		}
 	})
 	if started {
-		s.checking[a.ID] = true
+		s.checking[a.ID] = done
 	}
 	return started
 }

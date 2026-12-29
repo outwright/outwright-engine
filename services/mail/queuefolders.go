@@ -6,6 +6,7 @@ package mail
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/outwright/outwright-engine/adapters/imap"
 	"github.com/outwright/outwright-engine/adapters/jmap"
 	"github.com/outwright/outwright-engine/model"
+	"github.com/outwright/outwright-engine/services/failure"
 	"github.com/outwright/outwright-engine/store"
 )
 
@@ -185,11 +187,11 @@ func forGood(err error) bool {
 		case graph.KindUnauthorized, graph.KindForbidden, graph.KindToken:
 			return false
 		}
-		return !ge.Retryable()
+		return !failure.Of(ge).Retryable()
 	}
 	var me *jmap.MethodError
 	if errors.As(err, &me) {
-		return !jmapRetryable(err)
+		return !failure.Of(me).Retryable()
 	}
 	var ie *imap.Error
 	if !errors.As(err, &ie) {
@@ -201,15 +203,20 @@ func forGood(err error) bool {
 	return ie.Kind == imap.KindNo || ie.Kind == imap.KindBad || ie.Kind == imap.KindFolderMissing
 }
 
-// passing is a refusal the server marked as of the moment: IMAP's NO [UNAVAILABLE], [LIMIT] or
-// [INUSE], Graph's throttle (429, 503) or timeout (408). It never counts against a folder change,
-// which waits for the server.
+// passing is a refusal the server marked as of the moment: the server asking to come back later
+// (failure.AsksToWait: IMAP's NO [UNAVAILABLE], [LIMIT] or [INUSE], an HTTP 429 or 503 from Graph
+// or JMAP), Graph's timeout (408), and JMAP's serverUnavailable. It never counts against a queued
+// change, which waits for the server.
 func passing(err error) bool {
+	if failure.AsksToWait(err, true) {
+		return true
+	}
 	var ge *graph.Error
 	if errors.As(err, &ge) {
-		return ge.Kind == graph.KindThrottled || (ge.Kind == graph.KindStatus && ge.Status == 408)
+		return ge.Kind == graph.KindStatus && ge.Status == http.StatusRequestTimeout
 	}
-	return imap.AsksToWait(err)
+	var me *jmap.MethodError
+	return errors.As(err, &me) && me.Type == "serverUnavailable"
 }
 
 // serverFailure is the server's own failure, which may be lasting: IMAP's NO [SERVERBUG] (Dovecot's
@@ -327,7 +334,11 @@ func (r *runner) refuseFolder(p store.PendingAction, gaveUp, kept bool) (error, 
 	if tell := r.s.folders; tell != nil {
 		tell(added, changed, removed)
 	}
-	return &SyncError{Kind: KindFolderChangeRefused}, nil
+	refusal := &SyncError{Kind: KindFolderChangeRefused}
+	if kept {
+		r.noteGivenUp(refusal)
+	}
+	return refusal, nil
 }
 
 // lastName is the decoded last part of a path.

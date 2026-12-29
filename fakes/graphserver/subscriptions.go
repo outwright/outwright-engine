@@ -90,6 +90,54 @@ func (s *Server) DeliverNewMail() {
 	}
 }
 
+// DeliverNewMailIn posts a change notification for a new message in the folder of id to the
+// subscriptions on that folder's messages alone (me/mailFolders('<id>')/messages).
+func (s *Server) DeliverNewMailIn(id string) {
+	s.mu.Lock()
+	held := slices.Clone(s.held)
+	s.mu.Unlock()
+	for _, h := range held {
+		if folder, ok := subscribedFolder(h.Resource); !ok || !strings.EqualFold(folder, id) {
+			continue
+		}
+		body, _ := json.Marshal(map[string]any{"value": []map[string]any{{
+			"subscriptionId": h.ID, "clientState": h.clientState, "changeType": "created",
+			"resource": "Users/00000000-0000-0000-0000-000000000001/Messages/AAMk", "tenantId": "00000000-0000-0000-0000-000000000002",
+		}}})
+		_, _, _ = post(h.NotificationURL, body, "application/json")
+	}
+}
+
+// subscribedFolder is the folder id of a resource me/mailFolders('<id>')/messages.
+func subscribedFolder(resource string) (string, bool) {
+	rest, ok := strings.CutPrefix(strings.ToLower(resource), "me/mailfolders('")
+	if !ok {
+		return "", false
+	}
+	end := strings.Index(rest, "')/messages")
+	if end < 0 || rest[end:] != "')/messages" {
+		return "", false
+	}
+	return resource[len("me/mailFolders('") : len("me/mailFolders('")+end], true
+}
+
+// noSuchFolder is whether resource names the messages of a folder the server does not hold, by
+// an id that is no well-known name: Graph answers 404.
+func (s *Server) noSuchFolder(resource string) bool {
+	id, ok := subscribedFolder(resource)
+	if !ok || strings.EqualFold(id, "inbox") {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range s.mailFolders {
+		if f.id == id || f.WellKnown != "" && strings.EqualFold(f.WellKnown, id) {
+			return false
+		}
+	}
+	return true
+}
+
 // isSubscriptionPath is whether path (without its query) is a subscription route.
 func isSubscriptionPath(path string) bool {
 	return path == "/v1.0/subscriptions" || strings.HasPrefix(path, "/v1.0/subscriptions/")
@@ -137,6 +185,9 @@ func (s *Server) createSubscription(r Request) response {
 	if resource == "" || changeType == "" || target == "" || lifecycle == "" || len(state) > 128 || err != nil ||
 		!expires.After(time.Now()) || time.Until(expires) > maxLifetime {
 		return status(400)
+	}
+	if s.noSuchFolder(resource) {
+		return status(404)
 	}
 	if s.isTaken(resource, changeType) {
 		return status(409)

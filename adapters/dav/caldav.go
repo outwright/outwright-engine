@@ -39,6 +39,8 @@ func NewCalDAV(c Client, context *url.URL) *CalDAV {
 	if len(c.Hosts) == 0 {
 		c.Hosts = []string{context.Hostname()}
 	}
+	// A token Renew gives is kept for every later request.
+	c.renewed = &renewedToken{}
 	return &CalDAV{client: c, context: context}
 }
 
@@ -108,7 +110,7 @@ func (d *CalDAV) query(ctx context.Context, calendar *url.URL, filter string) (m
 	if err != nil {
 		return nil, err
 	}
-	status, err := multistatusOf(reply)
+	status, err := multistatusOf(reply, d.client.limits())
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +134,7 @@ func (d *CalDAV) Resources(ctx context.Context, calendar *url.URL, hrefs []*url.
 // is in neither).
 func (d *CalDAV) Fetch(ctx context.Context, calendar *url.URL, hrefs []*url.URL) (Fetched, error) {
 	kind := multigetKind{root: calDAVName("calendar-multiget"), data: calDAVName("calendar-data"),
-		maxBytes: MaxICalendarBytes, prefix: "cal", scheduleTag: calDAVName("schedule-tag")}
+		maxBytes: d.client.limits().MaxICalendarBytes, prefix: "cal", scheduleTag: calDAVName("schedule-tag")}
 	return d.client.multiget(ctx, calendar, hrefs, kind, MaxResourcesPerCalendar)
 }
 

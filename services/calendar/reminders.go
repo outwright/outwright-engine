@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -134,7 +133,7 @@ type RemindersConfig struct {
 
 // Reminders hands the system the reminders of the next two weeks (the nearest 64) and keeps them
 // as the calendar is: one that is no longer planned (its event deleted, moved or turned off) is
-// withdrawn, a changed one replaced. What was handed is kept in the store, so a daemon started
+// withdrawn unless it has gone off, a changed one replaced. What was handed is kept in the store, so a daemon started
 // again withdraws what an earlier one handed over.
 type Reminders struct {
 	cfg RemindersConfig
@@ -168,8 +167,8 @@ func NewReminders(c RemindersConfig) *Reminders {
 var ErrNotHanded = errors.New("calendar: the system refused a reminder")
 
 // Replan makes the reminders handed over the plan for now: what is no longer in it withdrawn,
-// what is new or changed scheduled. A reminder the system refuses is logged and tried again next
-// time; the others go on.
+// unless it has gone off (the owner clears that), what is new or changed scheduled. A reminder
+// the system refuses is logged and tried again next time; the others go on.
 func (r *Reminders) Replan(ctx context.Context) error { return r.replan(ctx, false) }
 
 // Again hands every planned reminder to the system again, an unchanged one too, as the system
@@ -195,9 +194,15 @@ func (r *Reminders) replan(ctx context.Context, again bool) error {
 		return storeErr(err)
 	}
 	planned := map[string]store.HandedReminder{}
+	// The plan's order, nearest first: handed over in it, as the system answers one at a time and a
+	// reminder handed only once it is due is never shown.
+	var order []string
 	zone := r.cfg.Zone()
 	tokens := occurrenceTokens{store: r.cfg.Store, local: zone, zones: map[model.EventID]map[string]model.ZoneRules{}}
 	for _, p := range PlanReminders(held, now, ReminderLimit, zone) {
+		if _, twice := planned[p.ID]; !twice {
+			order = append(order, p.ID)
+		}
 		planned[p.ID] = store.HandedReminder{Fire: p.Fire.Unix(), Title: p.Title, Body: p.Body,
 			Account: string(p.Account), Calendar: p.Calendar.Wire(), Event: p.Event.Wire(),
 			Occurrence: tokens.of(ctx, p), Start: p.Start.Unix(), End: p.End.Unix(), Day: p.Day, Place: p.Place}
@@ -206,6 +211,10 @@ func (r *Reminders) replan(ctx context.Context, again bool) error {
 	after := map[string]store.HandedReminder{}
 	for id, was := range handed {
 		if _, still := planned[id]; still {
+			continue
+		}
+		if was.Fire <= now.Unix() {
+			// It has gone off: shown on the phone until the owner clears it, never taken back (#321).
 			continue
 		}
 		if ctx.Err() != nil {
@@ -220,7 +229,7 @@ func (r *Reminders) replan(ctx context.Context, again bool) error {
 			r.log.Warn("reminder", "op", "withdraw", "err", err.Error())
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(planned)) {
+	for _, id := range order {
 		p := planned[id]
 		if was, ok := handed[id]; ok && was == p && !again {
 			after[id] = p

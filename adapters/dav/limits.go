@@ -36,3 +36,37 @@ const (
 	// MaxCalendars is how many calendars one account may have.
 	MaxCalendars = 100
 )
+
+// Limits is the bounds a client holds what a server sends to; DefaultLimits is the constants
+// above. A zero field is the constant's value, so a Client with no Limits holds the defaults.
+type Limits struct {
+	MaxResponseBytes  int
+	MaxXMLDepth       int
+	MaxXMLTokens      int
+	MaxResponses      int
+	MaxNameAttributes int
+	MaxVCardBytes     int
+	MaxICalendarBytes int
+	// MultigetBatch is how many members one multiget asks for.
+	MultigetBatch int
+}
+
+// DefaultLimits is the bounds a client holds with no Limits of its own.
+func DefaultLimits() Limits {
+	return Limits{MaxResponseBytes: MaxResponseBytes, MaxXMLDepth: MaxXMLDepth, MaxXMLTokens: MaxXMLTokens,
+		MaxResponses: MaxResponses, MaxNameAttributes: MaxNameAttributes, MaxVCardBytes: MaxVCardBytes,
+		MaxICalendarBytes: MaxICalendarBytes, MultigetBatch: multigetBatch}
+}
+
+// limits is the client's Limits, a zero field as its default.
+func (c *Client) limits() Limits {
+	l, d := c.Limits, DefaultLimits()
+	for _, f := range []struct{ own, def *int }{{&l.MaxResponseBytes, &d.MaxResponseBytes}, {&l.MaxXMLDepth, &d.MaxXMLDepth},
+		{&l.MaxXMLTokens, &d.MaxXMLTokens}, {&l.MaxResponses, &d.MaxResponses}, {&l.MaxNameAttributes, &d.MaxNameAttributes},
+		{&l.MaxVCardBytes, &d.MaxVCardBytes}, {&l.MaxICalendarBytes, &d.MaxICalendarBytes}, {&l.MultigetBatch, &d.MultigetBatch}} {
+		if *f.own <= 0 {
+			*f.own = *f.def
+		}
+	}
+	return l
+}

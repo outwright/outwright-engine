@@ -5,11 +5,10 @@ package contacts
 
 import (
 	"context"
-	"crypto/rand"
-	"fmt"
 	"strings"
 
 	"github.com/outwright/outwright-engine/adapters/graph"
+	"github.com/outwright/outwright-engine/adapters/retry"
 	"github.com/outwright/outwright-engine/model"
 	"github.com/outwright/outwright-engine/store"
 )
@@ -19,6 +18,8 @@ import (
 // versions, the connection, the sign-in or throttling stops the queue (the rest stays queued),
 // and Graph's own trouble fails a change only after serverAttempts tries. Then the photos.
 func (s *GraphSyncer) runQueue(ctx context.Context, client *graph.Client) error {
+	// The queue is the owner's own: never spaced, whatever sync sends it.
+	ctx = retry.Unpaced(ctx)
 	if err := s.repairUnreadable(ctx); err != nil {
 		return err
 	}
@@ -38,7 +39,7 @@ func (s *GraphSyncer) runQueue(ctx context.Context, client *graph.Client) error 
 		if !isGraphTrouble(err) || isPassing(err) {
 			return err
 		}
-		attempts, aerr := s.cfg.Store.ContactChangeAttempted(ctx, change.Contact, change.Revision, s.cfg.Now(), tryGap(err))
+		attempts, aerr := s.cfg.Store.ContactChangeAttempted(ctx, change.Contact, change.Revision, failureCode(err), s.cfg.Now(), tryGap(err))
 		if aerr != nil {
 			return storeErr(aerr)
 		}
@@ -169,7 +170,7 @@ func (s *GraphSyncer) createTarget(ctx context.Context, change store.PendingCont
 	}
 	for _, b := range books {
 		if b.ID == change.Book {
-			createID := newCreateID()
+			createID := newUUID()
 			if err := s.cfg.Store.SetContactCreateTarget(ctx, change.Contact, b.Href+"#"+createID, nil); err != nil {
 				return graphCreate{}, false, storeErr(err)
 			}
@@ -266,7 +267,7 @@ func (s *GraphSyncer) sendPhotos(ctx context.Context, client *graph.Client) erro
 			if !isGraphTrouble(err) || isPassing(err) {
 				return err
 			}
-			attempts, aerr := s.cfg.Store.ContactChangeAttempted(ctx, w.Contact, w.Revision, s.cfg.Now(), tryGap(err))
+			attempts, aerr := s.cfg.Store.ContactChangeAttempted(ctx, w.Contact, w.Revision, failureCode(err), s.cfg.Now(), tryGap(err))
 			if aerr != nil {
 				return storeErr(aerr)
 			}
@@ -355,13 +356,4 @@ func graphFolder(href string) string {
 		return "me"
 	}
 	return href[:at]
-}
-
-// newCreateID is a random UUID (RFC 9562 version 4), lower-case.
-func newCreateID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }

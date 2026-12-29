@@ -85,6 +85,12 @@ func SealMessage(plaintext, passphrase []byte, p Argon2Parameters) ([]byte, erro
 
 // sealPackets encrypts inner, the packets the SEIPD holds, in an SKESK and a SEIPD.
 func sealPackets(inner, passphrase []byte, p Argon2Parameters) ([]byte, error) {
+	return sealPacketsChunked(inner, passphrase, p, writerChunkOctet)
+}
+
+// sealPacketsChunked is sealPackets with the data packet cut in chunks of the size chunkOctet names
+// (64 octets shifted left by it), which a test makes small to cross chunk boundaries cheaply.
+func sealPacketsChunked(inner, passphrase []byte, p Argon2Parameters, chunkOctet byte) ([]byte, error) {
 	if len(inner) > MaxMessageSize {
 		return nil, ErrTooLarge
 	}
@@ -112,7 +118,7 @@ func sealPackets(inner, passphrase []byte, p Argon2Parameters) ([]byte, error) {
 	}
 	skesk := slices.Concat([]byte{6, byte(3 + len(s2k) + len(nonce)), cipherAES256, aeadGCM, byte(len(s2k))},
 		s2k, nonce, wrapped)
-	seipd, err := encryptData(inner, sessionKey)
+	seipd, err := encryptData(inner, sessionKey, chunkOctet)
 	if err != nil {
 		return nil, err
 	}
@@ -135,6 +141,12 @@ func sealPackets(inner, passphrase []byte, p Argon2Parameters) ([]byte, error) {
 // reader takes. A passphrase that does not open the session key is ErrWrongPassphrase; damage
 // after that is ErrMalformed.
 func OpenMessage(message, passphrase []byte) ([]byte, error) {
+	return openMessage(message, passphrase, nil)
+}
+
+// openMessage is OpenMessage with the string-to-key checked by within, when given, before it is
+// used.
+func openMessage(message, passphrase []byte, within func(s2k) error) ([]byte, error) {
 	if len(message) > MaxMessageSize {
 		return nil, ErrTooLarge
 	}
@@ -142,6 +154,11 @@ func OpenMessage(message, passphrase []byte) ([]byte, error) {
 	key, data, err := outerPackets(message)
 	if err != nil {
 		return nil, err
+	}
+	if within != nil {
+		if err := within(key.s2k); err != nil {
+			return nil, err
+		}
 	}
 	sessionKey, err := key.sessionKey(passphrase)
 	if err != nil {
@@ -157,14 +174,30 @@ func OpenMessage(message, passphrase []byte) ([]byte, error) {
 	return literalData(inner)
 }
 
-func encryptData(plaintext, sessionKey []byte) ([]byte, error) {
+// OpenMessageWith is OpenMessage for a reader that knows the cost its messages are sealed with: it
+// takes only an Argon2 string-to-key of at most limit's passes, lanes and memory, each. More is
+// ErrTooLarge and any other string-to-key ErrUnsupported, before the passphrase costs any work, so
+// whoever holds the message can't make reading it cost more than the reader's own would.
+func OpenMessageWith(message, passphrase []byte, limit Argon2Parameters) ([]byte, error) {
+	return openMessage(message, passphrase, func(k s2k) error {
+		switch {
+		case !k.argon:
+			return ErrUnsupported
+		case k.params.Passes > limit.Passes || k.params.Lanes > limit.Lanes || k.params.MemoryExponent > limit.MemoryExponent:
+			return ErrTooLarge
+		}
+		return nil
+	})
+}
+
+func encryptData(plaintext, sessionKey []byte, chunkOctet byte) ([]byte, error) {
 	salt := randomBytes(32)
-	header := []byte{2, cipherAES256, aeadGCM, writerChunkOctet}
+	header := []byte{2, cipherAES256, aeadGCM, chunkOctet}
 	keys, err := newMessageKeys(sessionKey, salt, header, 32)
 	if err != nil {
 		return nil, err
 	}
-	chunk := chunkSize(writerChunkOctet)
+	chunk := chunkSize(chunkOctet)
 	out := make([]byte, 0, len(header)+len(salt)+len(plaintext)+(len(plaintext)/chunk+2)*aeadTagSize)
 	out = append(append(out, header...), salt...)
 	aead, err := newGCM(keys.key)

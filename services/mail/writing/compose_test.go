@@ -758,6 +758,28 @@ func TestTheRequestsHTMLIsCleanedAndSigned(t *testing.T) {
 	}
 }
 
+// L167: what the formatting bar writes (a heading, a font, a size, a colour, an alignment, a strike,
+// an indent) is sent as written, and the text part still shows the heading.
+func TestTheOwnersFormattingIsSent(t *testing.T) {
+	b := newBox(t)
+	b.addAccount("anna@example.org", "Anna A")
+	written := `<h2>Plan</h2><div style="text-align: center;"><span style="font-family: Georgia, serif; ` +
+		`font-size: x-large; color: rgb(192, 0, 0);">Hej</span> <strike>Bo</strike></div>` +
+		`<blockquote style="margin: 0 0 0 40px; border: none; padding: 0px;"><div>indrag</div></blockquote>`
+	d := compose(t, b, Request{Kind: KindNew, HTML: written})
+	m := parsed(t, d)
+	own := m.HTMLBody
+	if i := strings.Index(own, signatureMarker); i >= 0 {
+		own = own[:i]
+	}
+	if own != written {
+		t.Errorf("own html %q", own)
+	}
+	if !strings.HasPrefix(m.TextBody, "## Plan") {
+		t.Errorf("text %q", m.TextBody)
+	}
+}
+
 // #108: the text part made from a request's HTML keeps a list's markers, so a reader of the text
 // alone sees the list.
 func TestTheTextMadeFromHTMLKeepsAListsMarkers(t *testing.T) {

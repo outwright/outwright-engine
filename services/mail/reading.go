@@ -34,6 +34,8 @@ const (
 var (
 	// ErrNoSuchAccount: no account has the id.
 	ErrNoSuchAccount = errors.New("mail: no such account")
+	// ErrUnsentWork: the account has changes not on its server yet, so it is not turned off.
+	ErrUnsentWork = errors.New("mail: the account has changes not sent yet")
 	// ErrUnknownAccount: a search's account: names no account.
 	ErrUnknownAccount = errors.New("mail: no account goes by that name")
 	// ErrUnknownFolder: a search's folder: names no folder of the accounts searched.
@@ -46,6 +48,45 @@ var (
 func (c *Coordinator) Accounts(ctx context.Context) ([]model.Account, error) {
 	list, err := c.cfg.Store.Accounts(ctx)
 	return list, storeErr(err)
+}
+
+// OffAccounts is the accounts turned off on this device, all of them among Accounts.
+func (c *Coordinator) OffAccounts(ctx context.Context) (map[model.AccountID]bool, error) {
+	off, err := c.cfg.Store.OffAccounts(ctx)
+	return off, storeErr(err)
+}
+
+// SetAccountOff turns the account off on this device, or on again: off, it is synced no more once
+// its queue is sent and leaves every list here; on, it is synced from where it stopped, and the
+// reminders are planned again with or without its events.
+func (c *Coordinator) SetAccountOff(ctx context.Context, id model.AccountID, off bool) error {
+	if err := c.cfg.Store.SetAccountOff(ctx, id, off); errors.Is(err, store.ErrUnsentWork) {
+		return ErrUnsentWork
+	} else if err != nil {
+		return storeErr(err)
+	}
+	err := c.AccountsChanged(ctx)
+	if comp := c.cfg.Companion; comp != nil {
+		comp.Replan(model.BackgroundOf(ctx))
+	}
+	if !off {
+		// The mail that came while it was off is brought in first, and only what comes after it
+		// is announced.
+		run := context.WithoutCancel(ctx)
+		c.goOwn(func() {
+			c.RefreshAccounts(run, []model.AccountID{id}, true, nil)
+			if on, err := c.cfg.Store.Notifies(run, id); err == nil && on {
+				_ = c.cfg.Store.MarkNewest(run, id, store.MarkNotices, c.cfg.Now())
+			}
+		})
+	}
+	return err
+}
+
+// Notifies is whether the account's Notifications switch is on.
+func (c *Coordinator) Notifies(ctx context.Context, id model.AccountID) (bool, error) {
+	on, err := c.cfg.Store.Notifies(ctx, id)
+	return on, storeErr(err)
 }
 
 // Leaving is every account being removed, none of them among Accounts.
@@ -314,6 +355,9 @@ type Opened struct {
 	// read from the message as it came (model.DMARCVouched, model.OwnAuthServ); "" when no
 	// verdict of the owner's server vouches for one.
 	DMARCPass string
+	// Unsubscribe is the way the message offers to leave its list (unsubscribeFor); zero when it
+	// offers none.
+	Unsubscribe model.Unsubscribe
 	// FromParts: the message is shown from its parts (its text first): its whole body was not held
 	// yet, and is being fetched.
 	FromParts bool
@@ -373,7 +417,7 @@ func (c *Coordinator) Open(ctx context.Context, id model.MessageID) (Opened, err
 	row, m := r.row, r.message
 	took += r.took
 	o := Opened{Row: row, ReplyTo: modelAddresses(m.ReplyTo), Bcc: modelAddresses(m.Bcc), Facts: r.facts,
-		Headers: c.headersOf(ctx, id, r.fields), DMARCPass: r.vouched, Fetched: !row.HasBody || took > 0, FetchTook: took,
+		Headers: c.headersOf(ctx, id, r.fields), DMARCPass: r.vouched, Unsubscribe: r.unsubscribe, Fetched: !row.HasBody || took > 0, FetchTook: took,
 		FetchWait: w.took()}
 	o.Text = m.TextBody
 	if !m.HasText && m.HasHTML {
@@ -608,7 +652,9 @@ type wholeRead struct {
 	facts    *model.ProtectionFacts
 	fields   []model.HeaderField
 	vouched  string
-	took     time.Duration
+	// unsubscribe is unsubscribeFor of the message's header fields.
+	unsubscribe model.Unsubscribe
+	took        time.Duration
 }
 
 // whole is the message read from its whole body, fetched first when not held.
@@ -646,7 +692,8 @@ func (c *Coordinator) whole(ctx context.Context, id model.MessageID) (wholeRead,
 		return kept, nil
 	}
 	fields, _ := headerFields(raw)
-	r := wholeRead{raw: raw, sections: account.MailVia == model.MailViaIMAP, fields: fields, vouched: vouchedBy(fields, account), took: took}
+	r := wholeRead{raw: raw, sections: account.MailVia == model.MailViaIMAP, fields: fields, vouched: vouchedBy(fields, account),
+		unsubscribe: unsubscribeFor(fields, row.From, account), took: took}
 	opened := c.cfg.Protections.Open(ctx, account, raw)
 	if row.IsProtected && !row.IsDecrypted && opened.Facts != nil && opened.Facts.Decryption == model.Decrypted {
 		// Fetched ahead, it was kept closed: the open decrypts it, and keeps what it found as an

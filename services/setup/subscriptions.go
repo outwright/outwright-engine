@@ -83,8 +83,8 @@ func (p *SubscriptionsPart) Export(ctx context.Context) ([]byte, error) {
 		if !ok || address.IsZero() || !keyed {
 			continue
 		}
-		entries = append(entries, calendarEntry{Address: ptr(address.Reveal()), Color: ptr(s.Calendar.Color),
-			Key: &key, Name: ptr(s.Calendar.Name)})
+		entries = append(entries, calendarEntry{Address: Ptr(address.Reveal()), Color: Ptr(s.Calendar.Color),
+			Key: &key, Name: Ptr(s.Calendar.Name)})
 	}
 	return EncodeJSON(subscriptionsContent{Calendars: &entries})
 }
@@ -117,8 +117,9 @@ func (p *SubscriptionsPart) Items(ctx context.Context) []Item {
 func (p *SubscriptionsPart) Differences(context.Context, []byte) []Difference { return nil }
 
 // Import adds the calendars this device does not have (by key or by address), and fills in the
-// address of one here without it.
-func (p *SubscriptionsPart) Import(ctx context.Context, content []byte, version int, _ Choices) Report {
+// address of one here without it. A calendar whose key choices leave off (as the daemon keeps it,
+// lower-cased) is left off.
+func (p *SubscriptionsPart) Import(ctx context.Context, content []byte, version int, choices Choices) Report {
 	if version > p.Version() {
 		return NotRead(p.cfg.Title)
 	}
@@ -149,6 +150,10 @@ func (p *SubscriptionsPart) Import(ctx context.Context, content []byte, version 
 		}
 		address := u.String()
 		key := storedKey(*e.Key)
+		if choices.LeavesOff(key) {
+			r.Skipped = append(r.Skipped, Skip{Item: item, Reason: LeftOff})
+			continue
+		}
 		if addresses[address] {
 			r.Skipped = append(r.Skipped, Skip{Item: item, Reason: AlreadyHere})
 			continue
@@ -256,4 +261,22 @@ func fileKey(key string) (string, bool) {
 	}
 	text, ok := uuidText(key)
 	return strings.ToUpper(text), ok
+}
+
+// Merge is local with the calendars of remote that keepRemote names (by key, as the daemon keeps
+// it: 32 hex digits in lower case) and local lacks, each entry as remote has it. Both contents are
+// hostile; an entry of remote without a UUID for its key is left out.
+func (p *SubscriptionsPart) Merge(local, remote []byte, keepRemote func(item string) bool) ([]byte, error) {
+	return mergeList(local, remote, "calendars", func(raw json.RawMessage) (string, bool) {
+		var keyed struct {
+			Key *string `json:"key"`
+		}
+		if json.Unmarshal(raw, &keyed) != nil || keyed.Key == nil {
+			return "", false
+		}
+		if _, ok := uuidText(*keyed.Key); !ok {
+			return "", false
+		}
+		return storedKey(*keyed.Key), true
+	}, keepRemote)
 }

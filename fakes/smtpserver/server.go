@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 // Package smtpserver is an in-process SMTP submission server on 127.0.0.1 for tests: one account
-// (User, Password), AUTH PLAIN and LOGIN, and XOAUTH2 once given a token with AcceptToken. It
+// (User, Password), AUTH PLAIN and LOGIN, XOAUTH2 once given a token with AcceptToken, and
+// OAUTHBEARER once offered with OfferOAuthBearer. It
 // serves plain, TLS from the first byte, or STARTTLS. The port of Sources/OutwrightFakes'
 // FakeSMTPServer.
 package smtpserver
 
 import (
+	"cmp"
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
@@ -46,6 +48,9 @@ type Options struct {
 	// answered; DropAfterChallenge goes without a reply instead.
 	RefuseTokensWith   string
 	DropAfterChallenge bool
+	// MaxRecipients, when set, is how many recipients one transaction takes: each RCPT past it is
+	// answered 452 4.5.3, the rest to go in a further transaction (RFC 5321 section 4.5.3.1.10).
+	MaxRecipients int
 }
 
 // Message is one message the server took.
@@ -61,8 +66,11 @@ type Server struct {
 	l *fakes.Listener
 
 	mu             sync.Mutex
+	sessions       int
 	authAttempts   int
 	oauthTokens    map[string]string
+	offersBearer   bool
+	bearerOpenID   string
 	tokenAttempts  []fakes.TokenAttempt
 	password       string
 	ehloLines      []string
@@ -72,10 +80,16 @@ type Server struct {
 	refusedOnce    map[string]int
 	refusedSenders map[string]int
 	resets         int
-	onMailFrom     func()
-	onAccepted     func(data []byte)
-	stripStartTLS  bool
-	dropAfterData  bool
+	mailAnswer     int
+	// dataAnswer is the line the message's data is answered with in place of 250 (AnswerData).
+	dataAnswer string
+	tooMany    int
+	// recipientAnswers are the replies a recipient's RCPT gets in place of 250 (AnswerRecipientWith).
+	recipientAnswers map[string]string
+	onMailFrom       func()
+	onAccepted       func(data []byte)
+	stripStartTLS    bool
+	dropAfterData    bool
 }
 
 // Start runs a fake for the length of the test.
@@ -101,6 +115,13 @@ func (s *Server) Host() string { return s.l.Host() }
 // Port is the port the system chose.
 func (s *Server) Port() uint16 { return s.l.Port() }
 
+// Sessions is how many connections came.
+func (s *Server) Sessions() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessions
+}
+
 // AuthAttempts is how many AUTH commands came.
 func (s *Server) AuthAttempts() int {
 	s.mu.Lock()
@@ -108,7 +129,7 @@ func (s *Server) AuthAttempts() int {
 	return s.authAttempts
 }
 
-// TokenAttempts are the XOAUTH2 sign-ins received.
+// TokenAttempts are the XOAUTH2 and OAUTHBEARER sign-ins received.
 func (s *Server) TokenAttempts() []fakes.TokenAttempt {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -136,6 +157,15 @@ func (s *Server) AcceptToken(token, address string) {
 	s.oauthTokens[address] = token
 }
 
+// OfferOAuthBearer offers AUTH OAUTHBEARER (RFC 7628) from now on, for the tokens AcceptToken
+// gives; a refused token's error challenge names openIDConfiguration (none when "").
+func (s *Server) OfferOAuthBearer(openIDConfiguration string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.offersBearer = true
+	s.bearerOpenID = openIDConfiguration
+}
+
 func line(c *fakes.Conn, format string, args ...any) { _ = c.WriteLine(fmt.Sprintf(format, args...)) }
 
 type envelope struct {
@@ -145,6 +175,7 @@ type envelope struct {
 
 func (s *Server) serve(c *fakes.Conn) {
 	s.mu.Lock()
+	s.sessions++
 	greeting := slices.Clone(s.greeting)
 	s.mu.Unlock()
 	switch {
@@ -191,10 +222,16 @@ func (s *Server) handle(text string, c *fakes.Conn, env *envelope) bool {
 		s.mu.Lock()
 		s.mailParameters = append(s.mailParameters, parameters(text[10:]))
 		code, refused := s.refusedSenders[strings.ToLower(from)]
+		deferred := s.mailAnswer
 		onMailFrom := s.onMailFrom
 		s.mu.Unlock()
 		if onMailFrom != nil {
 			onMailFrom()
+		}
+		if deferred != 0 {
+			*env = envelope{}
+			line(c, "%d 4.3.0 Try again later", deferred)
+			return true
 		}
 		if refused {
 			*env = envelope{}
@@ -212,6 +249,12 @@ func (s *Server) handle(text string, c *fakes.Conn, env *envelope) bool {
 			return false
 		}
 		s.mu.Lock()
+		if answer := s.dataAnswer; answer != "" {
+			s.mu.Unlock()
+			*env = envelope{}
+			line(c, "%s", answer)
+			return true
+		}
 		drop := s.dropAfterData
 		if !drop {
 			s.received = append(s.received, Message{From: env.from, To: slices.Clone(env.to), Data: data})
@@ -244,11 +287,21 @@ func (s *Server) handle(text string, c *fakes.Conn, env *envelope) bool {
 
 func (s *Server) offer(recipient string, env *envelope, c *fakes.Conn) {
 	s.mu.Lock()
+	most, tooMany := s.o.MaxRecipients, cmp.Or(s.tooMany, 452)
+	full := most > 0 && len(env.to) >= most
 	code, once := s.refusedOnce[recipient]
-	delete(s.refusedOnce, recipient)
+	if !full {
+		// Refused once: when it comes into a transaction, not while the transaction is full.
+		delete(s.refusedOnce, recipient)
+	}
 	reject, rejectCode := s.o.RejectRecipient, s.o.RejectCode
+	answer, answered := s.recipientAnswers[recipient]
 	s.mu.Unlock()
 	switch {
+	case answered && !full:
+		_ = c.WriteLine(answer)
+	case full:
+		line(c, "%d %d.5.3 Too many recipients", tooMany, tooMany/100)
 	case once:
 		line(c, "%d 4.2.0 Try later", code)
 	case recipient != "" && recipient == reject:
@@ -274,6 +327,9 @@ func (s *Server) ehlo(c *fakes.Conn) {
 		auth := "AUTH PLAIN LOGIN"
 		if len(s.oauthTokens) > 0 {
 			auth += " XOAUTH2"
+		}
+		if s.offersBearer {
+			auth += " OAUTHBEARER"
 		}
 		lines = []string{"fake.example", auth, "8BITMIME"}
 	}
@@ -302,15 +358,21 @@ func (s *Server) authenticate(text string, c *fakes.Conn) {
 	s.mu.Lock()
 	s.authAttempts++
 	tokens := len(s.oauthTokens) > 0
+	bearer := s.offersBearer
 	password := s.password
+	refusal := s.o.AuthRefusal
 	s.mu.Unlock()
-	if s.o.AuthRefusal != "" {
-		line(c, "%s", s.o.AuthRefusal)
+	if refusal != "" {
+		line(c, "%s", refusal)
 		return
 	}
 	upper := strings.ToUpper(text)
 	if strings.HasPrefix(upper, "AUTH XOAUTH2") && tokens {
-		s.authenticateToken(strings.TrimSpace(text[12:]), c)
+		s.authenticateToken(strings.TrimSpace(text[12:]), false, c)
+		return
+	}
+	if strings.HasPrefix(upper, "AUTH OAUTHBEARER") && bearer {
+		s.authenticateToken(strings.TrimSpace(text[16:]), true, c)
 		return
 	}
 	accepted := false
@@ -335,19 +397,32 @@ func (s *Server) authenticate(text string, c *fakes.Conn) {
 }
 
 // authenticateToken: a refused token gets the base64 JSON challenge, then 535 once answered.
-func (s *Server) authenticateToken(initial string, c *fakes.Conn) {
+// bearer reads an OAUTHBEARER response, else an XOAUTH2 one.
+func (s *Server) authenticateToken(initial string, bearer bool, c *fakes.Conn) {
 	response := initial
 	if response == "" {
 		line(c, "334 ")
 		response, _ = c.ReadLine()
 	}
-	user, token, ok := fakes.DecodeXOAuth2(response)
+	attempt := fakes.TokenAttempt{InitialResponse: initial != ""}
+	var token string
+	var ok bool
+	if bearer {
+		attempt.User, attempt.Host, attempt.Port, token, ok = fakes.DecodeOAuthBearer(response)
+	} else {
+		attempt.User, token, ok = fakes.DecodeXOAuth2(response)
+	}
 	s.mu.Lock()
-	accepted := ok && s.oauthTokens[user] == token
-	s.tokenAttempts = append(s.tokenAttempts, fakes.TokenAttempt{User: user, Accepted: accepted, InitialResponse: initial != ""})
+	known, found := s.oauthTokens[attempt.User]
+	attempt.Accepted = ok && found && known == token
+	s.tokenAttempts = append(s.tokenAttempts, attempt)
+	challenge := fakes.XOAuth2ErrorChallenge
+	if bearer {
+		challenge = fakes.OAuthBearerChallenge(s.bearerOpenID)
+	}
 	s.mu.Unlock()
-	if !accepted {
-		line(c, "334 %s", fakes.XOAuth2ErrorChallenge)
+	if !attempt.Accepted {
+		line(c, "334 %s", challenge)
 		_, _ = c.ReadLine()
 		switch {
 		case s.o.DropAfterChallenge:

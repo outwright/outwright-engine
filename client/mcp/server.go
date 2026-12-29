@@ -61,10 +61,25 @@ func newServer(ctx context.Context, d Daemon) (*sdk.Server, error) {
 // build's tools against a daemon of its own.
 func NewServer(ctx context.Context, d Daemon) (*sdk.Server, error) { return newServer(ctx, d) }
 
+// serverConfig is what a test sets on a server: the sizes the shim cuts answers at.
+type serverConfig struct {
+	// budget is the most characters one answer carries; zero is answerBudget.
+	budget int
+}
+
+type serverOption func(*serverConfig)
+
+// withBudget has the server cut its answers into pages of n characters.
+func withBudget(n int) serverOption { return func(c *serverConfig) { c.budget = n } }
+
 // newServerWith is the server offering those of tools the daemon can serve. The tools and their
 // schemas are those of the daemon reached at the start, as a client keeps the list it read once;
 // a call is run by the catalog of the daemon it reaches (a restart may bring a newer build).
-func newServerWith(ctx context.Context, d Daemon, tools []Tool) (*sdk.Server, error) {
+func newServerWith(ctx context.Context, d Daemon, tools []Tool, opts ...serverOption) (*sdk.Server, error) {
+	var cfg serverConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
 	list, err := d.Catalog(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("mcp: the daemon's catalog: %w", err)
@@ -86,13 +101,13 @@ func newServerWith(ctx context.Context, d Daemon, tools []Tool) (*sdk.Server, er
 			// told it may be sent their change.
 			Capabilities: &sdk.ServerCapabilities{Logging: &sdk.LoggingCapabilities{}, Tools: &sdk.ToolCapabilities{ListChanged: true}}})
 	for _, t := range offered {
-		srv.AddTool(sdkTool(t), handler(d, t, cats, use))
+		srv.AddTool(sdkTool(t), handler(d, t, cats, use, cfg.budget))
 	}
 	return srv, nil
 }
 
 // handler reads one tool call's arguments and has the tool do its job.
-func handler(d Daemon, t Tool, cats *catalogs, use func(string) string) sdk.ToolHandler {
+func handler(d Daemon, t Tool, cats *catalogs, use func(string) string, budget int) sdk.ToolHandler {
 	declared := map[string]protocol.Param{}
 	for _, p := range agentParams(t.Params) {
 		declared[p.Name] = p
@@ -115,6 +130,7 @@ func handler(d Daemon, t Tool, cats *catalogs, use func(string) string) sdk.Tool
 		if !ok {
 			return failed(errOtherCursor + "."), nil
 		}
+		pc.budget = budget
 		return t.Call(ctx, &Call{d: d, tool: t, cats: cats, args: p, cursor: pc, secrets: secrets, use: use}), nil
 	}
 }
@@ -218,6 +234,7 @@ func shape(payload any, answerText, daemonNext string, pc pageCursor, frameIt fu
 	if daemonNext != "" {
 		daemonNext = pageCursor{Call: pc.Call, Daemon: daemonNext}.String()
 	}
+	limit := pc.limit()
 	end := struct{ Answer, Next string }{answerText, daemonNext}
 	render := func(payload any, next string) (string, map[string]any) {
 		sc := map[string]any{}
@@ -240,7 +257,7 @@ func shape(payload any, answerText, daemonNext string, pc pageCursor, frameIt fu
 	items, set, paged := list(payload)
 	if !paged {
 		text, sc := render(payload, end.Next)
-		if len(text) <= answerBudget {
+		if len(text) <= limit {
 			return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: text}}, StructuredContent: sc}
 		}
 		// An object with no list (an attachment's bytes) is one item, its largest field given in
@@ -263,7 +280,7 @@ func shape(payload any, answerText, daemonNext string, pc pageCursor, frameIt fu
 		items[0] = piece(items[0], pc.Field, pc.Off, -1)
 	}
 	text, sc := render(set(items), end.Next)
-	if len(text) <= answerBudget {
+	if len(text) <= limit {
 		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: text}}, StructuredContent: sc}
 	}
 	// The most whole items that fit, found by halving.
@@ -271,7 +288,7 @@ func shape(payload any, answerText, daemonNext string, pc pageCursor, frameIt fu
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
 		t, _ := render(set(items[:mid]), (pageCursor{Call: pc.Call, Daemon: pc.Daemon, Skip: pc.Skip + mid}).String())
-		if len(t) <= answerBudget {
+		if len(t) <= limit {
 			lo = mid
 		} else {
 			hi = mid - 1
@@ -311,7 +328,7 @@ func shape(payload any, answerText, daemonNext string, pc pageCursor, frameIt fu
 	lo, hi = pc.Off, size
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		if t, _ := cutAt(fit(whole, field, mid)); len(t) <= answerBudget {
+		if t, _ := cutAt(fit(whole, field, mid)); len(t) <= limit {
 			lo = mid
 		} else {
 			hi = mid - 1

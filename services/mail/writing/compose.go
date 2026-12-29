@@ -33,6 +33,9 @@ const (
 // Request is a message to write.
 type Request struct {
 	Kind Kind
+	// StartText is the text a new message starts with, above the signature, as a compose screen
+	// shows it (a mailto link's body); someone else's words, never the request's own part.
+	StartText string
 	// From is the message a reply, forward or draft starts from.
 	From model.MessageID
 	// Account sends it; empty: the original's account, else the default, else the first.
@@ -366,7 +369,7 @@ func Compose(ctx context.Context, deps Deps, r Request) (Draft, error) {
 	}
 	switch r.Kind {
 	case KindNew:
-		w.signedText("")
+		w.signedText(r.StartText)
 	case KindReply, KindReplyAll:
 		w.startReply(row, original, r.Kind == KindReplyAll)
 	case KindForward:
